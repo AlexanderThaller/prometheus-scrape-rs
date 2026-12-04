@@ -1,0 +1,6 @@
+# Cargo 1.100: `cargo update` and fresh resolves skip versions published in the
+# last three days, so a compromised release has time to be noticed and yanked
+# before it lands in Cargo.lock. Override for one urgent update with
+# CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.
+[registry]
+global-min-publish-age = "3 days"
