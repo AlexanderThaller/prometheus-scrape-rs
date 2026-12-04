@@ -84,6 +84,15 @@ pub fn parse(
     parse_with_options(body, default_timestamp_ms, honor_timestamps, true)
 }
 
+/// Lightweight schema hint carried from the previous parsed line so
+/// consecutive series in the same metric family can match metric names via
+/// SIMD `memcmp` and skip redundant name scans, duplicate checks, and
+/// escape scans for unchanged labels. Holds no heap state.
+struct PrevLine<'a> {
+    metric_name: &'a [u8],
+    unescaped_mask: u64,
+}
+
 /// Internal entry point that lets the scrape pipeline skip the staleness
 /// identity hash when staleness tracking is disabled (the default).
 pub(crate) fn parse_with_options(
@@ -97,11 +106,15 @@ pub(crate) fn parse_with_options(
     // bodies): avoids scanning the entire body twice before parsing line 1
     // (which evicts the head of multi-MB bodies from L1/L2 cache).
     let estimate = (bytes.len() / 96).saturating_add(1);
-    let mut out = Vec::with_capacity(estimate.min(1 << 16));
+    let mut out: Vec<TimeSeries> = Vec::with_capacity(estimate.min(1 << 16));
 
     let mut line_no: usize = 0;
     let mut pos: usize = 0;
     let len = bytes.len();
+    let mut prev = PrevLine {
+        metric_name: &[],
+        unescaped_mask: 0,
+    };
 
     while pos < len {
         line_no += 1;
@@ -121,7 +134,8 @@ pub(crate) fn parse_with_options(
             end -= 1;
         }
 
-        if let Some(series) = parse_line(
+        let prev_labels = out.last().map_or(&[][..], |s| s.labels.as_slice());
+        if let Some((series, next_prev)) = parse_line(
             body,
             line_start,
             end,
@@ -129,7 +143,10 @@ pub(crate) fn parse_with_options(
             default_timestamp_ms,
             honor_timestamps,
             compute_identity_hash,
+            &prev,
+            prev_labels,
         )? {
+            prev = next_prev;
             out.push(series);
         }
     }
@@ -186,6 +203,60 @@ fn is_name_continue(b: u8, allow_colon: bool) -> bool {
     NAME_CLASS[b as usize] & mask != 0
 }
 
+const fn splat(b: u8) -> u64 {
+    u64::from_le_bytes([b; 8])
+}
+
+/// Advance `i` past all name-continuation bytes (`[a-zA-Z0-9_]` plus `:` when
+/// `allow_colon`) within `bytes[..end]` using 8-byte SWAR classification.
+#[inline]
+fn scan_name_continue(bytes: &[u8], mut i: usize, end: usize, allow_colon: bool) -> usize {
+    const HIGH_BITS: u64 = splat(0x80);
+    const LOWER_BIT: u64 = splat(0x20);
+    const ALPHA_LO: u64 = splat(0x80 - b'a');
+    const ALPHA_HI: u64 = splat(0x7f - b'z');
+    const DIGIT_LO: u64 = splat(0x80 - b'0');
+    const UNDER: u64 = splat(b'_');
+    const ONES: u64 = splat(0x01);
+
+    let digit_hi = if allow_colon {
+        splat(0x7f - b':')
+    } else {
+        splat(0x7f - b'9')
+    };
+
+    while i + 8 <= end {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if w & HIGH_BITS != 0 {
+            break;
+        }
+        let lc = w | LOWER_BIT;
+        let is_alpha = (lc + ALPHA_LO) & !(lc + ALPHA_HI);
+        let is_digit = (w + DIGIT_LO) & !(w + digit_hi);
+        let u = w ^ UNDER;
+        let is_under = u.wrapping_sub(ONES) & !u;
+        let valid = (is_alpha | is_digit | is_under) & HIGH_BITS;
+        if valid != HIGH_BITS {
+            let invalid = !valid & HIGH_BITS;
+            return i + (invalid.trailing_zeros() as usize / 8);
+        }
+        i += 8;
+    }
+    while i < end && is_name_continue(bytes[i], allow_colon) {
+        i += 1;
+    }
+    i
+}
+
 /// Whether `name` is a metric name (`allow_colon`) or label name the text
 /// format accepts, so other exposition formats apply the same rules.
 #[inline]
@@ -195,19 +266,119 @@ pub(crate) fn is_valid_name(name: &str, allow_colon: bool) -> bool {
         && bytes.all(|b| is_name_continue(b, allow_colon))
 }
 
+/// Parse a metric value starting at `bytes[i]` in a single pass, fast-pathing
+/// non-negative ASCII integers up to 15 digits (lossless in `f64`). Returns
+/// `(value, next_index)`.
+#[inline]
+fn scan_and_parse_value(
+    body: &str,
+    i: usize,
+    end: usize,
+    line_no: usize,
+) -> Result<(f64, usize), ParseError> {
+    let bytes = body.as_bytes();
+    let first = bytes[i];
+    if first.is_ascii_digit() {
+        let mut acc = u64::from(first - b'0');
+        let mut j = i + 1;
+        let mut digits = 1usize;
+        while j < end {
+            let d = bytes[j].wrapping_sub(b'0');
+            if d < 10 {
+                acc = acc * 10 + u64::from(d);
+                digits += 1;
+                j += 1;
+                if digits > 15 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if digits <= 15 && (j == end || is_space(bytes[j])) {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "at most 15 decimal digits (< 10^15 < 2^53), exact in f64"
+            )]
+            return Ok((acc as f64, j));
+        }
+        while j < end && !is_space(bytes[j]) {
+            j += 1;
+        }
+        let tok = str_from(body, i, j);
+        let value = parse_value_slow(tok)
+            .ok_or_else(|| ParseError::new(line_no, format!("invalid value: {tok:?}")))?;
+        return Ok((value, j));
+    }
+    let mut j = i + 1;
+    while j < end && !is_space(bytes[j]) {
+        j += 1;
+    }
+    let tok = str_from(body, i, j);
+    let value = parse_value_slow(tok)
+        .ok_or_else(|| ParseError::new(line_no, format!("invalid value: {tok:?}")))?;
+    Ok((value, j))
+}
+
+/// Parse trailing optional timestamp and/or `OpenMetrics` exemplar after the
+/// value token.
+#[cold]
+fn parse_trailing(
+    body: &str,
+    mut i: usize,
+    end: usize,
+    line_no: usize,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+) -> Result<i64, ParseError> {
+    let bytes = body.as_bytes();
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    let mut timestamp = default_timestamp_ms;
+    if i < end && bytes[i] != b'#' {
+        let ts_start = i;
+        while i < end && !is_space(bytes[i]) {
+            i += 1;
+        }
+        let ts_tok = str_from(body, ts_start, i);
+        let parsed = parse_timestamp(ts_tok)
+            .ok_or_else(|| ParseError::new(line_no, format!("invalid timestamp: {ts_tok:?}")))?;
+        if honor_timestamps {
+            timestamp = parsed;
+        }
+        while i < end && is_space(bytes[i]) {
+            i += 1;
+        }
+    }
+    if i < end && bytes[i] != b'#' {
+        return Err(ParseError::new(
+            line_no,
+            format!("unexpected trailing content: {:?}", str_from(body, i, end)),
+        ));
+    }
+    Ok(timestamp)
+}
+
 /// Parse a single (already delimited) line.
 ///
 /// `start..end` is the line content excluding the newline and trailing `\r`.
 /// Returns `Ok(None)` for blank and comment lines.
-fn parse_line(
-    body: &str,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parser hot-path helper taking borrowed line/previous-line context"
+)]
+fn parse_line<'a>(
+    body: &'a str,
     start: usize,
     end: usize,
     line_no: usize,
     default_timestamp_ms: i64,
     honor_timestamps: bool,
     compute_identity_hash: bool,
-) -> Result<Option<TimeSeries>, ParseError> {
+    prev: &PrevLine<'a>,
+    prev_labels: &[Label],
+) -> Result<Option<(TimeSeries, PrevLine<'a>)>, ParseError> {
     let bytes = body.as_bytes();
     let mut i = start;
 
@@ -216,29 +387,33 @@ fn parse_line(
         i += 1;
     }
 
-    // Blank line.
-    if i >= end {
-        return Ok(None);
-    }
-
-    // Comment line (# HELP, # TYPE, # EOF, ...).
-    if bytes[i] == b'#' {
+    // Blank or comment line (# HELP, # TYPE, # EOF, ...).
+    if i >= end || bytes[i] == b'#' {
         return Ok(None);
     }
 
     // --- metric name ---
-    if !is_name_start(bytes[i], true) {
-        return Err(ParseError::new(
-            line_no,
-            format!("invalid start of metric name: {:?}", bytes[i] as char),
-        ));
-    }
+    // Consecutive lines overwhelmingly belong to the same metric family;
+    // compare against the previously validated metric name via SIMD memcmp
+    // before falling back to byte classification.
     let name_start = i;
-    i += 1;
-    while i < end && is_name_continue(bytes[i], true) {
-        i += 1;
+    let prev_len = prev.metric_name.len();
+    if prev_len > 0
+        && end - i >= prev_len
+        && &bytes[i..i + prev_len] == prev.metric_name
+        && (i + prev_len == end || !is_name_continue(bytes[i + prev_len], true))
+    {
+        i += prev_len;
+    } else {
+        if !is_name_start(bytes[i], true) {
+            return Err(ParseError::new(
+                line_no,
+                format!("invalid start of metric name: {:?}", bytes[i] as char),
+            ));
+        }
+        i = scan_name_continue(bytes, i + 1, end, true);
     }
-    // Metric name is ASCII by construction, so this slice is valid UTF-8.
+    let metric_name_bytes = &bytes[name_start..i];
     let metric_name = str_from(body, name_start, i);
     // End of the series' raw identity bytes (name, extended past the label
     // set below). Hashed for staleness tracking while the line is cache-hot.
@@ -251,17 +426,26 @@ fn parse_line(
     let mut labels: Vec<Label> = Vec::with_capacity(12);
     labels.push(Label::new(METRIC_NAME_LABEL, metric_name));
 
-    // Optional whitespace between name and '{' or value. Prometheus is strict
-    // here, but we are lenient.
+    // Optional whitespace between name and '{' or value.
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
 
     // --- optional label set ---
+    let mut unescaped_mask = 0u64;
     if i < end && bytes[i] == b'{' {
-        i = parse_labels(body, i, end, line_no, &mut labels)?;
+        let (next, mask) = parse_labels(
+            body,
+            i,
+            end,
+            line_no,
+            &mut labels,
+            prev_labels,
+            prev.unescaped_mask,
+        )?;
+        i = next;
+        unescaped_mask = mask;
         identity_end = i;
-        // Optional whitespace before value.
         while i < end && is_space(bytes[i]) {
             i += 1;
         }
@@ -271,71 +455,45 @@ fn parse_line(
     if i >= end {
         return Err(ParseError::new(line_no, "missing value"));
     }
-    let value_start = i;
-    while i < end && !is_space(bytes[i]) {
-        i += 1;
-    }
-    let value_tok = str_from(body, value_start, i);
-    let value = parse_value(value_tok)
-        .ok_or_else(|| ParseError::new(line_no, format!("invalid value: {value_tok:?}")))?;
+    let (value, next_i) = scan_and_parse_value(body, i, end, line_no)?;
+    i = next_i;
 
-    // Skip whitespace after value.
-    while i < end && is_space(bytes[i]) {
-        i += 1;
-    }
-
-    // --- optional timestamp / exemplar ---
-    let mut timestamp = default_timestamp_ms;
-    if i < end && bytes[i] != b'#' {
-        // Timestamp token.
-        let ts_start = i;
-        while i < end && !is_space(bytes[i]) {
-            i += 1;
-        }
-        let ts_tok = str_from(body, ts_start, i);
-        let parsed = parse_timestamp(ts_tok)
-            .ok_or_else(|| ParseError::new(line_no, format!("invalid timestamp: {ts_tok:?}")))?;
-        if honor_timestamps {
-            timestamp = parsed;
-        }
-
-        // Skip whitespace after timestamp.
-        while i < end && is_space(bytes[i]) {
-            i += 1;
-        }
-    }
-
-    // After value (and optional timestamp) only an exemplar (starting with '#')
-    // is allowed; anything else is garbage.
-    if i < end {
-        if bytes[i] == b'#' {
-            // OpenMetrics exemplar suffix: ignore the remainder of the line.
-        } else {
-            return Err(ParseError::new(
-                line_no,
-                format!("unexpected trailing content: {:?}", str_from(body, i, end)),
-            ));
-        }
-    }
+    // --- optional timestamp / exemplar (rare: most lines end right after
+    // value) ---
+    let timestamp = if i < end {
+        parse_trailing(
+            body,
+            i,
+            end,
+            line_no,
+            default_timestamp_ms,
+            honor_timestamps,
+        )?
+    } else {
+        default_timestamp_ms
+    };
 
     // The series' staleness identity: one hash over the contiguous raw
     // identity bytes (metric name through the closing '}'), computed here
-    // where they sit in L1 — re-hashing the ~15 finalized label strings
-    // per series later was 11% of live CPU. Identical raw lines re-parsed
-    // from the retained body reproduce the identical hash by construction.
-    // Skipped completely when staleness tracking is disabled.
+    // where they sit in L1. Skipped completely when staleness tracking is off.
     let identity_hash = if compute_identity_hash {
         crate::hash::hash_bytes(&bytes[name_start..identity_end])
     } else {
         0
     };
 
-    Ok(Some(TimeSeries {
-        labels,
-        sample: Sample { value, timestamp },
-        identity_hash,
-        histogram: None,
-    }))
+    Ok(Some((
+        TimeSeries {
+            labels,
+            sample: Sample { value, timestamp },
+            identity_hash,
+            histogram: None,
+        },
+        PrevLine {
+            metric_name: metric_name_bytes,
+            unescaped_mask,
+        },
+    )))
 }
 
 /// Reject a label name that repeats one already parsed (including `__name__`,
@@ -394,21 +552,68 @@ fn record_label_name(name: &str, labels: &[Label], seen: &mut Option<HashSet<Com
     }
 }
 
+/// Try matching the label at `bytes[i..end]` against `prev_label` (name, and
+/// value if `prev_unescaped`). Returns `Ok(Some((next_i, unescaped)))` when the
+/// name matched `prev_label.name` followed by `="`, or `Ok(None)` to fall back
+/// to general parsing.
+#[inline]
+fn try_parse_prev_label(
+    body: &str,
+    i: usize,
+    end: usize,
+    line_no: usize,
+    prev_label: &Label,
+    prev_unescaped: bool,
+    labels: &mut Vec<Label>,
+) -> Result<Option<(usize, bool)>, ParseError> {
+    let bytes = body.as_bytes();
+    let pname = prev_label.name.as_bytes();
+    if end - i <= pname.len() + 1
+        || &bytes[i..i + pname.len()] != pname
+        || bytes[i + pname.len()] != b'='
+        || bytes[i + pname.len() + 1] != b'"'
+    {
+        return Ok(None);
+    }
+    let quote_pos = i + pname.len() + 1;
+    let content_start = quote_pos + 1;
+    if prev_unescaped {
+        let pval = prev_label.value.as_bytes();
+        if end - content_start > pval.len()
+            && &bytes[content_start..content_start + pval.len()] == pval
+            && bytes[content_start + pval.len()] == b'"'
+        {
+            labels.push(prev_label.clone());
+            return Ok(Some((content_start + pval.len() + 1, true)));
+        }
+    }
+    let (value, next, unescaped) = parse_label_value(body, quote_pos, end, line_no)?;
+    labels.push(Label {
+        name: prev_label.name.clone(),
+        value,
+    });
+    Ok(Some((next, unescaped)))
+}
+
 /// Parse the label set starting at `bytes[open]` (which must be `{`). Returns
-/// the index just past the closing `}`.
+/// `(index_past_close_brace, unescaped_value_bitmask)`.
 fn parse_labels(
     body: &str,
     open: usize,
     end: usize,
     line_no: usize,
     labels: &mut Vec<Label>,
-) -> Result<usize, ParseError> {
+    prev_labels: &[Label],
+    prev_unescaped: u64,
+) -> Result<(usize, u64), ParseError> {
     let bytes = body.as_bytes();
     debug_assert_eq!(bytes[open], b'{');
     let mut i = open + 1;
     // Duplicate-name index, built only once a line carries more labels than
     // `DUPLICATE_SCAN_LINEAR_LIMIT`; below that the linear scan is cheaper.
     let mut seen: Option<HashSet<CompactString>> = None;
+    let mut matched_prev_names = true;
+    let mut unescaped_mask = 0u64;
 
     loop {
         // Skip whitespace.
@@ -423,8 +628,45 @@ fn parse_labels(
         }
         // Closing brace (possibly after a trailing comma or empty set).
         if bytes[i] == b'}' {
-            return Ok(i + 1);
+            return Ok((i + 1, unescaped_mask));
         }
+
+        let k = labels.len();
+        // Fast path: match the label name (and value if escape-free) at the
+        // same position in the previous line. While `matched_prev_names` holds
+        // and `k <= DUPLICATE_SCAN_LINEAR_LIMIT`, `prev_labels[..=k]` was
+        // already validated unique and non-`__name__`.
+        if matched_prev_names
+            && k <= DUPLICATE_SCAN_LINEAR_LIMIT
+            && let Some(prev_label) = prev_labels.get(k)
+            && let Some((next, unescaped)) = try_parse_prev_label(
+                body,
+                i,
+                end,
+                line_no,
+                prev_label,
+                (prev_unescaped & (1u64 << k)) != 0,
+                labels,
+            )?
+        {
+            i = next;
+            if unescaped {
+                unescaped_mask |= 1u64 << k;
+            }
+            if i < end && bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if i < end && bytes[i] == b'}' {
+                return Ok((i + 1, unescaped_mask));
+            }
+            i = finish_label_delimiter(bytes, i, end, line_no)?;
+            if bytes[i - 1] == b'}' {
+                return Ok((i, unescaped_mask));
+            }
+            continue;
+        }
+        matched_prev_names = false;
 
         // --- label name ---
         if !is_name_start(bytes[i], false) {
@@ -434,10 +676,7 @@ fn parse_labels(
             ));
         }
         let name_start = i;
-        i += 1;
-        while i < end && is_name_continue(bytes[i], false) {
-            i += 1;
-        }
+        i = scan_name_continue(bytes, i + 1, end, false);
         let name = str_from(body, name_start, i);
 
         check_label_name(name, line_no, labels, seen.as_ref())?;
@@ -465,43 +704,52 @@ fn parse_labels(
         }
 
         // --- label value (double-quoted) ---
-        let (value, next) = parse_label_value(body, i, end, line_no)?;
+        let (value, next, unescaped) = parse_label_value(body, i, end, line_no)?;
         i = next;
 
         labels.push(Label::new(name, value));
+        if unescaped && k <= DUPLICATE_SCAN_LINEAR_LIMIT {
+            unescaped_mask |= 1u64 << k;
+        }
         record_label_name(name, labels, &mut seen);
 
-        // Skip whitespace after value.
-        while i < end && is_space(bytes[i]) {
-            i += 1;
-        }
-        if i >= end {
-            return Err(ParseError::new(
-                line_no,
-                "unterminated label set (expected '}')",
-            ));
-        }
-        match bytes[i] {
-            b',' => {
-                i += 1;
-                // Loop; a following '}' (trailing comma) is handled at the top.
-            }
-            b'}' => return Ok(i + 1),
-            other => {
-                return Err(ParseError::new(
-                    line_no,
-                    format!(
-                        "expected ',' or '}}' after label value, found {:?}",
-                        other as char
-                    ),
-                ));
-            }
+        i = finish_label_delimiter(bytes, i, end, line_no)?;
+        if bytes[i - 1] == b'}' {
+            return Ok((i, unescaped_mask));
         }
     }
 }
 
+#[inline]
+fn finish_label_delimiter(
+    bytes: &[u8],
+    mut i: usize,
+    end: usize,
+    line_no: usize,
+) -> Result<usize, ParseError> {
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end {
+        return Err(ParseError::new(
+            line_no,
+            "unterminated label set (expected '}')",
+        ));
+    }
+    match bytes[i] {
+        b',' | b'}' => Ok(i + 1),
+        other => Err(ParseError::new(
+            line_no,
+            format!(
+                "expected ',' or '}}' after label value, found {:?}",
+                other as char
+            ),
+        )),
+    }
+}
+
 /// Parse a double-quoted label value starting at `bytes[open]` (the opening
-/// `"`). Returns the decoded value and the index just past the closing quote.
+/// `"`). Returns `(decoded_value, index_past_closing_quote, was_unescaped)`.
 ///
 /// Fast path: when the value contains no backslash, the raw slice is validated
 /// as UTF-8 and copied once. Slow path (backslash present) decodes escapes
@@ -511,7 +759,7 @@ fn parse_label_value(
     open: usize,
     end: usize,
     line_no: usize,
-) -> Result<(compact_str::CompactString, usize), ParseError> {
+) -> Result<(compact_str::CompactString, usize, bool), ParseError> {
     let bytes = body.as_bytes();
     debug_assert_eq!(bytes[open], b'"');
     let content_start = open + 1;
@@ -547,7 +795,7 @@ fn parse_label_value(
     if !has_escape {
         let s = utf8_from(body, content_start, close, line_no)?;
         // Values up to 24 bytes are stored inline — no allocation.
-        return Ok((compact_str::CompactString::from(s), close + 1));
+        return Ok((compact_str::CompactString::from(s), close + 1, true));
     }
 
     // Slow path: decode escapes.
@@ -584,39 +832,7 @@ fn parse_label_value(
         }
     }
 
-    Ok((decoded.into(), close + 1))
-}
-
-/// Parse a metric value. Fast-paths non-negative ASCII integers up to 15
-/// digits (exact in `f64`, covering ~85-90% of real samples such as counters
-/// and histogram bucket counts); otherwise defers to `f64::from_str` (with
-/// leading `+` fallback for `+Inf`).
-#[inline]
-fn parse_value(tok: &str) -> Option<f64> {
-    let bytes = tok.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    if bytes.len() <= 15 {
-        let mut acc: u64 = 0;
-        let mut all_digits = true;
-        for &b in bytes {
-            let d = b.wrapping_sub(b'0');
-            if d >= 10 {
-                all_digits = false;
-                break;
-            }
-            acc = acc * 10 + u64::from(d);
-        }
-        if all_digits {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "at most 15 decimal digits (< 10^15 < 2^53), exact in f64"
-            )]
-            return Some(acc as f64);
-        }
-    }
-    parse_value_slow(tok)
+    Ok((decoded.into(), close + 1, false))
 }
 
 #[cold]
@@ -1107,5 +1323,40 @@ rpc_duration_seconds_count 2693
         assert_ne!(one("m{a=\"b\",c=\"d\"} 1"), one("m{c=\"d\",a=\"b\"} 1"));
         // Nonzero for plain series (zero is reserved for synthetics).
         assert_ne!(one("m 1"), 0);
+    }
+
+    #[test]
+    fn swar_name_scan_matches_scalar_for_all_bytes_and_lanes() {
+        for allow_colon in [false, true] {
+            for lane in 0..8usize {
+                for byte in 0u8..=255 {
+                    let mut buf = [b'a'; 16];
+                    buf[lane] = byte;
+                    let got = scan_name_continue(&buf, 0, buf.len(), allow_colon);
+                    let expected = if is_name_continue(byte, allow_colon) {
+                        buf.len()
+                    } else {
+                        lane
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "allow_colon={allow_colon} lane={lane} byte={byte:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prev_line_fast_path_rejects_escapes_and_duplicates() {
+        // Line 1 has an escaped backslash (decoded as `a\b`); line 2 has a raw
+        // `\b` which is an invalid escape and MUST NOT match line 1's decoded
+        // value via the unescaped-value fast path.
+        let body = "m{k=\"a\\\\b\"} 1\nm{k=\"a\\b\"} 2\n";
+        assert!(parse(body, TS, true).is_err());
+
+        // Line 2 matches prefix label `a` from line 1, then duplicates `a`.
+        let dup = "m{a=\"1\",b=\"2\"} 1\nm{a=\"1\",a=\"2\"} 2\n";
+        assert!(parse(dup, TS, true).is_err());
     }
 }

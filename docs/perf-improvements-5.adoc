@@ -1,0 +1,236 @@
+= Performance improvements, round 6
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the sixth optimization round (2026-12-04), built on
+top of round 5 (`8e97b2e`, see `perf-improvements-4.adoc`).
+
+This round focused on safe SIMD / SWAR techniques, branchless encoding, and
+schema-aware fast paths across consecutive series, while preserving
+`unsafe_code = "forbid"`, stable Rust (`1.98.0`), zero new crate
+dependencies (keeping `Cargo.lock` and `MODULE.bazel.lock` untouched), and
+the 48-byte `Label` size guard.
+
+== SIMD constraints and approach
+
+Direct `std::arch` intrinsics require `unsafe` (forbidden by
+`Cargo.toml`) and `std::simd` (`portable_simd`) requires nightly Rust
+(whereas `MODULE.bazel` pins stable `1.98.0`). Within those constraints,
+this round extracts hardware SIMD and word-level parallelism via four safe
+mechanisms:
+
+. *SIMD `memcmp` via slice equality* (`&bytes[..n] == prev`) for repeated
+  metric names and label names/values across consecutive lines.
+. *64-bit SWAR (SIMD Within A Register)* classifying 8 ASCII bytes per
+  iteration in `parser::scan_name_continue` with `trailing_zeros() / 8`
+  stopping-byte location.
+. *Auto-vectorizable packed loops* (`u32 -> u8` narrowing in RW2.0 when
+  `symbols.len() <= 128`) and branchless 1-or-2-byte varint encoding (when
+  `symbols.len() <= 16384`).
+. *`memchr`* (already a direct dependency, runtime-dispatched AVX2/SSE2/NEON)
+  retained for line splitting, quote/escape scanning and relabel delimiters.
+
+== Baseline (`round6-base`, commit `8e97b2e`)
+
+* Training workload (release build, 7 committed corpus bodies, checksum
+  `29fecd2ebff3f950`): median *3.689 s* (`3.689` / `3.690` / `3.643`).
+* Criterion baseline saved as `round6-base` at `8e97b2e` (see table below).
+
+== Changes
+
+=== 1. Text exposition parser: SWAR name scan, previous-line schema memoization & single-pass integer scan — *done, −19.6%..−28.0%*
+
+File: `src/parser.rs`.
+
+* *8-byte SWAR `scan_name_continue`:* Classifies 8 ASCII bytes in parallel
+  in a `u64` (`[a-zA-Z0-9_]` plus optional `:`), locating the first
+  non-name byte via `(!valid & HIGH_BITS).trailing_zeros() / 8`. Covered by
+  an exhaustive test over all 256 byte values in all 8 lanes for both
+  `allow_colon = false` and `true`.
+* *Previous-line schema memoization (`PrevLine` + `try_parse_prev_label`):*
+  Consecutive exposition lines overwhelmingly belong to the same metric
+  family and share label names (and leading label values across histogram
+  buckets). Matching the previous validated metric name via SIMD `memcmp`
+  skips byte classification; matching previous label names in order (up to
+  `DUPLICATE_SCAN_LINEAR_LIMIT`) skips both name scanning and the O(K^2)
+  duplicate check. A per-line `unescaped_mask: u64` tracks which previous
+  values were escape-free so matching raw bytes skip `memchr2` and UTF-8
+  boundary checks while still rejecting invalid escapes on subsequent lines
+  (covered by `prev_line_fast_path_rejects_escapes_and_duplicates`).
+* *Single-pass integer value scan+parse (`scan_and_parse_value`):* Scans
+  and accumulates non-negative ASCII integers up to 15 digits in one pass
+  and skips `#[cold] parse_trailing` immediately when the value reaches EOL
+  (the 99% case without explicit timestamps or exemplars).
+
+=== 2. Remote-write 2.0 encoder: stack `prev_refs` cache, incremental `prev_packed` & branchless varints — *done, −7.4% encode / −5.1% encode+snappy*
+
+File: `src/remote_write.rs`.
+
+* *Stack `prev_refs` cache & incremental `prev_packed` delta:* For series
+  matching the previous series' label count (≤32 labels), keeps the
+  previous series' refs in a stack array `[u32; 64]`, updates only changed
+  slots and adjusts `packed` incrementally without recomputing `varint_len`
+  for unchanged labels, then appends all refs to `scratch.refs` in one bulk
+  `extend_from_slice`.
+* *Shifted-position memoization (`find_prev_label_pos`):* When label count
+  changes by a single inserted/removed label (e.g. `le` between histogram
+  `_bucket` and `_sum`/`_count`), checks `position ± 1` so unchanged labels
+  after the insertion point still hit memoization.
+* *Auto-vectorizable / branchless varint writes (`write_v2_float_series_framed`):*
+  Uses a plain `u32 -> u8` loop when `symbols.len() <= 0x80`, and a
+  branchless 1-or-2-byte varint write (`hi = r >> 7`, `is_two = hi != 0`,
+  `pos += 1 + is_two`) when `symbols.len() <= 0x4000`, removing branch
+  mispredictions between 1-byte and 2-byte symbol references.
+
+=== 3. Remote-write 1.0 encoder: combined label headers & stack-framed samples — *done, −3.3%..−3.5%*
+
+File: `src/model.rs`.
+
+* Combines `[TAG1_LEN, len, TAG1_LEN, name_len]` into a single 4-byte
+  `extend_from_slice` in `put_label_field` for the common `< 128`-byte case.
+* Writes float `Sample` headers + fields into a 24-byte stack buffer in
+  `TimeSeries::put_value` and appends in a single `extend_from_slice`.
+
+=== 4. Protobuf exposition parser: previous-metric label-schema skip & single-pass `format_float` — *done, −11.2%*
+
+File: `src/protobuf.rs`.
+
+* Skips `is_valid_name` and the duplicate-label scan in `base_labels` when
+  all label names match the preceding metric in the same `MetricFamily` in
+  order.
+* Fast-paths `format_float` for `±0.0` and values strictly inside
+  `[1.001e-4, 999_999.0)` (guaranteed decimal exponent in `-4..6`),
+  formatting once via `Display` into an inline `CompactString` instead of
+  formatting `{value:e}` first just to inspect the exponent.
+
+=== 5. Relabeling: inline `CompactString` join buffer — *done, −16.5% on PGO 4-rule chain*
+
+File: `src/relabel.rs`.
+
+* Changed `Scratch::val` from `String` to `CompactString`, keeping
+  multi-source joins ≤24 bytes (e.g. `http_requests_total@0.5`, `GET_200`)
+  inline on the stack with zero heap allocations in single-call `process()`.
+
+=== Rejected experiments
+
+* *4-lane unrolled `hash_bytes` (`src/hash.rs`):* Tested a 32-byte 4-lane
+  path alongside the 2-lane and ≤8-byte paths. Regressed `parser/parse_10000`
+  by +8.8%, `protobuf_parse` by +8.6%, and `remote_write_encode_v2` by
+  +3.0% due to larger inlined code size and extra remainder branches on
+  9–80 byte inputs. Reverted to the 2-lane form (keeping the new `len=1..80`
+  test).
+* *SWAR inside `is_valid_name` (`src/parser.rs`):* Regressed `protobuf_parse`
+  because most label names (`code`, `path`, `method`, `le`) are <8 bytes
+  and paid the SWAR entry check before falling through to the scalar tail.
+  Kept `scan_name_continue` SWAR for raw exposition scanning and restored
+  the tight scalar loop in `is_valid_name`.
+* *Pre-summing `total_refs` in `encode_v2_into`:* Added a full pass over
+  `batch` before Pass 1 even when `scratch.refs` capacity was already warm;
+  removed.
+
+== Round-6 result
+
+=== PGO training workload (7 real corpus bodies, release build, 3 runs)
+
+[cols="2,1,1,1,2",options="header"]
+|===
+|Build |Wall (median) |User |Sys |Checksum
+
+|Pre-round-5 baseline
+|5.059 s
+|4.952 s
+|0.087 s
+|`29fecd2ebff3f950`
+
+|Round 5 (`8e97b2e`)
+|3.689 s (`3.689` / `3.690` / `3.643`)
+|3.675 s
+|0.008 s
+|`29fecd2ebff3f950`
+
+|Round 6
+|*3.478 s* (`3.544` / `3.474` / `3.478`)
+|*3.464 s*
+|*0.008 s*
+|`29fecd2ebff3f950`
+|===
+
+*−5.7% vs round 5* (*−31.3% / 1.45× faster cumulative* vs pre-round-5) with
+an identical checksum.
+
+=== Criterion comparison vs `round6-base` (and cumulative vs `round5-base`)
+
+[cols="3,1,1,1,1",options="header"]
+|===
+|Benchmark |`round6-base` |Round 6 |vs Round 5 |vs Pre-Round-5
+
+|`parser/parse_100_series`
+|10.40 µs
+|*7.46 µs* (869 MiB/s)
+|*−28.0%*
+|*−36.4%*
+
+|`parser/parse_1000_series`
+|108.4 µs
+|*86.7 µs* (755 MiB/s)
+|*−19.6%*
+|*−29.1%*
+
+|`parser/parse_10000_series`
+|1.106 ms
+|*883.5 µs* (763 MiB/s)
+|*−20.0%*
+|*−29.7%*
+
+|`protobuf_parse/mixed_metrics`
+|196.1 µs
+|*173.3 µs* (210 MiB/s)
+|*−11.2%*
+|*−24.9%*
+
+|`relabel/pgo_7_labels_4_rules`
+|205.8 ns
+|*169.3 ns*
+|*−16.5%*
+|*−53.4%*
+
+|`relabel/6_labels_3_rules`
+|130.9 ns
+|131.0 ns
+|+0.2% (noise)
+|−11.1%
+
+|`remote_write_encode_v2/cilium_corpus_encode_only`
+|197.4 µs
+|*182.3 µs* (10.99 Melem/s)
+|*−7.4%*
+|*−34.8%*
+
+|`remote_write_encode_v2/cilium_corpus_snappy`
+|273.3 µs
+|*259.3 µs* (7.73 Melem/s)
+|*−5.1%*
+|*−27.0%*
+
+|`remote_write_encode/protobuf_snappy_500_series`
+|40.68 µs
+|*39.30 µs* (12.72 Melem/s)
+|*−3.5%*
+|*−18.0%*
+
+|`remote_write_encode/protobuf_snappy_2000_series`
+|166.5 µs
+|*160.5 µs* (12.46 Melem/s)
+|*−3.3%*
+|*−16.5%*
+|===
+
+== Verification
+
+* `cargo clippy --all-targets --all-features -- -D warnings`: clean (0 warnings).
+* `cargo nextest run --all-targets --all-features`: all tests pass, including:
+  ** exhaustive 256×8×2 SWAR vs scalar parity test (`swar_name_scan_matches_scalar_for_all_bytes_and_lanes`);
+  ** previous-line escape and duplicate rejection test (`prev_line_fast_path_rejects_escapes_and_duplicates`);
+  ** `hash_bytes` coverage across lengths 1..=80;
+  ** RW1.0 and RW2.0 byte-parity tests (including `pgo-corpus/cilium-agent.prom`).
+* `rustfmt +nightly --edition 2024` clean across all modified files.

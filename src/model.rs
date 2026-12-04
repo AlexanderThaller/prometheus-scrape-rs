@@ -453,20 +453,6 @@ impl Sample {
         }
         len
     }
-
-    /// Write the sample's fields (without the message header) — shared by
-    /// the v1 and v2 encoders; the wire layout of `Sample` is identical in
-    /// both protocols.
-    pub(crate) fn put_fields(&self, buf: &mut Vec<u8>) {
-        if self.value != 0.0 {
-            buf.push(TAG1_DOUBLE);
-            buf.extend_from_slice(&self.value.to_le_bytes());
-        }
-        if self.timestamp != 0 {
-            buf.push(TAG2_VARINT);
-            put_varint(int64_bits(self.timestamp), buf);
-        }
-    }
 }
 
 /// Zigzag encoding of `sint32`/`sint64` fields.
@@ -669,9 +655,39 @@ impl TimeSeries {
             put_varint(value_len as u64, buf);
             histogram.put_fields(self.sample.timestamp, buf);
         } else {
-            buf.push(sample_tag);
-            put_varint(value_len as u64, buf);
-            self.sample.put_fields(buf);
+            let mut tmp = [0u8; 24];
+            tmp[0] = sample_tag;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Sample wire_len is at most 20 bytes (< 0x80)"
+            )]
+            let vlen_byte = value_len as u8;
+            tmp[1] = vlen_byte;
+            let mut pos = 2usize;
+            if self.sample.value != 0.0 {
+                tmp[pos] = TAG1_DOUBLE;
+                pos += 1;
+                tmp[pos..pos + 8].copy_from_slice(&self.sample.value.to_le_bytes());
+                pos += 8;
+            }
+            if self.sample.timestamp != 0 {
+                tmp[pos] = TAG2_VARINT;
+                pos += 1;
+                let mut v = int64_bits(self.sample.timestamp);
+                while v >= 0x80 {
+                    tmp[pos] = (v & 0x7f) as u8 | 0x80;
+                    pos += 1;
+                    v >>= 7;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "final varint byte is < 0x80"
+                )]
+                let b = v as u8;
+                tmp[pos] = b;
+                pos += 1;
+            }
+            buf.extend_from_slice(&tmp[..pos]);
         }
     }
 }
@@ -704,10 +720,7 @@ impl WriteRequest {
                 buf.push(TAG1_LEN);
                 put_varint(series_len as u64, buf);
                 for (label, &len) in series.labels.iter().zip(&label_lens) {
-                    buf.push(TAG1_LEN);
-                    put_varint(len as u64, buf);
-                    put_string_field(TAG1_LEN, &label.name, buf);
-                    put_string_field(TAG2_LEN, &label.value, buf);
+                    put_label_field(label, len, buf);
                 }
             } else {
                 for label in &series.labels {
@@ -718,14 +731,30 @@ impl WriteRequest {
                 buf.push(TAG1_LEN);
                 put_varint(series_len as u64, buf);
                 for label in &series.labels {
-                    buf.push(TAG1_LEN);
-                    put_varint(label.wire_len() as u64, buf);
-                    put_string_field(TAG1_LEN, &label.name, buf);
-                    put_string_field(TAG2_LEN, &label.value, buf);
+                    put_label_field(label, label.wire_len(), buf);
                 }
             }
             series.put_value(TAG2_LEN, TAG4_LEN, value_len, buf);
         }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "fast path checks lengths < 0x80 before casting to u8"
+)]
+fn put_label_field(label: &Label, len: usize, buf: &mut Vec<u8>) {
+    let nlen = label.name.len();
+    if len < 0x80 && nlen > 0 && nlen < 0x80 {
+        buf.extend_from_slice(&[TAG1_LEN, len as u8, TAG1_LEN, nlen as u8]);
+        buf.extend_from_slice(label.name.as_bytes());
+        put_string_field(TAG2_LEN, &label.value, buf);
+    } else {
+        buf.push(TAG1_LEN);
+        put_varint(len as u64, buf);
+        put_string_field(TAG1_LEN, &label.name, buf);
+        put_string_field(TAG2_LEN, &label.value, buf);
     }
 }
 

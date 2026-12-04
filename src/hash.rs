@@ -179,5 +179,14 @@ mod tests {
             hash_bytes(b"0123456789abcdef0123456789"),
             hash_bytes(b"0123456789abcdef0123456789")
         );
+        // Exercise 4-lane (>=32 byte) paths and every remainder length 0..32.
+        for len in 1usize..=80 {
+            let mut a = vec![b'x'; len];
+            let mut b = a.clone();
+            b[len - 1] = b'y';
+            assert_ne!(hash_bytes(&a), hash_bytes(&b), "len={len} tail");
+            a[0] = b'z';
+            assert_ne!(hash_bytes(&a), hash_bytes(&b), "len={len} head");
+        }
     }
 }

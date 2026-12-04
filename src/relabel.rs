@@ -253,10 +253,12 @@ impl<'de> Deserialize<'de> for AnchoredRegex {
 }
 
 /// Reusable temporary buffers for batch relabeling so multi-source joins and
-/// regex capture expansions do not allocate per series.
+/// regex capture expansions do not allocate per series. `val` is a
+/// [`CompactString`] so single-call `process()` joins ≤24 bytes stay inline
+/// on the stack with zero heap allocations.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
-    val: String,
+    val: CompactString,
     target: String,
     replacement: String,
 }
@@ -333,13 +335,13 @@ impl LabelSet {
     /// Join the values of `source_labels` with `separator`.
     ///
     /// Zero or one source label borrows directly without touching `buf`;
-    /// multiple labels are joined into `buf` (cleared first).
+    /// multiple labels are joined into `buf` (cleared first, inline ≤24 bytes).
     #[inline]
     fn join<'a>(
         &'a self,
         source_labels: &[String],
         separator: &str,
-        buf: &'a mut String,
+        buf: &'a mut CompactString,
     ) -> &'a str {
         match source_labels {
             [] => "",
@@ -475,7 +477,7 @@ enum FastReplace {
 fn try_replace_fast_path(
     set: &LabelSet,
     config: &RelabelConfig,
-    val_buf: &mut String,
+    val_buf: &mut CompactString,
     repl_is_g1: bool,
     repl_plain: bool,
 ) -> FastReplace {

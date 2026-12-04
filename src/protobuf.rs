@@ -284,13 +284,16 @@ fn convert_family(
         MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))?;
 
     out.reserve(family.metric.len());
+    let mut prev_label_start: Option<usize> = None;
     for metric in &mut family.metric {
-        let labels = base_labels(name, &mut metric.label)?;
+        let prev_labels = prev_label_start.map_or(&[][..], |idx| out[idx].labels.as_slice());
+        let labels = base_labels(name, &mut metric.label, prev_labels)?;
         let timestamp = match metric.timestamp_ms {
             // Like Prometheus, an exposed timestamp of 0 means "none".
             Some(timestamp) if options.honor_timestamps && timestamp != 0 => timestamp,
             _ => default_timestamp_ms,
         };
+        let emitted_start = out.len();
         match kind {
             MetricType::Counter | MetricType::Gauge | MetricType::Untyped => {
                 let value = match kind {
@@ -305,6 +308,7 @@ fn convert_family(
                     None,
                     compute_identity_hash,
                 ));
+                prev_label_start = Some(emitted_start);
             }
             MetricType::Summary => {
                 let series = SeriesBuilder {
@@ -315,6 +319,7 @@ fn convert_family(
                 };
                 let empty = dto::Summary::default();
                 series.summary(metric.summary.as_ref().unwrap_or(&empty), out)?;
+                prev_label_start = Some(emitted_start);
             }
             MetricType::Histogram | MetricType::GaugeHistogram => {
                 let mut empty = dto::Histogram::default();
@@ -335,6 +340,7 @@ fn convert_family(
                         Some(Box::new(converted)),
                         compute_identity_hash,
                     ));
+                    prev_label_start = Some(emitted_start);
                 } else {
                     let series = SeriesBuilder {
                         name,
@@ -353,6 +359,7 @@ fn convert_family(
                     if emit_classic {
                         series.classic_histogram(histogram, out)?;
                     }
+                    prev_label_start = Some(emitted_start);
                 }
             }
         }
@@ -364,7 +371,15 @@ fn convert_family(
 /// duplicate names and the per-series label cap. Moves prost's decoded
 /// `String`s into `CompactString` so strings >24 bytes reuse the existing
 /// heap allocation without copying.
-fn base_labels(name: &str, pairs: &mut [dto::LabelPair]) -> Result<Vec<Label>, String> {
+///
+/// When all label names match `prev_labels` (from the preceding metric in the
+/// same family) in order, name syntax and uniqueness were already validated
+/// and both checks are skipped.
+fn base_labels(
+    name: &str,
+    pairs: &mut [dto::LabelPair],
+    prev_labels: &[Label],
+) -> Result<Vec<Label>, String> {
     if pairs.len() + 1 > MAX_LABELS_PER_SERIES {
         return Err(format!(
             "series has more than {MAX_LABELS_PER_SERIES} labels"
@@ -374,8 +389,18 @@ fn base_labels(name: &str, pairs: &mut [dto::LabelPair]) -> Result<Vec<Label>, S
     // as in the text parser.
     let mut labels = Vec::with_capacity(pairs.len() + 12);
     labels.push(Label::new(METRIC_NAME_LABEL, name));
-    for pair in pairs {
+    let mut matched_prev = prev_labels.len() == pairs.len() + 1;
+    for (idx, pair) in pairs.iter_mut().enumerate() {
         let label_name = pair.name.take().unwrap_or_default();
+        if matched_prev && prev_labels[idx + 1].name.as_str() == label_name {
+            let label_value = pair.value.take().unwrap_or_default();
+            labels.push(Label {
+                name: prev_labels[idx + 1].name.clone(),
+                value: CompactString::from(label_value),
+            });
+            continue;
+        }
+        matched_prev = false;
         if !is_valid_name(&label_name, false) {
             return Err(format!("invalid label name {label_name:?}"));
         }
@@ -384,6 +409,9 @@ fn base_labels(name: &str, pairs: &mut [dto::LabelPair]) -> Result<Vec<Label>, S
             name: CompactString::from(label_name),
             value: CompactString::from(label_value),
         });
+    }
+    if matched_prev {
+        return Ok(labels);
     }
     // Small sets (the norm) are scanned; large ones would go quadratic.
     if labels.len() <= 32 {
@@ -817,6 +845,25 @@ fn format_float(value: f64) -> CompactString {
         } else {
             CompactString::const_new("-Inf")
         };
+    }
+    if value == 0.0 {
+        return if value.is_sign_positive() {
+            CompactString::const_new("0.0")
+        } else {
+            CompactString::const_new("-0.0")
+        };
+    }
+    // Fast path: values strictly inside `[1.001e-4, 999_999.0)` are guaranteed
+    // to have decimal exponent in `-4..6`, so format once via `Display` instead
+    // of formatting `{value:e}` first just to inspect the exponent.
+    let abs = value.abs();
+    if (1.001e-4..999_999.0).contains(&abs) {
+        let mut text = CompactString::default();
+        let _ = write!(text, "{value}");
+        if !text.contains('.') {
+            text.push_str(".0");
+        }
+        return text;
     }
     let mut scientific = CompactString::default();
     let _ = write!(scientific, "{value:e}");
