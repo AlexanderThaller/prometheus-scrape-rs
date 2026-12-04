@@ -886,7 +886,8 @@ impl PromDuration {
                 .parse()
                 .map_err(|_err| PromDurationError::NumberOverflow(input.to_owned()))?;
 
-            // Match the longest unit prefix first (needed to distinguish "m" from "ms").
+            // Match the longest unit prefix first (needed to distinguish "m"
+            // from "ms").
             let unit_match = UNITS
                 .iter()
                 .enumerate()

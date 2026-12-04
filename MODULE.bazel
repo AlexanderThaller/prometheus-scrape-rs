@@ -6,8 +6,8 @@ toolchains.toolchain(
     # .rustfmt.toml uses unstable options (imports_granularity, format_strings,
     # ...), so the format check needs a nightly rustfmt even though rustc is
     # stable. This mirrors `cargo +nightly fmt` in CLAUDE.md.
-    rustfmt_version = "nightly/2026-08-25",
-    version = "1.98.0",
+    rustfmt_version = "nightly/2026-12-03",
+    version = "1.100.1",
 )
 use_repo(toolchains, "default_rust_toolchains")
 

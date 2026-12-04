@@ -578,10 +578,10 @@ fn parse_value(tok: &str) -> Option<f64> {
     if tok.is_empty() {
         return None;
     }
-    // `f64::from_str` rejects a leading '+' on infinities in some Rust versions;
-    // strip it for the special forms. It DOES accept "+1.0" etc., so only strip
-    // when the remainder is non-numeric-looking is unnecessary — from_str
-    // handles "+..." for finite numbers. Try direct parse first.
+    // `f64::from_str` rejects a leading '+' on infinities in some Rust
+    // versions; strip it for the special forms. It DOES accept "+1.0" etc., so
+    // only strip when the remainder is non-numeric-looking is unnecessary —
+    // from_str handles "+..." for finite numbers. Try direct parse first.
     if let Ok(v) = tok.parse::<f64>() {
         return Some(v);
     }
