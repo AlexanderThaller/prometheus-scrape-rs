@@ -1,0 +1,344 @@
+= Performance improvements, round 5
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the fifth optimization round (2026-12-04). Round 4
+(see `perf-improvements-3.adoc`) shipped skipped retained-body recompression,
+parser-side raw-line staleness hashing and pass-1 packed-ref sizing
+(−12.5% live harness CPU, −6.3% confirmed in production). Since round 4,
+staleness tracking became opt-in (`--staleness.enable-tracking`, off by
+default) and protobuf exposition / native-histogram scraping landed
+(`src/protobuf.rs`) without an optimization pass yet.
+
+Memory savings continue to outrank CPU savings: nothing in this round grows
+per-series retained state, `Label` remains pinned at 48 bytes, and
+`unsafe_code = "forbid"` is preserved throughout.
+
+== Baseline
+
+Measurements were taken on this machine without `perf` or `hyperfine`
+installed, using Criterion (`round5-base`) and repeated release runs of the
+PGO training workload (`--pgo-training --pgo-corpus pgo-corpus`, 7 committed
+real-world exposition bodies, deterministic output checksum
+`29fecd2ebff3f950`).
+
+=== New benchmark coverage
+
+Three production hot paths previously had no Criterion coverage and were
+added to `benches/benchmarks.rs` before any production code changed:
+
+* `remote_write_encode_v2/cilium_corpus_encode_only` and
+  `remote_write_encode_v2/cilium_corpus_snappy` — the production RW2.0
+  encoder running on `pgo-corpus/cilium-agent.prom` with sorted target
+  labels.
+* `protobuf_parse/mixed_metrics` — delimited `MetricFamily` stream mixing
+  counters, native histograms and classic histograms.
+* `relabel/pgo_7_labels_4_rules` — the 4-rule PGO relabel chain (including
+  the `([^:]+):.*` capture replace).
+
+=== Baseline numbers (`round5-base`)
+
+Training workload (release binary, 3 runs, checksum `29fecd2ebff3f950`):
+
+* Wall: `5.005 s` / `5.092 s` / `5.059 s` (median *5.059 s*, user `4.952 s`,
+  sys `0.087 s`).
+
+Criterion (`cargo bench --bench benchmarks -- --save-baseline round5-base`):
+
+[cols="3,1,2",options="header"]
+|===
+|Benchmark |Baseline |Throughput / notes
+
+|`remote_write_encode_v2/cilium_corpus_encode_only`
+|279.5 µs
+|7.17 Melem/s (79% of encode+snappy)
+
+|`remote_write_encode_v2/cilium_corpus_snappy`
+|355.1 µs
+|5.64 Melem/s
+
+|`remote_write_encode/protobuf_snappy_500_series`
+|47.91 µs
+|10.44 Melem/s
+
+|`remote_write_encode/protobuf_snappy_2000_series`
+|192.2 µs
+|10.40 Melem/s
+
+|`parser/parse_100_series`
+|11.73 µs
+|552 MiB/s
+
+|`parser/parse_1000_series`
+|122.3 µs
+|535 MiB/s
+
+|`parser/parse_10000_series`
+|1.256 ms
+|536 MiB/s
+
+|`protobuf_parse/mixed_metrics`
+|230.7 µs
+|157.7 MiB/s
+
+|`relabel/pgo_7_labels_4_rules`
+|363.2 ns
+|4-rule chain with `([^:]+):.*`
+
+|`relabel/6_labels_3_rules`
+|147.4 ns
+|3-rule chain
+|===
+
+== Changes
+
+=== 1. Memory / RSS: Drop RW2.0 batch before compression and network I/O — *done*
+
+File: `src/remote_write.rs` (`Endpoint::flush`).
+
+In `flush`, the V1 branch moved `batch` into `WriteRequest { timeseries:
+batch }`, freeing all `TimeSeries` and their label allocations before snappy
+compression and `send_once().await`. The V2 branch only borrowed `&batch` for
+`encode_v2_into`, leaving the entire `Vec<TimeSeries>` live on the async
+future frame across snappy compression, the HTTP round-trip, and any retry
+backoff sleeps. Adding an explicit `drop(batch)` right after
+`encode_v2_into` frees the series before compression and network I/O.
+
+=== 2. Memory / RSS: Strip unused Kubernetes object subtrees before reflector stores — *done*
+
+File: `src/sd_k8s.rs` (`StripForDiscovery`, `watch_resource`).
+
+Round 2 stripped `metadata.managedFields` before objects entered the
+reflector stores, but each watching job still retained full `Pod`, `Node`,
+`Service` and `EndpointSlice` structs even though `src/sd_k8s/targets.rs`
+only reads a small subset of fields:
+
+* `Node`: drop `spec` and `status` entirely (including `status.images`,
+  which holds hundreds of image digests per node), plus `finalizers`.
+* `Service`: drop `spec`, `status` and `finalizers`.
+* `Pod`: drop `finalizers`; slim `spec` to `node_name` and
+  `containers`/`init_containers` `(name, image, ports)` (dropping `volumes`,
+  `env`, `env_from`, `args`, `command`, `volume_mounts`, probes, `resources`,
+  `security_context`, `affinity`, `tolerations`, `ephemeral_containers`,
+  etc.); slim `status` to `pod_ip`, `host_ip`, `phase`, only the `"Ready"`
+  condition `(type_, status)`, and container status `(name, container_id)`.
+* `EndpointSlice`: drop `finalizers` and per-endpoint `hints`.
+
+Covered by a unit test (`strip_for_discovery_preserves_target_groups_and_drops_heavy_fields`)
+verifying that `pod_target_groups` and `endpointslice_target_groups` produce
+identical `TargetGroup`s before and after stripping. Production RSS impact
+will be confirmed on cluster rollout.
+
+=== 3. Remote-write 2.0 & 1.0 encoders + two-lane hashing — *done, −30.7% RW2.0 encode / −12.8%..−14.9% RW1.0*
+
+Files: `src/hash.rs`, `src/model.rs`, `src/remote_write.rs`.
+
+* *Two-lane `hash_bytes` and typed `FxHasher` overrides (`src/hash.rs`):*
+  Added a two-lane unrolled `hash_bytes` for slices >8 bytes (breaking the
+  serial multiply latency chain) and branch-light handling for ≤8-byte
+  strings without `[0u8; 8]` zero-init/copy, plus final avalanche mixing for
+  high-bit probe tags. Implemented `write_u8`/`u32`/`u64`/`usize` on
+  `FxHasher` so single-integer writes no longer go through `write(&[b])`.
+* *Reusable generation-counted `InternTable` in `V2Scratch` (`src/remote_write.rs`):*
+  Replaced the per-batch `HashMap<&str, u32, BuildHasherDefault<FxHasher>>`
+  (allocated, resized and freed every batch, and paying `str::hash`'s extra
+  `write_u8(0xff)` on every lookup) with an open-addressed table of 8-byte
+  slots (`generation: u16`, `tag: u16`, `sym_idx: u32`) stored inside
+  `V2Scratch`. Clearing between batches is a single `generation` increment
+  (O(1), zeroing only on 16-bit wraparound); the 16-bit tag filters probe
+  collisions before dereferencing `symbols[sym_idx]`.
+* *Cross-length memoization (`src/remote_write.rs`):*
+  Tracked `prev_labels` and `prev_refs_start` so memoization still hits on
+  matching positions when consecutive series have different label counts
+  (e.g. histogram `_bucket` → `_sum`).
+* *Stack-framed float-series write pass (`src/remote_write.rs`):*
+  Added `write_v2_float_series_framed` writing float `TimeSeriesV2` records
+  with `packed <= 200` into a reusable 256-byte stack frame and appending to
+  `buf` with a single `extend_from_slice`, eliminating ~30 per-varint
+  `Vec::push` capacity checks per series.
+* *Fast varints & single-pass length calculation (`src/model.rs`, `src/remote_write.rs`):*
+  Added 1-byte and 2-byte fast paths in `put_varint` / `put_varint_u32` and
+  `put_string_field`, passed precomputed `value_len` into
+  `TimeSeries::put_value` (avoiding recomputation in both V1 and V2), and
+  cached up to 16 label wire lengths on the stack in `WriteRequest::encode_into`
+  so V1 computes each label's length once instead of twice.
+
+All byte-parity tests against the prost-derived reference types (including
+the `cilium-agent.prom` corpus test) pass unchanged.
+
+=== 4. Text exposition parser — *done, −11.9%..−16.5%*
+
+File: `src/parser.rs`.
+
+* *Fast integer path in `parse_value`:* Non-negative ASCII integers up to 15
+  digits (`< 10^15 < 2^53`, lossless in `f64`) are parsed directly into `u64`
+  and cast, covering ~85–90% of real samples (counters, histogram bucket
+  counts, integer gauges) without entering `f64::from_str`. Floats, signs,
+  infinities, `NaN` and >15-digit numbers take `#[cold] parse_value_slow`.
+* *Single-pass body scan:* Replaced the full-body
+  `memchr_iter(b'\n', bytes).count()` pre-pass (which touched every cache
+  line of multi-MB bodies before parsing line 1) with an O(1) heuristic
+  `(bytes.len() / 96).saturating_add(1)`.
+* *Merged `__name__` check:* `labels[0]` is always `__name__`, so checking
+  `name == METRIC_NAME_LABEL` only inside the cold duplicate-found error
+  branch removes one string comparison per label on the happy path while
+  preserving the exact error message.
+* *Skip staleness hashing when tracking is off:* Added `parse_with_options`
+  so `scrape::parse_body` skips computing `identity_hash` when
+  `target.track_staleness` is `false` (the default since `--staleness.enable-tracking`
+  became opt-in). When tracking is enabled (and in public `parser::parse`),
+  hashing now uses two-lane `hash_bytes`.
+
+=== 5. Relabeling — *done, −47.1% on PGO 4-rule chain*
+
+Files: `src/relabel.rs`, `src/scrape.rs`, `src/remote_write.rs`, `src/pgo.rs`.
+
+* *Zero-copy single-source `LabelSet::join`:* When `source_labels` has 0 or 1
+  elements, `join` borrows directly from `LabelSet` without touching or
+  allocating `val: String`.
+* *Expanded `AnchoredRegex` fast paths:* Classified `.*`/`(.*)` (`Any`),
+  `.+`/`(.+)` (`NonEmpty`), `<lit>(.*)` (`PrefixCapture`, also used in
+  `labelmap`), `([^d]+)d.*` (`DelimCapture`, covering `([^:]+):.*`), and
+  plain literal alternations `a|b|c` / `(a|b|c)` (`LiteralAlternation`),
+  using `memchr` for newline/delimiter checks. Every fast path is
+  parity-tested against `regex::Regex`, including newline edge cases
+  (`"a\nb:c"` vs `"a:b\nc"`).
+* *Batch scratch reuse & byte-table validation:* Added `relabel::Scratch`
+  reused across series in `scrape_once`, `rederive_markers`,
+  `remote_write::flush`, and `pgo::run_training_workload`; replaced UTF-8
+  `chars()` validation in `is_valid_label_name` with
+  `parser::is_valid_name`.
+
+=== 6. Protobuf exposition parser — *done, −16.8%*
+
+File: `src/protobuf.rs`.
+
+* Reused a single `dto::MetricFamily` across delimited messages via
+  `family.clear()` + `family.merge_length_delimited(&mut rest)`.
+* Switched `convert_family`, `base_labels` and `native_histogram` to take
+  `&mut` so prost-decoded `String`s >24 bytes move into `CompactString`
+  without re-allocating, histogram bucket `Vec`s move via `std::mem::take`,
+  and single-series metrics (`Counter`, `Gauge`, `Untyped`, native-only
+  `Histogram`) move their `labels` `Vec` directly instead of cloning via
+  `to_vec()` and losing the `+12` capacity headroom.
+* Formatted `le` and `quantile` floats in `format_float` directly into
+  inline `CompactString` buffers (zero heap allocations).
+* Added `parse_with_options` so `scrape::parse_body` skips identity hashing
+  when `target.track_staleness` is `false`.
+
+=== 7. Scrape pipeline & staleness tracker — *done*
+
+File: `src/scrape.rs`.
+
+* `SeriesTracker::advance`: reuses a `scratch_hashes: Vec<u64>` buffer across
+  scrapes, short-circuits on the steady-state `self.hashes == self.scratch_hashes`
+  check, and replaces the O(N log N) `binary_search` vanish loop with a
+  linear O(N) two-pointer merge diff.
+* `finalize_series_labels` & `merge_target_labels`: reserves once for
+  `target.labels.len() + target.external_labels.len()`, restricts scans to
+  the pre-existing labels so unique target/external labels are not
+  re-scanned against themselves, and skips `relabel::process` when
+  `metric_relabel_configs` is empty.
+* Precomputes `timeout_header` and pre-sorted `report_labels` + `__name__`
+  insertion slot on `Target` instead of rebuilding and sorting 5 report
+  series on every scrape.
+
+== Round-5 result
+
+=== PGO training workload (7 real corpus bodies, release build, 3 runs)
+
+[cols="2,1,1,1,2",options="header"]
+|===
+|Build |Wall (median) |User |Sys |Checksum
+
+|Baseline
+|5.059 s (`5.005` / `5.092` / `5.059`)
+|4.952 s
+|0.087 s
+|`29fecd2ebff3f950`
+
+|Round 5
+|*3.689 s* (`3.689` / `3.690` / `3.643`)
+|*3.675 s*
+|*0.008 s*
+|`29fecd2ebff3f950`
+|===
+
+*−27.1% wall-clock time (1.37× faster)* with an identical output checksum and
+−91% kernel (`sys`) time from the reduced allocation rate.
+
+=== Criterion comparison vs `round5-base`
+
+[cols="3,1,1,2",options="header"]
+|===
+|Benchmark |Baseline |After |Change
+
+|`remote_write_encode_v2/cilium_corpus_encode_only`
+|279.5 µs
+|192.7 µs
+|*−30.7%* (+44.4% thrpt)
+
+|`remote_write_encode_v2/cilium_corpus_snappy`
+|355.1 µs
+|271.9 µs
+|*−23.4%* (+30.6% thrpt)
+
+|`remote_write_encode/protobuf_snappy_500_series`
+|47.91 µs
+|40.77 µs
+|*−14.9%* (+17.5% thrpt)
+
+|`remote_write_encode/protobuf_snappy_2000_series`
+|192.2 µs
+|165.0 µs
+|*−12.8%* (+14.7% thrpt)
+
+|`parser/parse_100_series`
+|11.73 µs
+|9.79 µs
+|*−16.5%* (662 MiB/s)
+
+|`parser/parse_1000_series`
+|122.3 µs
+|106.5 µs
+|*−11.9%* (615 MiB/s)
+
+|`parser/parse_10000_series`
+|1.256 ms
+|1.102 ms
+|*−12.8%* (611 MiB/s)
+
+|`protobuf_parse/mixed_metrics`
+|230.7 µs
+|191.4 µs
+|*−16.8%* (190 MiB/s)
+
+|`relabel/pgo_7_labels_4_rules`
+|363.2 ns
+|193.9 ns
+|*−47.1%*
+
+|`relabel/6_labels_3_rules`
+|147.4 ns
+|132.8 ns
+|−7.4% (within noise)
+|===
+
+Note: the parser and protobuf benchmarks invoke the public `parse` entry
+points with staleness identity hashing enabled; production scrapes with
+default settings (`--staleness.enable-tracking` off) additionally skip
+identity hashing entirely.
+
+== Verification
+
+* `cargo clippy --all-targets --all-features -- -D warnings`: clean (0 warnings).
+* `cargo nextest run --all-targets --all-features`: all tests pass, including:
+  ** RW1.0 and RW2.0 byte-parity tests against prost-derived wire types (including `pgo-corpus/cilium-agent.prom`);
+  ** `Label` size guard (`size_of::<Label>() == 48`);
+  ** new fast-path regex parity tests (`DelimCapture`, `PrefixCapture`, `LiteralAlternation`, `Any`, `NonEmpty`);
+  ** `hash_bytes` collision/padding tests;
+  ** `StripForDiscovery` target-group parity test for `Pod`, `Node`, `Service`, and `EndpointSlice`.
+* `rustfmt +nightly --edition 2024` clean across all modified files.
+* Follow-up on next cluster rollout: compare plateau RSS (k8s reflector
+  stripping + early RW2.0 batch drop) and `process_cpu_seconds_total` per
+  replica against the pre-round-5 deployment.

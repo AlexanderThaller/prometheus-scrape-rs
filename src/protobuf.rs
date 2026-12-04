@@ -14,10 +14,12 @@
 
 use std::{
     collections::HashSet,
+    fmt::Write as _,
     hash::Hasher as _,
 };
 
 use compact_str::CompactString;
+use prost::Message as _;
 
 use crate::{
     model::{
@@ -223,14 +225,35 @@ pub fn parse(
     default_timestamp_ms: i64,
     options: Options,
 ) -> Result<Vec<TimeSeries>, ParseError> {
-    let mut out = Vec::new();
+    parse_with_options(body, default_timestamp_ms, options, true)
+}
+
+/// Internal entry point that lets the scrape pipeline skip staleness identity
+/// hashing when staleness tracking is disabled (the default).
+pub(crate) fn parse_with_options(
+    body: &[u8],
+    default_timestamp_ms: i64,
+    options: Options,
+    compute_identity_hash: bool,
+) -> Result<Vec<TimeSeries>, ParseError> {
+    let mut out = Vec::with_capacity((body.len() / 64).min(1 << 16));
     let mut rest = body;
     let mut index = 0usize;
+    let mut family = dto::MetricFamily::default();
     while !rest.is_empty() {
         index += 1;
-        let family = <dto::MetricFamily as prost::Message>::decode_length_delimited(&mut rest)
+        family.clear();
+        family
+            .merge_length_delimited(&mut rest)
             .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
-        convert_family(&family, default_timestamp_ms, options, &mut out).map_err(|message| {
+        convert_family(
+            &mut family,
+            default_timestamp_ms,
+            options,
+            compute_identity_hash,
+            &mut out,
+        )
+        .map_err(|message| {
             ParseError(format!(
                 "metric family {:?}: {message}",
                 family.name.as_deref().unwrap_or_default()
@@ -241,9 +264,10 @@ pub fn parse(
 }
 
 fn convert_family(
-    family: &dto::MetricFamily,
+    family: &mut dto::MetricFamily,
     default_timestamp_ms: i64,
     options: Options,
+    compute_identity_hash: bool,
     out: &mut Vec<TimeSeries>,
 ) -> Result<(), String> {
     use dto::MetricType;
@@ -259,49 +283,76 @@ fn convert_family(
     let kind =
         MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))?;
 
-    for metric in &family.metric {
-        let labels = base_labels(name, &metric.label)?;
+    out.reserve(family.metric.len());
+    for metric in &mut family.metric {
+        let labels = base_labels(name, &mut metric.label)?;
         let timestamp = match metric.timestamp_ms {
             // Like Prometheus, an exposed timestamp of 0 means "none".
             Some(timestamp) if options.honor_timestamps && timestamp != 0 => timestamp,
             _ => default_timestamp_ms,
         };
-        let series = SeriesBuilder {
-            name,
-            labels: &labels,
-            timestamp,
-        };
         match kind {
-            MetricType::Counter => {
-                let value = metric.counter.as_ref().and_then(|c| c.value);
-                out.push(series.float("", None, value.unwrap_or_default())?);
-            }
-            MetricType::Gauge => {
-                let value = metric.gauge.as_ref().and_then(|g| g.value);
-                out.push(series.float("", None, value.unwrap_or_default())?);
-            }
-            MetricType::Untyped => {
-                let value = metric.untyped.as_ref().and_then(|u| u.value);
-                out.push(series.float("", None, value.unwrap_or_default())?);
+            MetricType::Counter | MetricType::Gauge | MetricType::Untyped => {
+                let value = match kind {
+                    MetricType::Counter => metric.counter.as_ref().and_then(|c| c.value),
+                    MetricType::Gauge => metric.gauge.as_ref().and_then(|g| g.value),
+                    _ => metric.untyped.as_ref().and_then(|u| u.value),
+                };
+                out.push(build_series(
+                    labels,
+                    value.unwrap_or_default(),
+                    timestamp,
+                    None,
+                    compute_identity_hash,
+                ));
             }
             MetricType::Summary => {
+                let series = SeriesBuilder {
+                    name,
+                    labels: &labels,
+                    timestamp,
+                    compute_identity_hash,
+                };
                 let empty = dto::Summary::default();
                 series.summary(metric.summary.as_ref().unwrap_or(&empty), out)?;
             }
             MetricType::Histogram | MetricType::GaugeHistogram => {
-                let empty = dto::Histogram::default();
-                let histogram = metric.histogram.as_ref().unwrap_or(&empty);
+                let mut empty = dto::Histogram::default();
+                let histogram = metric.histogram.as_mut().unwrap_or(&mut empty);
                 let native = options.native_histograms && is_native(histogram);
-                if native {
+                let emit_classic =
+                    !native || (options.classic_histograms && !histogram.bucket.is_empty());
+                if native && !emit_classic {
                     let converted = native_histogram(
                         histogram,
                         kind == MetricType::GaugeHistogram,
                         options.bucket_limit,
                     )?;
-                    out.push(series.histogram(converted));
-                }
-                if !native || (options.classic_histograms && !histogram.bucket.is_empty()) {
-                    series.classic_histogram(histogram, out)?;
+                    out.push(build_series(
+                        labels,
+                        0.0,
+                        timestamp,
+                        Some(Box::new(converted)),
+                        compute_identity_hash,
+                    ));
+                } else {
+                    let series = SeriesBuilder {
+                        name,
+                        labels: &labels,
+                        timestamp,
+                        compute_identity_hash,
+                    };
+                    if native {
+                        let converted = native_histogram(
+                            histogram,
+                            kind == MetricType::GaugeHistogram,
+                            options.bucket_limit,
+                        )?;
+                        out.push(series.histogram(converted));
+                    }
+                    if emit_classic {
+                        series.classic_histogram(histogram, out)?;
+                    }
                 }
             }
         }
@@ -310,8 +361,10 @@ fn convert_family(
 }
 
 /// `__name__` plus the exposed labels, checked for empty, reserved and
-/// duplicate names and the per-series label cap.
-fn base_labels(name: &str, pairs: &[dto::LabelPair]) -> Result<Vec<Label>, String> {
+/// duplicate names and the per-series label cap. Moves prost's decoded
+/// `String`s into `CompactString` so strings >24 bytes reuse the existing
+/// heap allocation without copying.
+fn base_labels(name: &str, pairs: &mut [dto::LabelPair]) -> Result<Vec<Label>, String> {
     if pairs.len() + 1 > MAX_LABELS_PER_SERIES {
         return Err(format!(
             "series has more than {MAX_LABELS_PER_SERIES} labels"
@@ -322,14 +375,15 @@ fn base_labels(name: &str, pairs: &[dto::LabelPair]) -> Result<Vec<Label>, Strin
     let mut labels = Vec::with_capacity(pairs.len() + 12);
     labels.push(Label::new(METRIC_NAME_LABEL, name));
     for pair in pairs {
-        let label_name = pair.name.as_deref().unwrap_or_default();
-        if !is_valid_name(label_name, false) {
+        let label_name = pair.name.take().unwrap_or_default();
+        if !is_valid_name(&label_name, false) {
             return Err(format!("invalid label name {label_name:?}"));
         }
-        labels.push(Label::new(
-            label_name,
-            pair.value.as_deref().unwrap_or_default(),
-        ));
+        let label_value = pair.value.take().unwrap_or_default();
+        labels.push(Label {
+            name: CompactString::from(label_name),
+            value: CompactString::from(label_value),
+        });
     }
     // Small sets (the norm) are scanned; large ones would go quadratic.
     if labels.len() <= 32 {
@@ -349,20 +403,54 @@ fn base_labels(name: &str, pairs: &[dto::LabelPair]) -> Result<Vec<Label>, Strin
     Ok(labels)
 }
 
-/// Builds the series of one exposed metric.
+fn build_series(
+    labels: Vec<Label>,
+    value: f64,
+    timestamp: i64,
+    histogram: Option<Box<Histogram>>,
+    compute_identity_hash: bool,
+) -> TimeSeries {
+    // The staleness identity: deterministic across re-parses of the same
+    // body, distinct between a native histogram and a float series with the
+    // same labels. Skipped when staleness tracking is disabled.
+    let identity_hash = if compute_identity_hash {
+        let mut hasher = crate::hash::FxHasher::default();
+        for label in &labels {
+            hasher.write(label.name.as_bytes());
+            hasher.write(label.value.as_bytes());
+        }
+        hasher.write_u8(u8::from(histogram.is_some()));
+        hasher.finish()
+    } else {
+        0
+    };
+    TimeSeries {
+        labels,
+        sample: Sample { value, timestamp },
+        identity_hash,
+        histogram,
+    }
+}
+
+/// Builds the derived series of a multi-series metric (summary / classic
+/// histogram / dual histogram).
 struct SeriesBuilder<'a> {
     name: &'a str,
     labels: &'a [Label],
     timestamp: i64,
+    compute_identity_hash: bool,
 }
 
 impl SeriesBuilder<'_> {
     /// The metric's labels with `__name__` set to the family name plus
-    /// `suffix`, and `extra` (`le`/`quantile`) appended.
+    /// `suffix`, and `extra` (`le`/`quantile`) appended. Preserves headroom
+    /// for downstream target/external labels.
     fn labels(&self, suffix: &str, extra: Option<(&str, &str)>) -> Result<Vec<Label>, String> {
-        let mut labels = self.labels.to_vec();
+        let mut labels = Vec::with_capacity(self.labels.len() + 12);
+        labels.extend_from_slice(self.labels);
         if !suffix.is_empty() {
-            let mut name = CompactString::from(self.name);
+            let mut name = CompactString::with_capacity(self.name.len() + suffix.len());
+            name.push_str(self.name);
             name.push_str(suffix);
             labels[0].value = name;
         }
@@ -385,37 +473,25 @@ impl SeriesBuilder<'_> {
         extra: Option<(&str, &str)>,
         value: f64,
     ) -> Result<TimeSeries, String> {
-        Ok(self.series(self.labels(suffix, extra)?, value, None))
+        Ok(build_series(
+            self.labels(suffix, extra)?,
+            value,
+            self.timestamp,
+            None,
+            self.compute_identity_hash,
+        ))
     }
 
     fn histogram(&self, histogram: Histogram) -> TimeSeries {
-        self.series(self.labels.to_vec(), 0.0, Some(Box::new(histogram)))
-    }
-
-    fn series(
-        &self,
-        labels: Vec<Label>,
-        value: f64,
-        histogram: Option<Box<Histogram>>,
-    ) -> TimeSeries {
-        // The staleness identity: deterministic across re-parses of the
-        // same body, distinct between a native histogram and a float
-        // series with the same labels.
-        let mut hasher = crate::hash::FxHasher::default();
-        for label in &labels {
-            hasher.write(label.name.as_bytes());
-            hasher.write(label.value.as_bytes());
-        }
-        hasher.write_u8(u8::from(histogram.is_some()));
-        TimeSeries {
+        let mut labels = Vec::with_capacity(self.labels.len() + 12);
+        labels.extend_from_slice(self.labels);
+        build_series(
             labels,
-            sample: Sample {
-                value,
-                timestamp: self.timestamp,
-            },
-            identity_hash: hasher.finish(),
-            histogram,
-        }
+            0.0,
+            self.timestamp,
+            Some(Box::new(histogram)),
+            self.compute_identity_hash,
+        )
     }
 
     fn summary(&self, summary: &dto::Summary, out: &mut Vec<TimeSeries>) -> Result<(), String> {
@@ -480,7 +556,7 @@ fn is_native(histogram: &dto::Histogram) -> bool {
 }
 
 fn native_histogram(
-    exposed: &dto::Histogram,
+    exposed: &mut dto::Histogram,
     gauge: bool,
     bucket_limit: u32,
 ) -> Result<Histogram, String> {
@@ -519,21 +595,13 @@ fn native_histogram(
     if float {
         histogram.count = HistogramCount::Float(exposed.sample_count_float.unwrap_or_default());
         histogram.zero_count = HistogramCount::Float(exposed.zero_count_float.unwrap_or_default());
-        histogram
-            .negative_counts
-            .clone_from(&exposed.negative_count);
-        histogram
-            .positive_counts
-            .clone_from(&exposed.positive_count);
+        histogram.negative_counts = std::mem::take(&mut exposed.negative_count);
+        histogram.positive_counts = std::mem::take(&mut exposed.positive_count);
     } else {
         histogram.count = HistogramCount::Int(exposed.sample_count.unwrap_or_default());
         histogram.zero_count = HistogramCount::Int(exposed.zero_count.unwrap_or_default());
-        histogram
-            .negative_deltas
-            .clone_from(&exposed.negative_delta);
-        histogram
-            .positive_deltas
-            .clone_from(&exposed.positive_delta);
+        histogram.negative_deltas = std::mem::take(&mut exposed.negative_delta);
+        histogram.positive_deltas = std::mem::take(&mut exposed.positive_delta);
     }
     validate_side(
         "negative",
@@ -736,26 +804,35 @@ where
 /// Prometheus' `formatOpenMetricsFloat`, used for `le` and `quantile`
 /// values: Go's shortest `%g` (exponent form below 1e-4 and from 1e6 on,
 /// with a sign and at least two exponent digits), plus `.0` on integers.
-fn format_float(value: f64) -> String {
+///
+/// Formats into inline `CompactString` buffers (every `f64` representation
+/// fits in ≤24 bytes), avoiding heap allocations per bucket/quantile.
+fn format_float(value: f64) -> CompactString {
     if value.is_nan() {
-        return "NaN".to_owned();
+        return CompactString::const_new("NaN");
     }
     if value.is_infinite() {
-        return if value > 0.0 { "+Inf" } else { "-Inf" }.to_owned();
+        return if value > 0.0 {
+            CompactString::const_new("+Inf")
+        } else {
+            CompactString::const_new("-Inf")
+        };
     }
-    let scientific = format!("{value:e}");
+    let mut scientific = CompactString::default();
+    let _ = write!(scientific, "{value:e}");
     let (mantissa, exponent) = scientific
         .split_once('e')
         .unwrap_or((scientific.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or_default();
-    let mut text = if (-4..6).contains(&exponent) {
+    let mut text = CompactString::default();
+    if (-4..6).contains(&exponent) {
         // Rust's `Display` is the shortest round-trip form, never in
         // exponent notation — Go's `%f` branch of `%g`.
-        value.to_string()
+        let _ = write!(text, "{value}");
     } else {
         let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
-    };
+        let _ = write!(text, "{mantissa}e{sign}{:02}", exponent.unsigned_abs());
+    }
     if !text.contains(['.', 'e', 'E']) {
         text.push_str(".0");
     }
@@ -772,8 +849,6 @@ fn to_f64(count: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use prost::Message as _;
-
     use super::*;
 
     const TS: i64 = 1_700_000_000_000;

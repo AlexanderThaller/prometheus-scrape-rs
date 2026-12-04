@@ -81,11 +81,22 @@ pub fn parse(
     default_timestamp_ms: i64,
     honor_timestamps: bool,
 ) -> Result<Vec<TimeSeries>, ParseError> {
+    parse_with_options(body, default_timestamp_ms, honor_timestamps, true)
+}
+
+/// Internal entry point that lets the scrape pipeline skip the staleness
+/// identity hash when staleness tracking is disabled (the default).
+pub(crate) fn parse_with_options(
+    body: &str,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+    compute_identity_hash: bool,
+) -> Result<Vec<TimeSeries>, ParseError> {
     let bytes = body.as_bytes();
-    // Heuristic pre-size: most non-comment, non-blank lines yield one series.
-    // Counting newlines over-estimates (comments/blanks) but avoids repeated
-    // re-allocation on large bodies.
-    let estimate = memchr::memchr_iter(b'\n', bytes).count().saturating_add(1);
+    // O(1) capacity heuristic (~96 bytes per series across real exposition
+    // bodies): avoids scanning the entire body twice before parsing line 1
+    // (which evicts the head of multi-MB bodies from L1/L2 cache).
+    let estimate = (bytes.len() / 96).saturating_add(1);
     let mut out = Vec::with_capacity(estimate.min(1 << 16));
 
     let mut line_no: usize = 0;
@@ -117,6 +128,7 @@ pub fn parse(
             line_no,
             default_timestamp_ms,
             honor_timestamps,
+            compute_identity_hash,
         )? {
             out.push(series);
         }
@@ -126,6 +138,7 @@ pub fn parse(
 }
 
 /// Return `true` for ASCII space or tab.
+#[inline]
 fn is_space(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
@@ -160,19 +173,22 @@ const NAME_CLASS: [u8; 256] = {
 
 /// First byte of a metric name / label name: `[a-zA-Z_:]` (label names
 /// disallow `:`, checked by the caller passing `allow_colon`).
+#[inline]
 fn is_name_start(b: u8, allow_colon: bool) -> bool {
-    let class = NAME_CLASS[b as usize];
-    class & NAME_START != 0 || (allow_colon && class & NAME_COLON != 0)
+    let mask = NAME_START | if allow_colon { NAME_COLON } else { 0 };
+    NAME_CLASS[b as usize] & mask != 0
 }
 
 /// Continuation byte of a name: `[a-zA-Z0-9_:]` (`:` gated by `allow_colon`).
+#[inline]
 fn is_name_continue(b: u8, allow_colon: bool) -> bool {
-    let class = NAME_CLASS[b as usize];
-    class & NAME_CONTINUE != 0 || (allow_colon && class & NAME_COLON != 0)
+    let mask = NAME_CONTINUE | if allow_colon { NAME_COLON } else { 0 };
+    NAME_CLASS[b as usize] & mask != 0
 }
 
 /// Whether `name` is a metric name (`allow_colon`) or label name the text
 /// format accepts, so other exposition formats apply the same rules.
+#[inline]
 pub(crate) fn is_valid_name(name: &str, allow_colon: bool) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|b| is_name_start(b, allow_colon))
@@ -190,6 +206,7 @@ fn parse_line(
     line_no: usize,
     default_timestamp_ms: i64,
     honor_timestamps: bool,
+    compute_identity_hash: bool,
 ) -> Result<Option<TimeSeries>, ParseError> {
     let bytes = body.as_bytes();
     let mut i = start;
@@ -301,20 +318,16 @@ fn parse_line(
         }
     }
 
-    if !honor_timestamps {
-        timestamp = default_timestamp_ms;
-    }
-
     // The series' staleness identity: one hash over the contiguous raw
     // identity bytes (metric name through the closing '}'), computed here
     // where they sit in L1 — re-hashing the ~15 finalized label strings
     // per series later was 11% of live CPU. Identical raw lines re-parsed
     // from the retained body reproduce the identical hash by construction.
-    let identity_hash = {
-        use std::hash::Hasher as _;
-        let mut hasher = crate::hash::FxHasher::default();
-        hasher.write(&bytes[name_start..identity_end]);
-        hasher.finish()
+    // Skipped completely when staleness tracking is disabled.
+    let identity_hash = if compute_identity_hash {
+        crate::hash::hash_bytes(&bytes[name_start..identity_end])
+    } else {
+        0
     };
 
     Ok(Some(TimeSeries {
@@ -325,12 +338,14 @@ fn parse_line(
     }))
 }
 
-/// Reject a label name that repeats one already parsed, or that would take the
-/// series past [`MAX_LABELS_PER_SERIES`].
+/// Reject a label name that repeats one already parsed (including `__name__`,
+/// which always occupies `labels[0]`), or that would take the series past
+/// [`MAX_LABELS_PER_SERIES`].
 ///
 /// `seen` is the duplicate index maintained by [`record_label_name`]; while it
 /// is `None` the check is a linear scan over `labels`, which is cheaper for the
 /// label counts real series carry.
+#[inline]
 fn check_label_name(
     name: &str,
     line_no: usize,
@@ -342,6 +357,12 @@ fn check_label_name(
         None => labels.iter().any(|l| l.name == name),
     };
     if duplicate {
+        if name == METRIC_NAME_LABEL {
+            return Err(ParseError::new(
+                line_no,
+                "label name '__name__' is not allowed inside braces",
+            ));
+        }
         return Err(ParseError::new(
             line_no,
             format!("duplicate label name: {name:?}"),
@@ -419,12 +440,6 @@ fn parse_labels(
         }
         let name = str_from(body, name_start, i);
 
-        if name == METRIC_NAME_LABEL {
-            return Err(ParseError::new(
-                line_no,
-                "label name '__name__' is not allowed inside braces",
-            ));
-        }
         check_label_name(name, line_no, labels, seen.as_ref())?;
 
         // Optional whitespace, then '='.
@@ -572,16 +587,43 @@ fn parse_label_value(
     Ok((decoded.into(), close + 1))
 }
 
-/// Parse a metric value. Handles a leading `+` (e.g. `+Inf`); otherwise defers
-/// to `f64::from_str`, which accepts `inf`/`infinity`/`nan` case-insensitively.
+/// Parse a metric value. Fast-paths non-negative ASCII integers up to 15
+/// digits (exact in `f64`, covering ~85-90% of real samples such as counters
+/// and histogram bucket counts); otherwise defers to `f64::from_str` (with
+/// leading `+` fallback for `+Inf`).
+#[inline]
 fn parse_value(tok: &str) -> Option<f64> {
-    if tok.is_empty() {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() {
         return None;
     }
+    if bytes.len() <= 15 {
+        let mut acc: u64 = 0;
+        let mut all_digits = true;
+        for &b in bytes {
+            let d = b.wrapping_sub(b'0');
+            if d >= 10 {
+                all_digits = false;
+                break;
+            }
+            acc = acc * 10 + u64::from(d);
+        }
+        if all_digits {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "at most 15 decimal digits (< 10^15 < 2^53), exact in f64"
+            )]
+            return Some(acc as f64);
+        }
+    }
+    parse_value_slow(tok)
+}
+
+#[cold]
+fn parse_value_slow(tok: &str) -> Option<f64> {
     // `f64::from_str` rejects a leading '+' on infinities in some Rust
     // versions; strip it for the special forms. It DOES accept "+1.0" etc., so
-    // only strip when the remainder is non-numeric-looking is unnecessary —
-    // from_str handles "+..." for finite numbers. Try direct parse first.
+    // try direct parse first.
     if let Ok(v) = tok.parse::<f64>() {
         return Some(v);
     }
@@ -629,6 +671,7 @@ fn parse_timestamp(tok: &str) -> Option<i64> {
 
 /// Slice `bytes[start..end]` as `&str`, assuming ASCII/known-valid content
 /// (metric names, numeric tokens). Callers guarantee validity.
+#[inline]
 fn str_from(body: &str, start: usize, end: usize) -> &str {
     // The body is &str, so slices are valid UTF-8 by construction; the
     // O(1) boundary check replaces a full validation scan. Callers pass
@@ -638,6 +681,7 @@ fn str_from(body: &str, start: usize, end: usize) -> &str {
 
 /// Slice `bytes[start..end]` as `&str`, returning a parse error on invalid
 /// UTF-8. Used for label values, which may contain arbitrary UTF-8.
+#[inline]
 fn utf8_from(body: &str, start: usize, end: usize, line_no: usize) -> Result<&str, ParseError> {
     // O(1) boundary check; the body is already valid UTF-8.
     body.get(start..end)

@@ -254,12 +254,14 @@ impl Endpoint {
         encoder: &mut snap::raw::Encoder,
     ) {
         if !self.write_relabel_configs.is_empty() {
+            let mut relabel_scratch = relabel::Scratch::default();
             batch = batch
                 .into_iter()
                 .filter_map(|mut series| {
-                    let labels = relabel::process(
+                    let labels = relabel::process_with_scratch(
                         std::mem::take(&mut series.labels),
                         &self.write_relabel_configs,
+                        &mut relabel_scratch,
                     )?;
                     series.labels = labels;
                     sort_labels(&mut series.labels);
@@ -287,6 +289,10 @@ impl Endpoint {
             }
             ProtobufMessage::WriteRequestV2 => {
                 encode_v2_into(&batch, proto_buf, scratch);
+                // Free the series Vec and its label allocations before snappy
+                // compression and the (potentially long-retried) HTTP send,
+                // matching the V1 branch above.
+                drop(batch);
             }
         }
         // `Bytes` so the per-attempt body handoff below is a refcount
@@ -432,13 +438,143 @@ struct Written {
     histograms: u64,
 }
 
-type FxMap<'a> =
-    std::collections::HashMap<&'a str, u32, std::hash::BuildHasherDefault<crate::hash::FxHasher>>;
+/// One slot in the reusable open-addressed symbol interning table.
+///
+/// 8 bytes per slot (8 slots per cache line). `generation` lets [`V2Scratch`]
+/// clear the table in O(1) between batches without zeroing memory; `tag`
+/// filters hash collisions before dereferencing `symbols[sym_idx]`.
+#[derive(Debug, Clone, Copy, Default)]
+struct InternSlot {
+    generation: u16,
+    tag: u16,
+    sym_idx: u32,
+}
+
+/// Reusable open-addressed interning table stored inside [`V2Scratch`],
+/// avoiding a per-batch `HashMap` allocation/resize/deallocation.
+#[derive(Debug, Default)]
+struct InternTable {
+    slots: Vec<InternSlot>,
+    generation: u16,
+    len: usize,
+}
+
+impl InternTable {
+    const INITIAL_CAPACITY: usize = 2048;
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if self.slots.is_empty() {
+            self.slots = vec![InternSlot::default(); Self::INITIAL_CAPACITY];
+            self.generation = 1;
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.fill(InternSlot::default());
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn intern<'a>(&mut self, symbols: &mut Vec<&'a str>, text: &'a str) -> u32 {
+        if text.is_empty() {
+            // symbols[0] MUST be the empty string per the 2.0 spec.
+            return 0;
+        }
+        let hash = crate::hash::hash_bytes(text.as_bytes());
+        let tag = (hash >> 48) as u16;
+        let mask = self.slots.len() - 1;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "masked to power-of-two table size"
+        )]
+        let mut idx = (hash as usize) & mask;
+        let generation = self.generation;
+        loop {
+            let slot = self.slots[idx];
+            if slot.generation != generation {
+                if (self.len + 1) * 2 > self.slots.len() {
+                    self.grow(symbols);
+                    return self.insert_new(symbols, text, hash, tag);
+                }
+                let reference = u32::try_from(symbols.len()).unwrap_or(0);
+                symbols.push(text);
+                self.slots[idx] = InternSlot {
+                    generation,
+                    tag,
+                    sym_idx: reference,
+                };
+                self.len += 1;
+                return reference;
+            }
+            if slot.tag == tag && symbols[slot.sym_idx as usize] == text {
+                return slot.sym_idx;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, symbols: &[&str]) {
+        let new_cap = (self.slots.len() * 2).max(Self::INITIAL_CAPACITY);
+        self.slots = vec![InternSlot::default(); new_cap];
+        self.generation = 1;
+        let mask = new_cap - 1;
+        for (sym_idx, text) in symbols.iter().enumerate().skip(1) {
+            let hash = crate::hash::hash_bytes(text.as_bytes());
+            let tag = (hash >> 48) as u16;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "masked to power-of-two table size"
+            )]
+            let mut idx = (hash as usize) & mask;
+            while self.slots[idx].generation == 1 {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = InternSlot {
+                generation: 1,
+                tag,
+                sym_idx: u32::try_from(sym_idx).unwrap_or(0),
+            };
+        }
+    }
+
+    #[cold]
+    fn insert_new<'a>(
+        &mut self,
+        symbols: &mut Vec<&'a str>,
+        text: &'a str,
+        hash: u64,
+        tag: u16,
+    ) -> u32 {
+        let mask = self.slots.len() - 1;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "masked to power-of-two table size"
+        )]
+        let mut idx = (hash as usize) & mask;
+        let generation = self.generation;
+        while self.slots[idx].generation == generation {
+            idx = (idx + 1) & mask;
+        }
+        let reference = u32::try_from(symbols.len()).unwrap_or(0);
+        symbols.push(text);
+        self.slots[idx] = InternSlot {
+            generation,
+            tag,
+            sym_idx: reference,
+        };
+        self.len += 1;
+        reference
+    }
+}
 
 /// Reusable buffers for the v2 encoder, held across batches by the sender
 /// task so steady state allocates nothing per series.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-struct V2Scratch {
+pub struct V2Scratch {
     /// Flat stream of symbol refs for the whole batch, in series order —
     /// replaces the former per-series `labels_refs: Vec<u32>`.
     refs: Vec<u32>,
@@ -446,6 +582,8 @@ struct V2Scratch {
     /// accumulated while pass 1 touches each ref anyway — the write loop
     /// would otherwise re-walk every ref just to sum `varint_len`s.
     packed_lens: Vec<u32>,
+    /// Reusable open-addressed interning table (cleared via generation bump).
+    intern: InternTable,
 }
 
 /// Single-pass remote-write 2.0 encoder: every distinct label name and
@@ -454,62 +592,53 @@ struct V2Scratch {
 /// the previous implementation built (verified by test), without the
 /// intermediate struct: no owned symbol `String`s, no per-series ref
 /// `Vec`s — those were 18% of all live allocations.
-fn encode_v2_into(batch: &[TimeSeries], buf: &mut Vec<u8>, scratch: &mut V2Scratch) {
+#[doc(hidden)]
+pub fn encode_v2_into(batch: &[TimeSeries], buf: &mut Vec<u8>, scratch: &mut V2Scratch) {
     use crate::model::{
         put_varint,
+        put_varint_u32,
         varint_len,
     };
 
-    fn intern<'a>(symbols: &mut Vec<&'a str>, index: &mut FxMap<'a>, text: &'a str) -> u32 {
-        if text.is_empty() {
-            // symbols[0] MUST be the empty string per the 2.0 spec.
-            return 0;
-        }
-        if let Some(reference) = index.get(text) {
-            return *reference;
-        }
-        let reference = u32::try_from(symbols.len()).unwrap_or(0);
-        symbols.push(text);
-        index.insert(text, reference);
-        reference
-    }
-
     scratch.refs.clear();
     scratch.packed_lens.clear();
+    scratch.packed_lens.reserve(batch.len());
+    scratch.intern.clear();
     let mut symbols: Vec<&str> = Vec::with_capacity(1024);
     symbols.push("");
-    let mut index = FxMap::with_capacity_and_hasher(1024, std::hash::BuildHasherDefault::default());
 
     // Pass 1: intern all strings and collect the flat ref stream.
     // Consecutive series overwhelmingly share label names (same exposition
     // order) and target-level values (job/instance/...), so each label is
     // first compared against the previous series' label at the same
-    // position — an equal string reuses the ref without touching the map,
+    // position — an equal string reuses the ref without touching the table,
     // which the profile showed dominated this pass. Reuse cannot change
     // interning order: it only fires for strings already interned.
-    let mut prev: Option<&TimeSeries> = None;
+    let mut prev_labels: &[crate::model::Label] = &[];
+    let mut prev_refs_start = 0usize;
+    let mut total_series_bytes = 0usize;
     for series in batch {
         let base = scratch.refs.len();
         let mut packed = 0usize;
-        let prev_matches = prev.is_some_and(|p| p.labels.len() == series.labels.len());
         for (position, label) in series.labels.iter().enumerate() {
-            let mut name_ref = None;
-            let mut value_ref = None;
-            if prev_matches {
-                #[expect(clippy::unwrap_used, reason = "prev_matches implies prev exists")]
-                let previous = &prev.unwrap().labels[position];
-                let prev_base = base - 2 * series.labels.len() + 2 * position;
-                if previous.name == label.name {
-                    name_ref = Some(scratch.refs[prev_base]);
-                }
-                if previous.value == label.value {
-                    value_ref = Some(scratch.refs[prev_base + 1]);
-                }
-            }
-            let name_ref =
-                name_ref.unwrap_or_else(|| intern(&mut symbols, &mut index, &label.name));
-            let value_ref =
-                value_ref.unwrap_or_else(|| intern(&mut symbols, &mut index, &label.value));
+            let (name_ref, value_ref) = if let Some(previous) = prev_labels.get(position) {
+                let prev_idx = prev_refs_start + position * 2;
+                let n = if previous.name == label.name {
+                    scratch.refs[prev_idx]
+                } else {
+                    scratch.intern.intern(&mut symbols, &label.name)
+                };
+                let v = if previous.value == label.value {
+                    scratch.refs[prev_idx + 1]
+                } else {
+                    scratch.intern.intern(&mut symbols, &label.value)
+                };
+                (n, v)
+            } else {
+                let n = scratch.intern.intern(&mut symbols, &label.name);
+                let v = scratch.intern.intern(&mut symbols, &label.value);
+                (n, v)
+            };
             scratch.refs.push(name_ref);
             scratch.refs.push(value_ref);
             packed += varint_len(u64::from(name_ref)) + varint_len(u64::from(value_ref));
@@ -519,26 +648,50 @@ fn encode_v2_into(batch: &[TimeSeries], buf: &mut Vec<u8>, scratch: &mut V2Scrat
             reason = "packed length of one series' refs is far below 4 GiB"
         )]
         scratch.packed_lens.push(packed as u32);
-        prev = Some(series);
+        // Approximate upper bound for reserve (float sample <= 21 bytes).
+        total_series_bytes += packed + 28;
+        prev_labels = &series.labels;
+        prev_refs_start = base;
     }
+
+    let symbols_bytes: usize = symbols
+        .iter()
+        .map(|s| 1 + varint_len(s.len() as u64) + s.len())
+        .sum();
+    buf.reserve(symbols_bytes + total_series_bytes);
 
     // Field 4: repeated string symbols, in interning order. Repeated
     // fields encode every element, including the empty string at index 0.
     for symbol in &symbols {
-        buf.push(0x22);
-        put_varint(symbol.len() as u64, buf);
+        let len = symbol.len();
+        if len < 0x80 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "len < 0x80 fits in a single varint byte"
+            )]
+            buf.extend_from_slice(&[0x22, len as u8]);
+        } else {
+            buf.push(0x22);
+            put_varint(len as u64, buf);
+        }
         buf.extend_from_slice(symbol.as_bytes());
     }
+
+    let mut frame = [0u8; 256];
 
     // Field 5: repeated TimeSeriesV2.
     let mut offset = 0usize;
     for (series, &packed) in batch.iter().zip(&scratch.packed_lens) {
-        let packed = packed as usize;
+        let packed_usize = packed as usize;
         let refs = &scratch.refs[offset..offset + series.labels.len() * 2];
         offset += refs.len();
+        if series.histogram.is_none() && packed_usize <= 200 {
+            write_v2_float_series_framed(series, refs, packed, &mut frame, buf);
+            continue;
+        }
         let mut series_len = 0usize;
         if !refs.is_empty() {
-            series_len += 1 + varint_len(packed as u64) + packed;
+            series_len += 1 + varint_len(u64::from(packed)) + packed_usize;
         }
         let value_len = series.value_wire_len();
         series_len += 1 + varint_len(value_len as u64) + value_len;
@@ -548,14 +701,98 @@ fn encode_v2_into(batch: &[TimeSeries], buf: &mut Vec<u8>, scratch: &mut V2Scrat
         // prost's packed-repeated encoding).
         if !refs.is_empty() {
             buf.push(0x0a);
-            put_varint(packed as u64, buf);
+            put_varint_u32(packed, buf);
             for &reference in refs {
-                put_varint(u64::from(reference), buf);
+                put_varint_u32(reference, buf);
             }
         }
         // Field 2 (samples) or 3 (histograms): the series' single value,
         // as a repeated field of one.
-        series.put_value(0x12, 0x1a, buf);
+        series.put_value(0x12, 0x1a, value_len, buf);
+    }
+}
+
+/// Write a single float `TimeSeriesV2` (with `packed <= 200`) into a reusable
+/// 256-byte stack frame and append it to `buf` in one `extend_from_slice`,
+/// eliminating per-varint `Vec::push` capacity checks.
+#[inline]
+fn write_v2_float_series_framed(
+    series: &TimeSeries,
+    refs: &[u32],
+    packed: u32,
+    frame: &mut [u8; 256],
+    buf: &mut Vec<u8>,
+) {
+    use crate::model::varint_len;
+
+    let value_len = series.sample.wire_len();
+    let mut series_len = 1 + varint_len(value_len as u64) + value_len;
+    if !refs.is_empty() {
+        series_len += 1 + varint_len(u64::from(packed)) + packed as usize;
+    }
+    let mut pos = 0usize;
+    frame[pos] = 0x2a;
+    pos += 1;
+    write_varint_u64(series_len as u64, frame, &mut pos);
+    if !refs.is_empty() {
+        frame[pos] = 0x0a;
+        pos += 1;
+        write_varint_u32(packed, frame, &mut pos);
+        for &reference in refs {
+            write_varint_u32(reference, frame, &mut pos);
+        }
+    }
+    frame[pos] = 0x12;
+    pos += 1;
+    write_varint_u64(value_len as u64, frame, &mut pos);
+    if series.sample.value != 0.0 {
+        frame[pos] = 0x09;
+        pos += 1;
+        frame[pos..pos + 8].copy_from_slice(&series.sample.value.to_le_bytes());
+        pos += 8;
+    }
+    if series.sample.timestamp != 0 {
+        frame[pos] = 0x10;
+        pos += 1;
+        write_varint_u64(
+            u64::from_le_bytes(series.sample.timestamp.to_le_bytes()),
+            frame,
+            &mut pos,
+        );
+    }
+    buf.extend_from_slice(&frame[..pos]);
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bytes are masked to 7 bits before the cast"
+)]
+fn write_varint_u64(mut value: u64, dst: &mut [u8], pos: &mut usize) {
+    while value >= 0x80 {
+        dst[*pos] = (value & 0x7f) as u8 | 0x80;
+        *pos += 1;
+        value >>= 7;
+    }
+    dst[*pos] = value as u8;
+    *pos += 1;
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bytes are masked to 7 bits before the cast"
+)]
+fn write_varint_u32(value: u32, dst: &mut [u8], pos: &mut usize) {
+    if value < 0x80 {
+        dst[*pos] = value as u8;
+        *pos += 1;
+    } else if value < 0x4000 {
+        dst[*pos] = (value & 0x7f) as u8 | 0x80;
+        dst[*pos + 1] = (value >> 7) as u8;
+        *pos += 2;
+    } else {
+        write_varint_u64(u64::from(value), dst, pos);
     }
 }
 

@@ -1,12 +1,95 @@
 //! Process-internal hashing.
 //!
 //! An FxHash-style word-at-a-time hasher used where hashes never leave the
-//! process: the remote-write symbol interning map and the staleness
-//! tracker's series identities. The predecessor (byte-at-a-time FNV-1a in
-//! the tracker, `SipHash` in the interning map) processed one byte per
-//! multiply; this folds eight. Hash-flooding resistance is irrelevant for
+//! process: the remote-write symbol interning table and the staleness
+//! tracker's series identities. Hash-flooding resistance is irrelevant for
 //! data the agent scraped itself, and values may change between binary
 //! versions — nothing persists them.
+
+const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+const SEED2: u64 = 0x9e_37_79_b9_7f_4a_7c_15;
+
+/// Fast single-slice hash: two-lane unrolled for longer inputs (breaks the
+/// serial multiply latency chain on exposition lines) and branch-light for
+/// short label names/values, with final avalanche mixing so both low bits
+/// (table index) and high bits (probe tags) are well-distributed.
+#[inline]
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    let hash = if len <= 8 {
+        let word = if len == 8 {
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        } else if len >= 4 {
+            let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let hi = u32::from_le_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]);
+            u64::from(lo) | (u64::from(hi) << 32)
+        } else if len > 0 {
+            u64::from(bytes[0])
+                | (u64::from(bytes[len >> 1]) << 8)
+                | (u64::from(bytes[len - 1]) << 16)
+        } else {
+            0
+        };
+        ((len as u64).wrapping_mul(SEED2) ^ word).wrapping_mul(SEED)
+    } else {
+        let mut h1 = (len as u64).wrapping_mul(SEED);
+        let mut h2 = SEED2;
+        let (pairs, rem) = bytes.as_chunks::<16>();
+        for chunk in pairs {
+            let w1 = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let w2 = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            h1 = (h1.rotate_left(5) ^ w1).wrapping_mul(SEED);
+            h2 = (h2.rotate_left(5) ^ w2).wrapping_mul(SEED);
+        }
+        let rem_len = rem.len();
+        if rem_len >= 8 {
+            let w1 = u64::from_le_bytes([
+                rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+            ]);
+            let w2 = u64::from_le_bytes([
+                rem[rem_len - 8],
+                rem[rem_len - 7],
+                rem[rem_len - 6],
+                rem[rem_len - 5],
+                rem[rem_len - 4],
+                rem[rem_len - 3],
+                rem[rem_len - 2],
+                rem[rem_len - 1],
+            ]);
+            h1 = (h1.rotate_left(5) ^ w1).wrapping_mul(SEED);
+            h2 = (h2.rotate_left(5) ^ w2).wrapping_mul(SEED);
+        } else if rem_len >= 4 {
+            let lo = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+            let hi = u32::from_le_bytes([
+                rem[rem_len - 4],
+                rem[rem_len - 3],
+                rem[rem_len - 2],
+                rem[rem_len - 1],
+            ]);
+            let word = u64::from(lo) | (u64::from(hi) << 32);
+            h1 = (h1.rotate_left(5) ^ word).wrapping_mul(SEED);
+        } else if rem_len > 0 {
+            let word = u64::from(rem[0])
+                | (u64::from(rem[rem_len >> 1]) << 8)
+                | (u64::from(rem[rem_len - 1]) << 16);
+            h1 = (h1.rotate_left(5) ^ word).wrapping_mul(SEED);
+        }
+        (h1.rotate_left(5) ^ h2).wrapping_mul(SEED)
+    };
+    hash ^ (hash >> 33)
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct FxHasher {
@@ -14,28 +97,40 @@ pub(crate) struct FxHasher {
 }
 
 impl FxHasher {
-    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-
+    #[inline]
     fn add(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::SEED);
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(SEED);
     }
 }
 
 impl std::hash::Hasher for FxHasher {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.add(u64::from_le_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut word = [0u8; 8];
-            word[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(word));
-        }
-        // Fold in the length so zero-padded tails stay distinct.
+        self.add(hash_bytes(bytes));
         self.add(bytes.len() as u64);
     }
 
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
     fn finish(&self) -> u64 {
         self.hash
     }
@@ -45,7 +140,10 @@ impl std::hash::Hasher for FxHasher {
 mod tests {
     use std::hash::Hasher as _;
 
-    use super::FxHasher;
+    use super::{
+        FxHasher,
+        hash_bytes,
+    };
 
     fn hash(parts: &[&[u8]]) -> u64 {
         let mut hasher = FxHasher::default();
@@ -65,5 +163,21 @@ mod tests {
         // Deterministic.
         assert_eq!(hash(&[b"abcdefghi"]), hash(&[b"abcdefghi"]));
         assert_ne!(hash(&[b""]), hash(&[b"x"]));
+
+        // Single-slice hash_bytes covers all length classes cleanly.
+        assert_ne!(hash_bytes(b""), hash_bytes(b"\0"));
+        assert_ne!(hash_bytes(b"a"), hash_bytes(b"a\0"));
+        assert_ne!(hash_bytes(b"abc"), hash_bytes(b"abd"));
+        assert_ne!(hash_bytes(b"abcd"), hash_bytes(b"abce"));
+        assert_ne!(hash_bytes(b"abcdefg"), hash_bytes(b"abcdefh"));
+        assert_ne!(hash_bytes(b"abcdefgh"), hash_bytes(b"abcdefgi"));
+        assert_ne!(
+            hash_bytes(b"0123456789abcdef0"),
+            hash_bytes(b"0123456789abcdef1")
+        );
+        assert_eq!(
+            hash_bytes(b"0123456789abcdef0123456789"),
+            hash_bytes(b"0123456789abcdef0123456789")
+        );
     }
 }

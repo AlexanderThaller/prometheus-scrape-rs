@@ -72,6 +72,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
     let mut checksum = FnvChecksum::default();
     let mut proto_buf = Vec::new();
     let mut encoder = snap::raw::Encoder::new();
+    let mut relabel_scratch = crate::relabel::Scratch::default();
 
     for round in 0..rounds {
         for body in &bodies {
@@ -81,7 +82,11 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
             for mut single in series {
                 let mut labels = std::mem::take(&mut single.labels);
                 labels.extend(target_labels.iter().cloned());
-                let Some(mut labels) = crate::relabel::process(labels, &relabel_configs) else {
+                let Some(mut labels) = crate::relabel::process_with_scratch(
+                    labels,
+                    &relabel_configs,
+                    &mut relabel_scratch,
+                ) else {
                     continue;
                 };
                 sort_labels(&mut labels);

@@ -352,24 +352,57 @@ const TAG1_DOUBLE: u8 = 0x09;
 const TAG2_VARINT: u8 = 0x10;
 
 /// Encoded size of `value` as a protobuf varint (prost's branch-free form).
+#[inline]
 pub(crate) fn varint_len(value: u64) -> usize {
     (((value | 1).leading_zeros() as usize ^ 63) * 9 + 73) / 64
 }
 
+#[inline]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bytes are masked to 7 bits before the cast"
 )]
 pub(crate) fn put_varint(mut value: u64, buf: &mut Vec<u8>) {
-    while value >= 0x80 {
-        buf.push((value & 0x7f) as u8 | 0x80);
-        value >>= 7;
+    if value < 0x80 {
+        buf.push(value as u8);
+        return;
     }
-    buf.push(value as u8);
+    if value < 0x4000 {
+        buf.extend_from_slice(&[(value & 0x7f) as u8 | 0x80, (value >> 7) as u8]);
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut i = 0;
+    while value >= 0x80 {
+        tmp[i] = (value & 0x7f) as u8 | 0x80;
+        value >>= 7;
+        i += 1;
+    }
+    tmp[i] = value as u8;
+    buf.extend_from_slice(&tmp[..=i]);
+}
+
+/// Fast varint write for `u32` (symbol indices, packed lengths): avoids the
+/// loop for the 1-byte and 2-byte cases that cover >99% of remote-write 2.0
+/// symbol references.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bytes are masked to 7 bits before the cast"
+)]
+pub(crate) fn put_varint_u32(value: u32, buf: &mut Vec<u8>) {
+    if value < 0x80 {
+        buf.push(value as u8);
+    } else if value < 0x4000 {
+        buf.extend_from_slice(&[(value & 0x7f) as u8 | 0x80, (value >> 7) as u8]);
+    } else {
+        put_varint(u64::from(value), buf);
+    }
 }
 
 /// Encoded size of a string field, 0 when empty — protobuf proto3 semantics
 /// (matched by prost) skip fields holding their default value.
+#[inline]
 fn string_field_len(value: &str) -> usize {
     if value.is_empty() {
         0
@@ -378,12 +411,22 @@ fn string_field_len(value: &str) -> usize {
     }
 }
 
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "fast path checks len < 0x80 before casting to u8"
+)]
 fn put_string_field(tag: u8, value: &str, buf: &mut Vec<u8>) {
-    if value.is_empty() {
+    let len = value.len();
+    if len == 0 {
         return;
     }
-    buf.push(tag);
-    put_varint(value.len() as u64, buf);
+    if len < 0x80 {
+        buf.extend_from_slice(&[tag, len as u8]);
+    } else {
+        buf.push(tag);
+        put_varint(len as u64, buf);
+    }
     buf.extend_from_slice(value.as_bytes());
 }
 
@@ -600,21 +643,9 @@ impl Histogram {
 const TAG4_LEN: u8 = 0x22;
 
 impl TimeSeries {
-    fn wire_len(&self) -> usize {
-        let labels: usize = self
-            .labels
-            .iter()
-            .map(|label| {
-                let len = label.wire_len();
-                1 + varint_len(len as u64) + len
-            })
-            .sum();
-        let value_len = self.value_wire_len();
-        labels + 1 + varint_len(value_len as u64) + value_len
-    }
-
     /// Encoded size of the series' one value message: its `Sample`, or its
     /// `Histogram` when it carries one.
+    #[inline]
     pub(crate) fn value_wire_len(&self) -> usize {
         match &self.histogram {
             Some(histogram) => histogram.wire_len(self.sample.timestamp),
@@ -624,14 +655,22 @@ impl TimeSeries {
 
     /// Write the series' one value as a repeated field of one: tag
     /// `sample_tag` for a float sample, `histogram_tag` for a histogram.
-    pub(crate) fn put_value(&self, sample_tag: u8, histogram_tag: u8, buf: &mut Vec<u8>) {
+    /// `value_len` must equal [`Self::value_wire_len`].
+    #[inline]
+    pub(crate) fn put_value(
+        &self,
+        sample_tag: u8,
+        histogram_tag: u8,
+        value_len: usize,
+        buf: &mut Vec<u8>,
+    ) {
         if let Some(histogram) = &self.histogram {
             buf.push(histogram_tag);
-            put_varint(histogram.wire_len(self.sample.timestamp) as u64, buf);
+            put_varint(value_len as u64, buf);
             histogram.put_fields(self.sample.timestamp, buf);
         } else {
             buf.push(sample_tag);
-            put_varint(self.sample.wire_len() as u64, buf);
+            put_varint(value_len as u64, buf);
             self.sample.put_fields(buf);
         }
     }
@@ -644,17 +683,48 @@ impl WriteRequest {
     /// equivalent `prompb` message (each series' single sample or histogram
     /// as a repeated field of one).
     pub fn encode_into(&self, buf: &mut Vec<u8>) {
+        // Rough pre-size when the caller passed an empty buffer so large
+        // batches do not grow repeatedly.
+        if buf.capacity() == 0 && !self.timeseries.is_empty() {
+            buf.reserve(self.timeseries.len().saturating_mul(160));
+        }
+        // Cache per-label wire lengths on the stack for the common <=16-label
+        // series so each label's size is computed once instead of twice.
+        let mut label_lens = [0usize; 16];
         for series in &self.timeseries {
-            let series_len = series.wire_len();
-            buf.push(TAG1_LEN);
-            put_varint(series_len as u64, buf);
-            for label in &series.labels {
+            let value_len = series.value_wire_len();
+            let mut series_len = 1 + varint_len(value_len as u64) + value_len;
+            if series.labels.len() <= label_lens.len() {
+                for (slot, label) in label_lens.iter_mut().zip(&series.labels) {
+                    let len = label.wire_len();
+                    *slot = len;
+                    series_len += 1 + varint_len(len as u64) + len;
+                }
+                buf.reserve(1 + varint_len(series_len as u64) + series_len);
                 buf.push(TAG1_LEN);
-                put_varint(label.wire_len() as u64, buf);
-                put_string_field(TAG1_LEN, &label.name, buf);
-                put_string_field(TAG2_LEN, &label.value, buf);
+                put_varint(series_len as u64, buf);
+                for (label, &len) in series.labels.iter().zip(&label_lens) {
+                    buf.push(TAG1_LEN);
+                    put_varint(len as u64, buf);
+                    put_string_field(TAG1_LEN, &label.name, buf);
+                    put_string_field(TAG2_LEN, &label.value, buf);
+                }
+            } else {
+                for label in &series.labels {
+                    let len = label.wire_len();
+                    series_len += 1 + varint_len(len as u64) + len;
+                }
+                buf.reserve(1 + varint_len(series_len as u64) + series_len);
+                buf.push(TAG1_LEN);
+                put_varint(series_len as u64, buf);
+                for label in &series.labels {
+                    buf.push(TAG1_LEN);
+                    put_varint(label.wire_len() as u64, buf);
+                    put_string_field(TAG1_LEN, &label.name, buf);
+                    put_string_field(TAG2_LEN, &label.value, buf);
+                }
             }
-            series.put_value(TAG2_LEN, TAG4_LEN, buf);
+            series.put_value(TAG2_LEN, TAG4_LEN, value_len, buf);
         }
     }
 }

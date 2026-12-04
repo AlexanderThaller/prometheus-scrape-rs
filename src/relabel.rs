@@ -68,16 +68,30 @@ pub struct AnchoredRegex {
 }
 
 /// Structural classification of a pattern, decided once at construction.
-/// Operator configs are dominated by literal and literal-prefix patterns;
-/// matching those with plain string comparisons skips the regex engine on
-/// the per-sample hot path.
+/// Operator configs are dominated by literal, prefix, alternation, and simple
+/// capture patterns; matching those with plain string operations skips the
+/// regex engine and per-call capture allocations on the per-sample hot path.
 #[derive(Debug, Clone)]
 enum PatternKind {
     /// No metacharacters: an anchored match is string equality.
     Literal,
+    /// `.*` or `(.*)`: matches any string without `\n` (group 1 is the whole
+    /// string when `captures` is true).
+    Any { captures: bool },
+    /// `.+` or `(.+)`: matches any non-empty string without `\n`.
+    NonEmpty { captures: bool },
     /// A literal followed by `.*`: an anchored match is `starts_with`,
     /// provided the remainder has no newline (`.` does not match `\n`).
     LiteralPrefix(String),
+    /// A literal followed by `(.*)`: like `LiteralPrefix`, with group 1
+    /// capturing the suffix.
+    PrefixCapture(String),
+    /// `([^d]+)d.*` for an ASCII byte `d`: matches when `d` occurs at index
+    /// `> 0` and the suffix after `d` has no `\n`; group 1 is the prefix
+    /// before the first `d`. Covers the ubiquitous `([^:]+):.*` rule.
+    DelimCapture(u8),
+    /// Alternation of plain literals (`a|b|c` or `(a|b|c)`).
+    LiteralAlternation(Vec<String>),
     /// Anything else goes through the regex engine.
     General,
 }
@@ -91,12 +105,57 @@ fn classify(pattern: &str) -> PatternKind {
     if !pattern.contains(REGEX_META) {
         return PatternKind::Literal;
     }
+    match pattern {
+        ".*" => return PatternKind::Any { captures: false },
+        "(.*)" => return PatternKind::Any { captures: true },
+        ".+" => return PatternKind::NonEmpty { captures: false },
+        "(.+)" => return PatternKind::NonEmpty { captures: true },
+        _ => {}
+    }
     if let Some(prefix) = pattern.strip_suffix(".*")
         && !prefix.contains(REGEX_META)
     {
         return PatternKind::LiteralPrefix(prefix.to_owned());
     }
+    if let Some(prefix) = pattern.strip_suffix("(.*)")
+        && !prefix.contains(REGEX_META)
+    {
+        return PatternKind::PrefixCapture(prefix.to_owned());
+    }
+    // `([^d]+)d.*` where `d` is a single non-meta ASCII byte (and not `\n`,
+    // `-`, `]`, `^`, `\` which have special meaning inside `[...]`).
+    let bytes = pattern.as_bytes();
+    if bytes.len() == 10
+        && bytes.starts_with(b"([^")
+        && &bytes[4..7] == b"]+)"
+        && &bytes[8..10] == b".*"
+        && bytes[3] == bytes[7]
+    {
+        let delim = bytes[3];
+        if delim.is_ascii()
+            && delim != b'\n'
+            && delim != b'-'
+            && !REGEX_META.contains(&(delim as char))
+        {
+            return PatternKind::DelimCapture(delim);
+        }
+    }
+    let alt_body = pattern
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(pattern);
+    if alt_body.contains('|') {
+        let branches: Vec<String> = alt_body.split('|').map(str::to_owned).collect();
+        if branches.len() >= 2 && branches.iter().all(|b| !b.contains(REGEX_META)) {
+            return PatternKind::LiteralAlternation(branches);
+        }
+    }
     PatternKind::General
+}
+
+#[inline]
+fn has_newline(s: &str) -> bool {
+    memchr::memchr(b'\n', s.as_bytes()).is_some()
 }
 
 impl AnchoredRegex {
@@ -110,16 +169,28 @@ impl AnchoredRegex {
 
     /// Whether the anchored pattern matches all of `value`.
     #[must_use]
+    #[inline]
     pub fn matches(&self, value: &str) -> bool {
         match &self.kind {
             PatternKind::Literal => value == self.source,
-            PatternKind::LiteralPrefix(prefix) => {
+            PatternKind::Any { .. } => !has_newline(value),
+            PatternKind::NonEmpty { .. } => !value.is_empty() && !has_newline(value),
+            PatternKind::LiteralPrefix(prefix) | PatternKind::PrefixCapture(prefix) => {
                 // `.*` does not cross newlines, and `$` only matches at the
                 // very end, so a newline anywhere in the remainder means the
                 // anchored regex would not match.
                 value
                     .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| !rest.contains('\n'))
+                    .is_some_and(|rest| !has_newline(rest))
+            }
+            PatternKind::DelimCapture(delim) => {
+                let bytes = value.as_bytes();
+                memchr::memchr(*delim, bytes).is_some_and(|pos| {
+                    pos > 0 && memchr::memchr(b'\n', &bytes[pos + 1..]).is_none()
+                })
+            }
+            PatternKind::LiteralAlternation(branches) => {
+                branches.iter().any(|branch| branch == value)
             }
             PatternKind::General => self.regex.is_match(value),
         }
@@ -181,17 +252,35 @@ impl<'de> Deserialize<'de> for AnchoredRegex {
     }
 }
 
+/// Reusable temporary buffers for batch relabeling so multi-source joins and
+/// regex capture expansions do not allocate per series.
+#[derive(Debug, Default)]
+pub(crate) struct Scratch {
+    val: String,
+    target: String,
+    replacement: String,
+}
+
 /// Apply `configs` in order to `labels`.
 ///
 /// Returns `None` when the series is dropped by a `keep`/`drop`/`keepequal`/
 /// `dropequal` rule. Labels with empty values are removed afterwards.
 #[must_use]
 pub fn process(labels: Vec<Label>, configs: &[RelabelConfig]) -> Option<Vec<Label>> {
+    let mut scratch = Scratch::default();
+    process_with_scratch(labels, configs, &mut scratch)
+}
+
+/// Like [`process`], reusing `scratch` across series in a batch.
+#[must_use]
+pub(crate) fn process_with_scratch(
+    labels: Vec<Label>,
+    configs: &[RelabelConfig],
+    scratch: &mut Scratch,
+) -> Option<Vec<Label>> {
     let mut set = LabelSet::from(labels);
-    // Reused buffer for the joined `source_labels` value.
-    let mut val = String::new();
     for config in configs {
-        if !apply(&mut set, config, &mut val) {
+        if !apply(&mut set, config, scratch) {
             return None;
         }
     }
@@ -217,6 +306,7 @@ impl From<Vec<Label>> for LabelSet {
 }
 
 impl LabelSet {
+    #[inline]
     fn get(&self, name: &str) -> &str {
         self.labels
             .iter()
@@ -225,6 +315,7 @@ impl LabelSet {
     }
 
     /// Set `name` to `value`, overwriting any existing label of that name.
+    #[inline]
     fn set(&mut self, name: &str, value: impl Into<CompactString>) {
         let value = value.into();
         if let Some(label) = self.labels.iter_mut().find(|label| label.name == name) {
@@ -234,23 +325,36 @@ impl LabelSet {
         }
     }
 
+    #[inline]
     fn remove(&mut self, name: &str) {
         self.labels.retain(|label| label.name != name);
     }
 
-    /// Join the values of `source_labels` with `separator` into `buf`.
+    /// Join the values of `source_labels` with `separator`.
     ///
-    /// A missing label contributes the empty string. `buf` is cleared first
-    /// and returned for use by the caller.
-    fn join<'a>(&self, source_labels: &[String], separator: &str, buf: &'a mut String) -> &'a str {
-        buf.clear();
-        for (i, name) in source_labels.iter().enumerate() {
-            if i > 0 {
-                buf.push_str(separator);
+    /// Zero or one source label borrows directly without touching `buf`;
+    /// multiple labels are joined into `buf` (cleared first).
+    #[inline]
+    fn join<'a>(
+        &'a self,
+        source_labels: &[String],
+        separator: &str,
+        buf: &'a mut String,
+    ) -> &'a str {
+        match source_labels {
+            [] => "",
+            [single] => self.get(single),
+            many => {
+                buf.clear();
+                for (i, name) in many.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(separator);
+                    }
+                    buf.push_str(self.get(name));
+                }
+                buf.as_str()
             }
-            buf.push_str(self.get(name));
         }
-        buf
     }
 
     fn into_labels(self) -> Vec<Label> {
@@ -261,54 +365,44 @@ impl LabelSet {
 /// Apply a single config to `set`.
 ///
 /// Returns `false` when the series should be dropped, `true` otherwise.
-fn apply(set: &mut LabelSet, config: &RelabelConfig, val: &mut String) -> bool {
-    let re = &config.regex.regex;
+fn apply(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scratch) -> bool {
     match config.action {
         Action::Replace => {
-            apply_replace(set, config, val);
+            apply_replace(set, config, scratch);
         }
         Action::Keep => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
+            let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
             if !config.regex.matches(joined) {
                 return false;
             }
         }
         Action::Drop => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
+            let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
             if config.regex.matches(joined) {
                 return false;
             }
         }
         Action::KeepEqual => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
+            let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
             if joined != set.get(&config.target_label) {
                 return false;
             }
         }
         Action::DropEqual => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
+            let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
             if joined == set.get(&config.target_label) {
                 return false;
             }
         }
         Action::HashMod => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
-            let hash = hash_mod(joined, config.modulus);
+            let hash = {
+                let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
+                hash_mod(joined, config.modulus)
+            };
             set.set(&config.target_label, hash.to_compact_string());
         }
         Action::LabelMap => {
-            // Collect first: we mutate `set` while iterating over matches.
-            let mut updates: Vec<(String, CompactString)> = Vec::new();
-            for label in &set.labels {
-                if let Some(caps) = re.captures(&label.name) {
-                    let mut name = String::new();
-                    caps.expand(&config.replacement, &mut name);
-                    updates.push((name, label.value.clone()));
-                }
-            }
-            for (name, value) in updates {
-                set.set(&name, value);
-            }
+            apply_labelmap(set, config);
         }
         Action::LabelDrop => {
             set.labels
@@ -318,91 +412,193 @@ fn apply(set: &mut LabelSet, config: &RelabelConfig, val: &mut String) -> bool {
             set.labels.retain(|label| config.regex.matches(&label.name));
         }
         Action::Lowercase => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
-            let lowered = joined.to_lowercase();
+            let lowered = {
+                let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
+                joined.to_lowercase()
+            };
             set.set(&config.target_label, lowered);
         }
         Action::Uppercase => {
-            let joined = set.join(&config.source_labels, &config.separator, val);
-            let uppered = joined.to_uppercase();
+            let uppered = {
+                let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
+                joined.to_uppercase()
+            };
             set.set(&config.target_label, uppered);
         }
     }
     true
 }
 
-/// The `replace` action, split out of [`apply`] for readability.
-fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, val: &mut String) {
-    let joined = set.join(&config.source_labels, &config.separator, val);
-    // Fast path for the ubiquitous `source -> target_label` copy rule:
-    // the default regex `(.*)` always matches (and captures the whole
-    // value) unless the value contains a newline, and simple
-    // replacements need no capture expansion. Operator-generated
-    // configs consist almost entirely of such rules; this skips the
-    // regex engine and its per-call captures allocation.
-    if config.regex.source == "(.*)" && !config.target_label.contains('$') {
-        if joined.contains('\n') {
-            // `.` does not match newlines: the anchored default regex
-            // would not match, leaving the label set untouched.
-            return;
+fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
+    // Collect first: we mutate `set` while iterating over matches.
+    let mut updates: Vec<(CompactString, CompactString)> = Vec::new();
+    if let PatternKind::PrefixCapture(prefix) = &config.regex.kind
+        && let Some(repl_prefix) = config
+            .replacement
+            .strip_suffix("$1")
+            .or_else(|| config.replacement.strip_suffix("${1}"))
+        && !repl_prefix.contains('$')
+    {
+        for label in &set.labels {
+            if let Some(rest) = label.name.strip_prefix(prefix.as_str())
+                && !has_newline(rest)
+            {
+                let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
+                name.push_str(repl_prefix);
+                name.push_str(rest);
+                updates.push((name, label.value.clone()));
+            }
         }
-        let value = if config.replacement == "$1" || config.replacement == "${1}" {
-            Some(CompactString::from(joined))
-        } else if !config.replacement.contains('$') {
-            Some(CompactString::from(config.replacement.as_str()))
-        } else {
-            None // exotic replacement: general path below
-        };
-        if let Some(value) = value {
-            if !is_valid_label_name(&config.target_label) {
+    } else {
+        let re = &config.regex.regex;
+        let mut name = String::new();
+        for label in &set.labels {
+            if let Some(caps) = re.captures(&label.name) {
+                name.clear();
+                caps.expand(&config.replacement, &mut name);
+                updates.push((CompactString::from(name.as_str()), label.value.clone()));
+            }
+        }
+    }
+    for (name, value) in updates {
+        set.set(&name, value);
+    }
+}
+
+enum FastReplace {
+    Matched(CompactString),
+    NoMatch,
+    Fallback,
+}
+
+/// Try evaluating a `replace` rule without invoking the regex engine.
+fn try_replace_fast_path(
+    set: &LabelSet,
+    config: &RelabelConfig,
+    val_buf: &mut String,
+    repl_is_g1: bool,
+    repl_plain: bool,
+) -> FastReplace {
+    match &config.regex.kind {
+        PatternKind::Any { captures } if *captures || repl_plain => {
+            let joined = set.join(&config.source_labels, &config.separator, val_buf);
+            if has_newline(joined) {
+                FastReplace::NoMatch
+            } else if repl_is_g1 {
+                FastReplace::Matched(CompactString::from(joined))
+            } else {
+                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
+            }
+        }
+        PatternKind::NonEmpty { captures } if *captures || repl_plain => {
+            let joined = set.join(&config.source_labels, &config.separator, val_buf);
+            if joined.is_empty() || has_newline(joined) {
+                FastReplace::NoMatch
+            } else if repl_is_g1 {
+                FastReplace::Matched(CompactString::from(joined))
+            } else {
+                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
+            }
+        }
+        PatternKind::Literal if repl_plain => {
+            let joined = set.join(&config.source_labels, &config.separator, val_buf);
+            if joined == config.regex.source {
+                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
+            } else {
+                FastReplace::NoMatch
+            }
+        }
+        PatternKind::LiteralPrefix(_) | PatternKind::LiteralAlternation(_) if repl_plain => {
+            let joined = set.join(&config.source_labels, &config.separator, val_buf);
+            if config.regex.matches(joined) {
+                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
+            } else {
+                FastReplace::NoMatch
+            }
+        }
+        PatternKind::PrefixCapture(prefix) => {
+            let joined = set.join(&config.source_labels, &config.separator, val_buf);
+            match joined
+                .strip_prefix(prefix.as_str())
+                .filter(|rest| !has_newline(rest))
+            {
+                Some(rest) if repl_is_g1 => FastReplace::Matched(CompactString::from(rest)),
+                Some(_) => FastReplace::Matched(CompactString::from(config.replacement.as_str())),
+                None => FastReplace::NoMatch,
+            }
+        }
+        PatternKind::DelimCapture(delim) => {
+            let joined = set.join(&config.source_labels, &config.separator, val_buf);
+            let bytes = joined.as_bytes();
+            let matched = memchr::memchr(*delim, bytes)
+                .filter(|&pos| pos > 0 && memchr::memchr(b'\n', &bytes[pos + 1..]).is_none());
+            match matched {
+                Some(pos) if repl_is_g1 => {
+                    FastReplace::Matched(CompactString::from(&joined[..pos]))
+                }
+                Some(_) => FastReplace::Matched(CompactString::from(config.replacement.as_str())),
+                None => FastReplace::NoMatch,
+            }
+        }
+        _ => FastReplace::Fallback,
+    }
+}
+
+/// The `replace` action, split out of [`apply`] for readability.
+fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scratch) {
+    let target_plain = !config.target_label.contains('$');
+    let repl_is_g1 = config.replacement == "$1" || config.replacement == "${1}";
+    let repl_plain = !repl_is_g1 && !config.replacement.contains('$');
+
+    if target_plain && (repl_is_g1 || repl_plain) {
+        match try_replace_fast_path(set, config, &mut scratch.val, repl_is_g1, repl_plain) {
+            FastReplace::NoMatch => return,
+            FastReplace::Matched(value) => {
+                if !is_valid_label_name(&config.target_label) {
+                    return;
+                }
+                if value.is_empty() {
+                    set.remove(&config.target_label);
+                } else {
+                    set.set(&config.target_label, value);
+                }
                 return;
             }
-            if value.is_empty() {
-                set.remove(&config.target_label);
-            } else {
-                set.set(&config.target_label, value);
-            }
-            return;
+            FastReplace::Fallback => {}
         }
     }
-    // Fast path for literal regexes with plain replacements (e.g. tagging
-    // rules like `mac_address` -> `ap_name`): the anchored match is string
-    // equality and there are no captures to expand.
-    if matches!(config.regex.kind, PatternKind::Literal)
-        && !config.target_label.contains('$')
-        && !config.replacement.contains('$')
-    {
-        if joined != config.regex.source {
+
+    // General path: run the regex engine, reusing scratch buffers.
+    let expanded = {
+        let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
+        let Some(caps) = config.regex.regex.captures(joined) else {
             return;
+        };
+        if !target_plain {
+            scratch.target.clear();
+            caps.expand(&config.target_label, &mut scratch.target);
         }
-        if !is_valid_label_name(&config.target_label) {
-            return;
-        }
-        if config.replacement.is_empty() {
-            set.remove(&config.target_label);
+        let target_name = if target_plain {
+            config.target_label.as_str()
         } else {
-            set.set(
-                &config.target_label,
-                CompactString::from(config.replacement.as_str()),
-            );
+            scratch.target.as_str()
+        };
+        if !is_valid_label_name(target_name) {
+            return;
         }
-        return;
-    }
-    // No match leaves the label set untouched.
-    let Some(caps) = config.regex.regex.captures(joined) else {
-        return;
+        scratch.replacement.clear();
+        caps.expand(&config.replacement, &mut scratch.replacement);
+        CompactString::from(scratch.replacement.as_str())
     };
-    let mut target = String::new();
-    caps.expand(&config.target_label, &mut target);
-    if !is_valid_label_name(&target) {
-        return;
-    }
-    let mut replacement = String::new();
-    caps.expand(&config.replacement, &mut replacement);
-    if replacement.is_empty() {
-        set.remove(&target);
+    let target_name = if target_plain {
+        config.target_label.as_str()
     } else {
-        set.set(&target, replacement);
+        scratch.target.as_str()
+    };
+    if expanded.is_empty() {
+        set.remove(target_name);
+    } else {
+        set.set(target_name, expanded);
     }
 }
 
@@ -419,13 +615,9 @@ fn hash_mod(val: &str, modulus: u64) -> u64 {
 
 /// Whether `name` matches Prometheus' valid label name syntax
 /// `[a-zA-Z_][a-zA-Z0-9_]*`.
+#[inline]
 fn is_valid_label_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    match chars.next() {
-        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    crate::parser::is_valid_name(name, false)
 }
 
 #[cfg(test)]
@@ -537,7 +729,33 @@ mod tests {
                     "go_gc",
                 ],
             ),
-            // General patterns for control.
+            // New fast paths: Any, NonEmpty, PrefixCapture, DelimCapture,
+            // LiteralAlternation.
+            (".*", &["", "abc", "a\nb"]),
+            ("(.*)", &["", "abc", "a\nb"]),
+            (".+", &["", "a", "abc", "a\nb", "\n"]),
+            ("(.+)", &["", "a", "abc", "a\nb", "\n"]),
+            (
+                "__meta_(.*)",
+                &["__meta_", "__meta_foo", "x__meta_foo", "__meta_a\nb"],
+            ),
+            (
+                "([^:]+):.*",
+                &[
+                    "node-1:9100",
+                    "a:b:c",
+                    ":9100",
+                    "no-colon",
+                    "",
+                    "a\nb:c",
+                    "a:b\nc",
+                    "a:\n",
+                ],
+            ),
+            (
+                "Failed|Succeeded",
+                &["Failed", "Succeeded", "Running", "Failed2", ""],
+            ),
             ("(Failed|Succeeded)", &["Failed", "Succeeded", "Running"]),
             ("(.+);", &["a;", ";", "a;b"]),
         ];
@@ -550,6 +768,38 @@ mod tests {
                     "pattern {pattern:?} value {value:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn delim_capture_replace_matches_regex_engine() {
+        let cfg = RelabelConfig {
+            source_labels: vec!["instance".to_owned()],
+            regex: AnchoredRegex::new("([^:]+):.*").unwrap(),
+            target_label: "host".to_owned(),
+            replacement: "${1}".to_owned(),
+            ..config(Action::Replace)
+        };
+        for value in [
+            "node-1.example.com:9100",
+            "a:b:c",
+            ":9100",
+            "no-colon",
+            "",
+            "a\nb:c",
+            "a:b\nc",
+        ] {
+            let got = process(labels(&[("instance", value)]), std::slice::from_ref(&cfg)).unwrap();
+            let want = cfg.regex.regex.captures(value).map(|caps| {
+                let mut out = String::new();
+                caps.expand("${1}", &mut out);
+                out
+            });
+            assert_eq!(
+                get(&got, "host"),
+                want.as_deref().filter(|s| !s.is_empty()),
+                "value {value:?}"
+            );
         }
     }
 
