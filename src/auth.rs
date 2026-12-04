@@ -18,6 +18,11 @@ use crate::config::{
 /// reqwest is built without a baked-in provider (`rustls-no-provider`) so
 /// the whole process — reqwest and kube alike — uses exactly one crypto
 /// stack: ring, which builds cleanly for static musl targets.
+#[expect(
+    deprecated,
+    reason = "ring is deliberate (static musl builds); rustls 0.23.48 deprecates it only for \
+              lacking post-quantum key exchange"
+)]
 pub fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
