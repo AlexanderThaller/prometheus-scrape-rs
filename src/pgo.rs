@@ -13,11 +13,13 @@ use std::{
 };
 
 use crate::{
-    model::{
-        Label,
-        WriteRequest,
-        sort_labels,
+    batch::{
+        LabelRef,
+        SeriesEntry,
+        SortScratch,
+        StringInterner,
     },
+    model::Label,
     relabel::RelabelConfig,
 };
 
@@ -70,33 +72,14 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
     let rounds = (TARGET_BYTES / bytes_per_round.max(1)).clamp(3, 100_000);
 
     let mut checksum = FnvChecksum::default();
-    let mut proto_buf = Vec::new();
-    let mut encoder = snap::raw::Encoder::new();
-    let mut relabel_scratch = crate::relabel::Scratch::default();
+    let mut state = PgoState::new(target_labels.len());
 
     for round in 0..rounds {
         for body in &bodies {
             #[expect(clippy::cast_possible_wrap, reason = "round count is tiny")]
-            let series = crate::parser::parse(body, 1_700_000_000_000 + round as i64, true)?;
-            let mut batch = Vec::with_capacity(series.len());
-            for mut single in series {
-                let mut labels = std::mem::take(&mut single.labels);
-                labels.extend(target_labels.iter().cloned());
-                let Some(mut labels) = crate::relabel::process_with_scratch(
-                    labels,
-                    &relabel_configs,
-                    &mut relabel_scratch,
-                ) else {
-                    continue;
-                };
-                sort_labels(&mut labels);
-                single.labels = labels;
-                batch.push(single);
-            }
-            let request = WriteRequest { timeseries: batch };
-            proto_buf.clear();
-            request.encode_into(&mut proto_buf);
-            let compressed = encoder.compress_vec(&proto_buf)?;
+            let ts = 1_700_000_000_000 + round as i64;
+            let compressed =
+                process_pgo_body(body, ts, &target_labels, &relabel_configs, &mut state)?;
             checksum.0.write(&compressed);
         }
     }
@@ -114,6 +97,93 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
         checksum.0.finish()
     ));
     Ok(())
+}
+
+struct PgoState {
+    proto_buf: Vec<u8>,
+    encoder: snap::raw::Encoder,
+    relabeler: crate::relabel::BatchRelabeler,
+    sort_scratch: SortScratch,
+    interner: StringInterner,
+    line_labels: Vec<LabelRef>,
+    target_refs: Vec<LabelRef>,
+}
+
+impl PgoState {
+    fn new(target_len: usize) -> Self {
+        Self {
+            proto_buf: Vec::new(),
+            encoder: snap::raw::Encoder::new(),
+            relabeler: crate::relabel::BatchRelabeler::default(),
+            sort_scratch: SortScratch::default(),
+            interner: StringInterner::default(),
+            line_labels: Vec::new(),
+            target_refs: Vec::with_capacity(target_len),
+        }
+    }
+}
+
+fn process_pgo_body(
+    body: &str,
+    timestamp_ms: i64,
+    target_labels: &[Label],
+    relabel_configs: &[RelabelConfig],
+    state: &mut PgoState,
+) -> anyhow::Result<Vec<u8>> {
+    let mut batch = crate::parser::parse_batch_with_options(
+        body,
+        timestamp_ms,
+        true,
+        true,
+        &mut state.interner,
+    )?;
+    state.target_refs.clear();
+    state
+        .target_refs
+        .extend(target_labels.iter().map(|label| LabelRef {
+            name: state.interner.intern(&mut batch.arena, &label.name),
+            value: state.interner.intern(&mut batch.arena, &label.value),
+        }));
+    state
+        .relabeler
+        .prepare(relabel_configs, &batch.arena, &state.interner);
+    let old_labels = std::mem::take(&mut batch.labels);
+    let old_series = std::mem::take(&mut batch.series);
+    batch
+        .labels
+        .reserve(old_labels.len() + old_series.len() * target_labels.len());
+    batch.series.reserve(old_series.len());
+
+    for entry in old_series {
+        let start = entry.label_start as usize;
+        state.line_labels.clear();
+        state
+            .line_labels
+            .extend_from_slice(&old_labels[start..start + entry.label_len as usize]);
+        state.line_labels.extend_from_slice(&state.target_refs);
+        if !state.relabeler.process(
+            &mut state.line_labels,
+            &mut batch.arena,
+            &mut state.interner,
+            relabel_configs,
+        ) {
+            continue;
+        }
+        let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
+        let label_len = u32::try_from(state.line_labels.len()).unwrap_or(u32::MAX);
+        batch.labels.extend_from_slice(&state.line_labels);
+        batch.series.push(SeriesEntry {
+            label_start,
+            label_len,
+            histogram_idx: entry.histogram_idx,
+            sample: entry.sample,
+            identity_hash: entry.identity_hash,
+        });
+    }
+    batch.sort_all_labels(&mut state.sort_scratch);
+    state.proto_buf.clear();
+    batch.encode_v1_into(0..batch.len(), &mut state.proto_buf);
+    Ok(state.encoder.compress_vec(&state.proto_buf)?)
 }
 
 /// Load `*.prom` exposition bodies from the corpus directory. Unreadable

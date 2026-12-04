@@ -1,0 +1,235 @@
+= Performance improvements, round 7
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the seventh optimization round (2026-12-04), built on
+top of round 6 (`b8f216f`, see `perf-improvements-5.adoc`).
+
+This round implements the *flat, arena-backed `SeriesBatch` architecture*
+end-to-end across parsing, scrape finalization, relabeling, sorting,
+staleness tracking, and remote-write 1.0/2.0 encoding — using *100% safe
+Rust* (`unsafe_code = "forbid"`), zero new crate dependencies (keeping
+`Cargo.lock` and `MODULE.bazel.lock` untouched), and full backwards
+compatibility on all existing public APIs (`parser::parse`,
+`protobuf::parse`, `relabel::process`, `model::{Label, TimeSeries,
+WriteRequest}`, `remote_write::RemoteWriteHandle::send`).
+
+== Motivation
+
+Previous rounds (1–6) had already driven per-instruction overhead down to
+the floor for the owned `Vec<TimeSeries>` representation:
+
+* Each `TimeSeries` owned a `Vec<Label>` (1 heap allocation per series)
+  where each `Label` was 48 bytes (`2 × CompactString`), and every metric
+  name or label value >24 bytes spilled to its own heap allocation.
+* Per `perf-improvements-3.adoc`, ~88% of remaining live allocation calls
+  were per-series `Vec<Label>` and >24-byte `CompactString` spills.
+* A queued `Vec<TimeSeries>` consumed ~687 bytes/series (~2.14 mallocs per
+  series) and forced `remote_write::encode_v2_into` to re-hash and compare
+  every label name and value string on every batch to build the RW2.0
+  symbol table.
+* Label sorting moved 48-byte `Label` structs and ran O(N · K log K) string
+  comparisons across every series.
+
+== Architecture (`src/batch.rs`)
+
+Introduced `crate::batch`:
+
+* *`StringArena`*: A single contiguous `String` byte buffer plus
+  `Vec<(u32, u32)>` `(offset, len)` spans, with symbol `0` permanently
+  reserved for `""`. Every distinct metric name, label name, and label value
+  in a batch is stored once.
+* *`StringInterner`*: A reusable generation-counted open-addressed hash
+  table (8-byte `InternSlot { generation: u16, tag: u16, sym: u32 }`) kept
+  in per-target `ScrapeScratch` and per-endpoint `SenderScratch` — *never*
+  stored inside queued `SeriesBatch`es. `clear()` is O(1) (increments
+  `generation`).
+* *`LabelRef`*: `struct LabelRef { pub name: u32, pub value: u32 }` — *8
+  bytes* (6× smaller than 48-byte `Label`, guarded by
+  `label_ref_stays_8_bytes`). Label-name equality is a single `u32 == u32`.
+* *`SeriesEntry` & `SeriesBatch`*: All labels across an entire scrape live
+  in one contiguous `Vec<LabelRef>`, indexed by `(label_start: u32,
+  label_len: u32)` on `SeriesEntry`, with native histograms stored flat in
+  `Vec<Histogram>` (eliminating `Box<Histogram>`).
+
+A typical 2,000-series scrape drops from ~4,300 heap allocations (~1.37 MiB)
+to ~4 contiguous arena vectors (~240 KiB) — ~5.5× smaller queued footprint.
+
+== Changes
+
+=== 1. Text & protobuf parsers into `SeriesBatch` — *done, −19.5%..−27.2% text parse*
+
+Files: `src/parser.rs`, `src/protobuf.rs`.
+
+* Added `parser::parse_batch` and `parser::parse_batch_with_options(...,
+  interner: &mut StringInterner)`:
+** Reuses previous-line metric and label `u32` symbols via SIMD `memcmp`
+   with `unescaped_mask` validation.
+** Interns escape-free label values directly from borrowed `&str` slices
+   into `batch.arena` — zero per-series `Vec<Label>` and zero
+   `CompactString` allocations.
+** Checks duplicate label names by `u32 == u32` symbol comparison.
+* Added `protobuf::parse_batch` and `protobuf::parse_batch_with_options`:
+** Populates `SeriesBatch` directly, moves native histograms flat into
+   `batch.histograms`, skips repeated metric label-name validation, and
+   interns numeric label values (`le`/`quantile`) directly from stack
+   `CompactString` formatting.
+* Verified exact equality (including `f64::to_bits()` for `NaN`, timestamps,
+  `identity_hash`, and histograms) against owned `parse` on
+  `cilium-agent.prom`, `mimir.prom`, escape edge cases, and mixed protobuf
+  metrics.
+
+=== 2. Pre-resolved & memoized `BatchRelabeler` — *done*
+
+File: `src/relabel.rs`.
+
+* Added `BatchRelabeler` operating in place on `Vec<LabelRef>` against
+  `&mut StringArena` and `&mut StringInterner`:
+** *Per-batch symbol resolution (`prepare`):* Resolves static
+   `source_labels` and `target_label` names once per batch into permanent
+   `u32` symbol IDs (with `SYM_ABSENT` for labels guaranteed absent and
+   `SYM_DYNAMIC` for labels created by earlier rules, `LabelMap`, or
+   `exported_*` conflict synthesis), eliminating per-series hash lookups.
+** *Pre-validated target names & zero-alloc borrowed fast paths:* Validates
+   static `target_label` once per batch; single-source `Any`/`NonEmpty` +
+   `$1` copies return `Some(s0)` directly with zero string copies or
+   interning; `PrefixCapture`/`DelimCapture` slice into a reused scratch
+   buffer instead of allocating a temporary `CompactString`.
+** *1-entry rule memoization:* Caches the last `(s0)` or `(s0, s1)` result
+   for 1-source `Keep`/`Drop`/`Replace`/`HashMod`/`Lowercase`/`Uppercase`
+   and 2-source `Replace` rules. Rules over target-constant labels (like
+   `instance -> host`) and repeated metric families (`__name__`) hit >95%
+   and skip regex evaluation and interning completely.
+** *Per-name bitset for `LabelDrop` / `LabelKeep`:* Caches regex decisions
+   in a `Vec<u8>` indexed by `label.name as usize`, turning per-label regex
+   matching into a 1-byte array load after the first occurrence of each
+   distinct label name.
+* Covered by `process_batch_labels_matches_owned_process_all_actions`
+  across all 11 relabel actions with repeated series to exercise both cache
+  hits and misses.
+
+=== 3. Pre-ranked `u32` batch label sorting (`SortScratch`) — *done*
+
+File: `src/batch.rs`.
+
+* Added `SeriesBatch::sort_all_labels(&mut self, scratch: &mut SortScratch)`:
+** Collects the ~10–50 distinct label-name `u32` symbols present in
+   `self.labels`, sorts those ~30 symbols once by `arena.get(sym)`, and
+   writes dense lexicographic `u32` ranks into an L1-resident `rank` array.
+** Sorts each series's 8-byte `LabelRef` slice with insertion sort (for
+   `len <= 24`, falling back to `sort_unstable_by_key`) comparing `u32`
+   ranks — zero string dereferences and zero byte comparisons per series.
+
+=== 4. Zero-hash RW2.0 & cached-span RW1.0 batch encoders — *done, −58.8% RW2.0 encode / −50.9% RW2.0+snappy*
+
+File: `src/batch.rs`.
+
+* *`SeriesBatch::encode_v2_into` (`BatchV2Scratch`):*
+** Pass 1 remaps each `LabelRef`'s `arena` symbol ID to its chunk-local
+   RW2.0 wire symbol ID via a direct generation-counted `remap[sym]` array
+   lookup — *zero hashing, zero hash-table probing, zero string
+   comparisons, and zero `StringArena` reads in Pass 1*.
+** Stores emitted wire symbols as `symbol_ids: Vec<u32>` inside
+   `BatchV2Scratch` (zero per-call heap allocations), reading `arena` once
+   sequentially in `write_v2_symbols`.
+** Preserves exact first-appearance symbol order, byte-identical to
+   `remote_write::encode_v2_into` (verified on full `cilium-agent.prom`,
+   sub-ranges `100..600`, histograms, and multi-batch appends).
+* *`SeriesBatch::encode_v1_into`:*
+** Resolves `(name, value, len)` once per label into a 16-entry stack cache
+   with a branchless fast path `nlen + vlen + 4` when lengths `< 0x80`, and
+   combined label header writes. Byte-identical to
+   `WriteRequest::encode_into`.
+
+=== 5. End-to-end scrape & remote-write pipeline wiring — *done*
+
+Files: `src/scrape.rs`, `src/remote_write.rs`, `src/pgo.rs`.
+
+* *`src/scrape.rs`*:
+** `scrape_loop` holds a per-target `ScrapeScratch` reused across scrapes.
+** `parse_body` parses directly into `SeriesBatch` while keeping
+   `scratch.interner` synchronized with `batch.arena`.
+** `finalize_batch` pre-interns `target.labels` and `target.external_labels`
+   once per scrape, merges target labels by `u32 == u32`, runs
+   `BatchRelabeler`, appends external labels, and calls `sort_all_labels` —
+   reusing `batch.arena` in place without copying any strings.
+** `SeriesTracker` tracks `SeriesBatch` hashes and re-derives vanished
+   markers as a `SeriesBatch`; the 5 synthetic report series (`up`,
+   `scrape_duration_seconds`, etc.) are appended directly into `batch` with
+   zero per-series `Vec<Label>` allocations (and `report_series:
+   Vec<Vec<Label>>` per target is replaced by a single `bool`).
+* *`src/remote_write.rs`*:
+** Channel payload switched from `Vec<TimeSeries>` to `SeriesBatch`
+   (`send_batch`), while keeping `send(Vec<TimeSeries>)` as a backwards-
+   compatible bridge (`SeriesBatch::from_timeseries_owned`).
+** `Endpoint::run` encodes slices directly from incoming `batch` without
+   copying when `pending` is empty and `batch.len() >= max_samples_per_send`,
+   uses `append_batch` / `append_batch_range` for small-batch coalescing,
+   and clears `pending` before awaiting HTTP I/O.
+* *`src/pgo.rs`*:
+** Updated `--pgo-training` to execute the production `SeriesBatch`
+   pipeline so PGO builds profile the real hot paths, while keeping the
+   exact V1 output checksum (`29fecd2ebff3f950`) for apples-to-apples
+   verification.
+
+== Results
+
+Measured on AMD Ryzen 9 5950X (`x86-64-v3`), release profile, mimalloc.
+
+=== End-to-end PGO training workload (750 MB, 7 committed corpus files)
+
+Checksum `29fecd2ebff3f950` verified *byte-for-byte identical* across all
+rounds.
+
+[cols="2,1,1,1,1",options="header"]
+|===
+| Stage | Wall median | Speedup vs R6 | Cumulative vs pre-R5 | Peak RSS (mimalloc)
+| Pre-round-5 baseline | 5.059 s | — | 1.00× | —
+| Round 5 (`8e97b2e`) | 3.689 s | — | 1.37× | —
+| Round 6 (`b8f216f`) | 3.478 s | 1.00× | 1.45× | —
+| *Round 7 (`SeriesBatch`)* | *2.423 s* (`2.350`–`2.429` s, 5 runs; `2.318` s under stats) | *−30.3% (1.44×)* | *−52.1% (2.09×)* | *38.9 MiB* (`42.9 MiB` commit, `0.004 s` sys)
+|===
+
+=== Criterion micro- and pipeline benchmarks (`owned` vs `SeriesBatch`)
+
+All existing `Vec<TimeSeries>` benchmarks were re-run against `round6-base`
+with no regressions. Direct side-by-side comparison (`round7` baseline):
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Owned (`Vec<TimeSeries>`) | `SeriesBatch` (Round 7) | Delta
+| `parse_1000_series` | 92.83 µs (705 MiB/s) | *67.62 µs (968 MiB/s)* | *−27.2%*
+| `parse_10000_series` | 883.5 µs (R6) / 1142 µs | *719.7 µs (936 MiB/s)* | *−18.5%* vs R6
+| `protobuf_parse_mixed_metrics` | 171.4 µs (212 MiB/s) | *162.2–163.1 µs (224 MiB/s)* | *−5.4%* (zero `Box<Histogram>`)
+| `rw2_cilium_encode_only` (2,004 series) | 183.74 µs (10.91 Melem/s) | *75.75 µs (26.46 Melem/s)* | *−58.8% (2.43×)*
+| `rw2_cilium_snappy` (2,004 series) | 259.96 µs (7.71 Melem/s) | *127.76 µs (15.69 Melem/s)* | *−50.9% (2.03×)*
+| `rw1_2000_series_snappy` | 159.04 µs (12.58 Melem/s) | *148.48 µs (13.47 Melem/s)* | *−6.6%*
+| `full_pipeline_cilium_rw2_snappy` (parse + target merge + 4 relabel rules + sort + RW2.0 + snappy) | 1,147.2 µs (194.6 MiB/s) | *730.8 µs (305.5 MiB/s)* | *−36.3% (1.57×)*
+|===
+
+=== Iteration notes
+
+* The initial `SeriesBatch` draft already cut RW2.0 encode+snappy by ~50%
+  (`259 µs → 130 µs`) and full RW2.0 pipeline by −22% (`1,194 µs → 929 µs`),
+  but the V1-only PGO workload was ~`3.73 s` because uncached
+  `process_batch_labels` re-hashed static label names in `StringInterner` on
+  every series, `sort_label_refs` dereferenced `arena` strings on every
+  comparison, and `encode_v1_into` called `arena.get()` twice per label.
+* Adding `BatchRelabeler` (per-batch symbol resolution + 1-entry rule
+  memoization + per-name `LabelDrop`/`LabelKeep` cache), `SortScratch`
+  (`u32` name-rank insertion sort), single-lookup `encode_v1_into`, and
+  `BatchV2Scratch::symbol_ids` drove the V1 PGO workload from `3.73 s` down
+  to *`2.423 s`* (−35% vs the first draft, −30.3% vs Round 6) and the full
+  RW2.0 pipeline down to *`730.8 µs`* (−36.3% vs `Vec<TimeSeries>`), all
+  while keeping `unsafe_code = "forbid"`.
+
+== Verification
+
+* `rustfmt +nightly --edition 2024` clean across all modified files.
+* `cargo clippy --all-targets --all-features -- -D warnings` passes with
+  zero warnings and `unsafe_code = "forbid"` intact.
+* `cargo nextest run --all-targets --all-features` passes all unit and
+  end-to-end tests (including V1/V2 wire byte-parity, parser parity,
+  protobuf parity, all-11-action relabel parity, staleness re-derivation,
+  body size limits, and native histograms).
+* `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock` untouched.

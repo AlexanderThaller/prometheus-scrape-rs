@@ -3,6 +3,7 @@
 //! by a standard `prometheus.yml` (agent-mode subset).
 
 pub mod auth;
+pub mod batch;
 pub mod config;
 mod hash;
 pub mod model;

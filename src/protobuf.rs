@@ -22,6 +22,11 @@ use compact_str::CompactString;
 use prost::Message as _;
 
 use crate::{
+    batch::{
+        LabelRef,
+        SeriesBatch,
+        StringInterner,
+    },
     model::{
         BucketSpan,
         Histogram,
@@ -226,6 +231,476 @@ pub fn parse(
     options: Options,
 ) -> Result<Vec<TimeSeries>, ParseError> {
     parse_with_options(body, default_timestamp_ms, options, true)
+}
+
+/// Parse a delimited `MetricFamily` stream directly into a flat
+/// [`SeriesBatch`].
+pub fn parse_batch(
+    body: &[u8],
+    default_timestamp_ms: i64,
+    options: Options,
+) -> Result<SeriesBatch, ParseError> {
+    let mut interner = StringInterner::default();
+    parse_batch_with_options(body, default_timestamp_ms, options, true, &mut interner)
+}
+
+/// Internal entry point reusing `interner` across scrapes and skipping
+/// staleness identity hashing when staleness tracking is disabled.
+#[doc(hidden)]
+pub fn parse_batch_with_options(
+    body: &[u8],
+    default_timestamp_ms: i64,
+    options: Options,
+    compute_identity_hash: bool,
+    interner: &mut StringInterner,
+) -> Result<SeriesBatch, ParseError> {
+    let estimate = (body.len() / 64).saturating_add(1).min(1 << 16);
+    let mut batch = SeriesBatch::with_capacity(
+        estimate,
+        estimate.saturating_mul(6),
+        (body.len() / 4).clamp(4096, 1 << 20),
+    );
+    interner.clear();
+    let metric_name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);
+
+    let mut rest = body;
+    let mut index = 0usize;
+    let mut family = dto::MetricFamily::default();
+    let mut scratch_labels: Vec<LabelRef> = Vec::with_capacity(32);
+    let mut derived_labels: Vec<LabelRef> = Vec::with_capacity(32);
+    while !rest.is_empty() {
+        index += 1;
+        family.clear();
+        family
+            .merge_length_delimited(&mut rest)
+            .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+        convert_family_batch(
+            &mut family,
+            default_timestamp_ms,
+            options,
+            compute_identity_hash,
+            metric_name_sym,
+            &mut batch,
+            interner,
+            &mut scratch_labels,
+            &mut derived_labels,
+        )
+        .map_err(|message| {
+            ParseError(format!(
+                "metric family {:?}: {message}",
+                family.name.as_deref().unwrap_or_default()
+            ))
+        })?;
+    }
+    Ok(batch)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal protobuf-to-batch conversion helper sharing reused scratch buffers"
+)]
+fn convert_family_batch(
+    family: &mut dto::MetricFamily,
+    default_timestamp_ms: i64,
+    options: Options,
+    compute_identity_hash: bool,
+    metric_name_sym: u32,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+    base: &mut Vec<LabelRef>,
+    derived: &mut Vec<LabelRef>,
+) -> Result<(), String> {
+    use dto::MetricType;
+
+    let name = family.name.as_deref().unwrap_or_default();
+    if name.is_empty() {
+        return Err("metric family without a name".to_owned());
+    }
+    if !is_valid_name(name, true) {
+        return Err(format!("invalid metric name {name:?}"));
+    }
+    let raw_type = family.r#type.unwrap_or_default();
+    let kind =
+        MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))?;
+
+    let name_sym = interner.intern(&mut batch.arena, name);
+    let mut prev_label_start: Option<usize> = None;
+    for metric in &mut family.metric {
+        populate_base_labels_batch(
+            metric_name_sym,
+            name_sym,
+            &metric.label,
+            prev_label_start,
+            batch,
+            interner,
+            base,
+        )?;
+        let timestamp = match metric.timestamp_ms {
+            Some(ts) if options.honor_timestamps && ts != 0 => ts,
+            _ => default_timestamp_ms,
+        };
+        let emitted_start = batch.len();
+        match kind {
+            MetricType::Counter | MetricType::Gauge | MetricType::Untyped => {
+                let value = match kind {
+                    MetricType::Counter => metric.counter.as_ref().and_then(|c| c.value),
+                    MetricType::Gauge => metric.gauge.as_ref().and_then(|g| g.value),
+                    _ => metric.untyped.as_ref().and_then(|u| u.value),
+                };
+                push_batch_series(
+                    batch,
+                    base,
+                    value.unwrap_or_default(),
+                    timestamp,
+                    None,
+                    compute_identity_hash,
+                );
+            }
+            MetricType::Summary => {
+                let empty = dto::Summary::default();
+                let summary = metric.summary.as_ref().unwrap_or(&empty);
+                emit_summary_batch(
+                    name,
+                    base,
+                    derived,
+                    summary,
+                    timestamp,
+                    compute_identity_hash,
+                    batch,
+                    interner,
+                )?;
+            }
+            MetricType::Histogram | MetricType::GaugeHistogram => {
+                let mut empty = dto::Histogram::default();
+                let histogram = metric.histogram.as_mut().unwrap_or(&mut empty);
+                let native = options.native_histograms && is_native(histogram);
+                let emit_classic =
+                    !native || (options.classic_histograms && !histogram.bucket.is_empty());
+                if native {
+                    let converted = native_histogram(
+                        histogram,
+                        kind == MetricType::GaugeHistogram,
+                        options.bucket_limit,
+                    )?;
+                    push_batch_series(
+                        batch,
+                        base,
+                        0.0,
+                        timestamp,
+                        Some(converted),
+                        compute_identity_hash,
+                    );
+                }
+                if emit_classic {
+                    emit_classic_histogram_batch(
+                        name,
+                        base,
+                        derived,
+                        histogram,
+                        timestamp,
+                        compute_identity_hash,
+                        batch,
+                        interner,
+                    )?;
+                }
+            }
+        }
+        prev_label_start = Some(emitted_start);
+    }
+    Ok(())
+}
+
+fn populate_base_labels_batch(
+    metric_name_sym: u32,
+    name_sym: u32,
+    pairs: &[dto::LabelPair],
+    prev_entry_idx: Option<usize>,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+    out: &mut Vec<LabelRef>,
+) -> Result<(), String> {
+    if pairs.len() + 1 > MAX_LABELS_PER_SERIES {
+        return Err(format!(
+            "series has more than {MAX_LABELS_PER_SERIES} labels"
+        ));
+    }
+    out.clear();
+    out.push(LabelRef {
+        name: metric_name_sym,
+        value: name_sym,
+    });
+    let prev_range = prev_entry_idx.and_then(|idx| {
+        let entry = &batch.series[idx];
+        if entry.label_len as usize == pairs.len() + 1 {
+            let start = entry.label_start as usize;
+            Some(start..start + entry.label_len as usize)
+        } else {
+            None
+        }
+    });
+    let mut matched_prev = prev_range.is_some();
+    for (idx, pair) in pairs.iter().enumerate() {
+        let label_name = pair.name.as_deref().unwrap_or_default();
+        let label_value = pair.value.as_deref().unwrap_or_default();
+        if matched_prev && let Some(ref range) = prev_range {
+            let prev_name_sym = batch.labels[range.start + idx + 1].name;
+            if batch.arena.get(prev_name_sym) == label_name {
+                let val_sym = interner.intern(&mut batch.arena, label_value);
+                out.push(LabelRef {
+                    name: prev_name_sym,
+                    value: val_sym,
+                });
+                continue;
+            }
+        }
+        matched_prev = false;
+        if !is_valid_name(label_name, false) {
+            return Err(format!("invalid label name {label_name:?}"));
+        }
+        let n_sym = interner.intern(&mut batch.arena, label_name);
+        let v_sym = interner.intern(&mut batch.arena, label_value);
+        out.push(LabelRef {
+            name: n_sym,
+            value: v_sym,
+        });
+    }
+    if matched_prev {
+        return Ok(());
+    }
+    if out.len() <= 32 {
+        for (i, label) in out.iter().enumerate() {
+            if out[..i].iter().any(|seen| seen.name == label.name) {
+                return Err(format!(
+                    "duplicate label name {:?}",
+                    batch.arena.get(label.name)
+                ));
+            }
+        }
+    } else {
+        let mut seen: HashSet<u32> = HashSet::with_capacity(out.len());
+        for label in out.iter() {
+            if !seen.insert(label.name) {
+                return Err(format!(
+                    "duplicate label name {:?}",
+                    batch.arena.get(label.name)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_batch_series(
+    batch: &mut SeriesBatch,
+    labels: &[LabelRef],
+    value: f64,
+    timestamp: i64,
+    histogram: Option<Histogram>,
+    compute_identity_hash: bool,
+) {
+    let identity_hash = if compute_identity_hash {
+        let mut hasher = crate::hash::FxHasher::default();
+        for label in labels {
+            hasher.write(batch.arena.get(label.name).as_bytes());
+            hasher.write(batch.arena.get(label.value).as_bytes());
+        }
+        hasher.write_u8(u8::from(histogram.is_some()));
+        hasher.finish()
+    } else {
+        0
+    };
+    batch.push_series(
+        labels,
+        Sample { value, timestamp },
+        identity_hash,
+        histogram,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal derived-series helper sharing reused scratch buffers"
+)]
+fn push_derived_batch(
+    family_name: &str,
+    suffix: &str,
+    extra: Option<(&str, &str)>,
+    base: &[LabelRef],
+    derived: &mut Vec<LabelRef>,
+    value: f64,
+    timestamp: i64,
+    compute_identity_hash: bool,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+) -> Result<(), String> {
+    derived.clear();
+    derived.extend_from_slice(base);
+    if !suffix.is_empty() {
+        let mut full = CompactString::with_capacity(family_name.len() + suffix.len());
+        full.push_str(family_name);
+        full.push_str(suffix);
+        derived[0].value = interner.intern(&mut batch.arena, &full);
+    }
+    if let Some((ename, eval)) = extra {
+        let ename_sym = interner.intern(&mut batch.arena, ename);
+        if derived.iter().any(|l| l.name == ename_sym) {
+            return Err(format!(
+                "label {ename:?} collides with the {ename:?} the series derives"
+            ));
+        }
+        let eval_sym = interner.intern(&mut batch.arena, eval);
+        derived.push(LabelRef {
+            name: ename_sym,
+            value: eval_sym,
+        });
+    }
+    push_batch_series(
+        batch,
+        derived,
+        value,
+        timestamp,
+        None,
+        compute_identity_hash,
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal summary conversion helper"
+)]
+fn emit_summary_batch(
+    family_name: &str,
+    base: &[LabelRef],
+    derived: &mut Vec<LabelRef>,
+    summary: &dto::Summary,
+    timestamp: i64,
+    compute_identity_hash: bool,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+) -> Result<(), String> {
+    push_derived_batch(
+        family_name,
+        "_count",
+        None,
+        base,
+        derived,
+        to_f64(summary.sample_count.unwrap_or_default()),
+        timestamp,
+        compute_identity_hash,
+        batch,
+        interner,
+    )?;
+    push_derived_batch(
+        family_name,
+        "_sum",
+        None,
+        base,
+        derived,
+        summary.sample_sum.unwrap_or_default(),
+        timestamp,
+        compute_identity_hash,
+        batch,
+        interner,
+    )?;
+    for quantile in &summary.quantile {
+        let q = format_float(quantile.quantile.unwrap_or_default());
+        push_derived_batch(
+            family_name,
+            "",
+            Some(("quantile", &q)),
+            base,
+            derived,
+            quantile.value.unwrap_or_default(),
+            timestamp,
+            compute_identity_hash,
+            batch,
+            interner,
+        )?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal classic-histogram conversion helper"
+)]
+fn emit_classic_histogram_batch(
+    family_name: &str,
+    base: &[LabelRef],
+    derived: &mut Vec<LabelRef>,
+    histogram: &dto::Histogram,
+    timestamp: i64,
+    compute_identity_hash: bool,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+) -> Result<(), String> {
+    let count = match histogram.sample_count_float {
+        Some(count) if count > 0.0 => count,
+        _ => to_f64(histogram.sample_count.unwrap_or_default()),
+    };
+    push_derived_batch(
+        family_name,
+        "_count",
+        None,
+        base,
+        derived,
+        count,
+        timestamp,
+        compute_identity_hash,
+        batch,
+        interner,
+    )?;
+    push_derived_batch(
+        family_name,
+        "_sum",
+        None,
+        base,
+        derived,
+        histogram.sample_sum.unwrap_or_default(),
+        timestamp,
+        compute_identity_hash,
+        batch,
+        interner,
+    )?;
+    for bucket in &histogram.bucket {
+        let value = match bucket.cumulative_count_float {
+            Some(count) if count > 0.0 => count,
+            _ => to_f64(bucket.cumulative_count.unwrap_or_default()),
+        };
+        let le = format_float(bucket.upper_bound.unwrap_or_default());
+        push_derived_batch(
+            family_name,
+            "_bucket",
+            Some(("le", &le)),
+            base,
+            derived,
+            value,
+            timestamp,
+            compute_identity_hash,
+            batch,
+            interner,
+        )?;
+    }
+    let explicit_inf = histogram
+        .bucket
+        .last()
+        .is_some_and(|bucket| bucket.upper_bound == Some(f64::INFINITY));
+    if !explicit_inf {
+        push_derived_batch(
+            family_name,
+            "_bucket",
+            Some(("le", "+Inf")),
+            base,
+            derived,
+            count,
+            timestamp,
+            compute_identity_hash,
+            batch,
+            interner,
+        )?;
+    }
+    Ok(())
 }
 
 /// Internal entry point that lets the scrape pipeline skip staleness identity
@@ -1621,5 +2096,92 @@ mod tests {
         ] {
             assert_eq!(format_float(value), expected, "{value}");
         }
+    }
+
+    #[test]
+    fn parse_batch_matches_owned_parse_on_mixed_metrics() -> Result<(), ParseError> {
+        let families = [
+            family(
+                "http_requests_total",
+                dto::MetricType::Counter,
+                vec![
+                    dto::Metric {
+                        label: vec![
+                            dto::LabelPair {
+                                name: Some("method".to_owned()),
+                                value: Some("GET".to_owned()),
+                            },
+                            dto::LabelPair {
+                                name: Some("code".to_owned()),
+                                value: Some("200".to_owned()),
+                            },
+                        ],
+                        counter: Some(dto::Counter { value: Some(42.0) }),
+                        ..dto::Metric::default()
+                    },
+                    dto::Metric {
+                        label: vec![
+                            dto::LabelPair {
+                                name: Some("method".to_owned()),
+                                value: Some("POST".to_owned()),
+                            },
+                            dto::LabelPair {
+                                name: Some("code".to_owned()),
+                                value: Some("201".to_owned()),
+                            },
+                        ],
+                        counter: Some(dto::Counter { value: Some(7.0) }),
+                        timestamp_ms: Some(12_345),
+                        ..dto::Metric::default()
+                    },
+                ],
+            ),
+            family(
+                "rpc_duration_seconds",
+                dto::MetricType::Summary,
+                vec![dto::Metric {
+                    summary: Some(dto::Summary {
+                        sample_count: Some(10),
+                        sample_sum: Some(3.5),
+                        quantile: vec![dto::Quantile {
+                            quantile: Some(0.99),
+                            value: Some(0.5),
+                        }],
+                    }),
+                    ..dto::Metric::default()
+                }],
+            ),
+            family(
+                "latency_seconds",
+                dto::MetricType::Histogram,
+                vec![dto::Metric {
+                    label: vec![dto::LabelPair {
+                        name: Some("route".to_owned()),
+                        value: Some("/api".to_owned()),
+                    }],
+                    histogram: Some(mixed_histogram()),
+                    ..dto::Metric::default()
+                }],
+            ),
+        ];
+        let encoded = body(&families);
+        for opts in [
+            options(),
+            Options {
+                native_histograms: true,
+                classic_histograms: true,
+                ..options()
+            },
+            Options {
+                native_histograms: false,
+                classic_histograms: true,
+                ..options()
+            },
+        ] {
+            let owned = parse(&encoded, TS, opts)?;
+            let batch = parse_batch(&encoded, TS, opts)?;
+            assert_eq!(batch.to_timeseries(), owned);
+        }
+        Ok(())
     }
 }

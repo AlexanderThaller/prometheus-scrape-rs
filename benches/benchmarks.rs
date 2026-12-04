@@ -13,6 +13,14 @@ use criterion::{
     criterion_main,
 };
 use prometheus_scrape_rs::{
+    batch::{
+        BatchV2Scratch,
+        LabelRef,
+        SeriesBatch,
+        SeriesEntry,
+        SortScratch,
+        StringInterner,
+    },
     model::{
         Label,
         Sample,
@@ -353,12 +361,275 @@ fn bench_protobuf_parse(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_batch_parse(c: &mut Criterion) {
+    let mut group = c.benchmark_group("batch");
+    for series in [1_000usize, 10_000] {
+        let body = scrape_body(series);
+        group.throughput(Throughput::Bytes(body.len() as u64));
+        group.bench_function(format!("parse_{series}_series"), |b| {
+            let mut interner = StringInterner::default();
+            b.iter(|| {
+                parser::parse_batch_with_options(
+                    black_box(&body),
+                    1_700_000_000_000,
+                    true,
+                    true,
+                    &mut interner,
+                )
+            });
+        });
+    }
+
+    let pb_body = protobuf_scrape_body();
+    let pb_opts = protobuf::Options {
+        honor_timestamps: true,
+        native_histograms: true,
+        classic_histograms: false,
+        bucket_limit: 0,
+    };
+    group.throughput(Throughput::Bytes(pb_body.len() as u64));
+    group.bench_function("protobuf_parse_mixed_metrics", |b| {
+        let mut interner = StringInterner::default();
+        b.iter(|| {
+            protobuf::parse_batch_with_options(
+                black_box(&pb_body),
+                1_700_000_000_000,
+                pb_opts,
+                true,
+                &mut interner,
+            )
+        });
+    });
+    group.finish();
+}
+
+fn bench_batch_encode(c: &mut Criterion) {
+    let mut group = c.benchmark_group("batch");
+    let cilium_body = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pgo-corpus/cilium-agent.prom"),
+    )
+    .expect("committed corpus is readable");
+    let target_labels = [
+        Label::new("cluster", "prod"),
+        Label::new("instance", "10.0.0.1:9962"),
+        Label::new("job", "cilium-agent"),
+    ];
+    let mut owned_cilium =
+        parser::parse(&cilium_body, 1_700_000_000_000, true).expect("corpus parses");
+    for series in &mut owned_cilium {
+        series.labels.extend(target_labels.iter().cloned());
+        sort_labels(&mut series.labels);
+    }
+    let batch_cilium = SeriesBatch::from_timeseries(&owned_cilium);
+
+    group.throughput(Throughput::Elements(batch_cilium.len() as u64));
+    group.bench_function("rw2_cilium_encode_only", |b| {
+        let mut proto_buf = Vec::new();
+        let mut scratch = BatchV2Scratch::default();
+        b.iter(|| {
+            proto_buf.clear();
+            black_box(&batch_cilium).encode_v2_into(
+                0..batch_cilium.len(),
+                &mut proto_buf,
+                &mut scratch,
+            );
+            black_box(proto_buf.len());
+        });
+    });
+    group.bench_function("rw2_cilium_snappy", |b| {
+        let mut proto_buf = Vec::new();
+        let mut scratch = BatchV2Scratch::default();
+        let mut encoder = snap::raw::Encoder::new();
+        b.iter(|| {
+            proto_buf.clear();
+            black_box(&batch_cilium).encode_v2_into(
+                0..batch_cilium.len(),
+                &mut proto_buf,
+                &mut scratch,
+            );
+            black_box(
+                encoder
+                    .compress_vec(&proto_buf)
+                    .expect("snappy compress cannot fail"),
+            );
+        });
+    });
+
+    let v1_req = write_request(2_000);
+    let v1_batch = SeriesBatch::from_timeseries(&v1_req.timeseries);
+    group.throughput(Throughput::Elements(v1_batch.len() as u64));
+    group.bench_function("rw1_2000_series_snappy", |b| {
+        let mut proto_buf = Vec::new();
+        let mut encoder = snap::raw::Encoder::new();
+        b.iter(|| {
+            proto_buf.clear();
+            black_box(&v1_batch).encode_v1_into(0..v1_batch.len(), &mut proto_buf);
+            black_box(
+                encoder
+                    .compress_vec(&proto_buf)
+                    .expect("snappy compress cannot fail"),
+            );
+        });
+    });
+    group.finish();
+}
+
+fn pgo_relabel_configs() -> Vec<RelabelConfig> {
+    serde_saphyr::from_str(
+        r#"
+- source_labels: [__name__]
+  regex: "go_gc_duration_seconds.*"
+  action: drop
+- source_labels: [__name__, le]
+  separator: "@"
+  target_label: __tmp_bucket
+- source_labels: [instance]
+  regex: "([^:]+):.*"
+  target_label: host
+  replacement: "${1}"
+- regex: "__tmp_.*"
+  action: labeldrop
+"#,
+    )
+    .expect("valid yaml")
+}
+
+#[derive(Default)]
+struct BenchBatchScratch {
+    interner: StringInterner,
+    relabeler: relabel::BatchRelabeler,
+    sort_scratch: SortScratch,
+    line_labels: Vec<LabelRef>,
+    target_refs: Vec<LabelRef>,
+}
+
+fn run_batch_cilium_relabel(
+    body: &str,
+    target_labels: &[Label],
+    configs: &[RelabelConfig],
+    s: &mut BenchBatchScratch,
+) -> SeriesBatch {
+    let mut batch =
+        parser::parse_batch_with_options(body, 1_700_000_000_000, true, true, &mut s.interner)
+            .expect("parses");
+    s.target_refs.clear();
+    s.target_refs
+        .extend(target_labels.iter().map(|label| LabelRef {
+            name: s.interner.intern(&mut batch.arena, &label.name),
+            value: s.interner.intern(&mut batch.arena, &label.value),
+        }));
+    s.relabeler.prepare(configs, &batch.arena, &s.interner);
+    let old_labels = std::mem::take(&mut batch.labels);
+    let old_series = std::mem::take(&mut batch.series);
+    batch
+        .labels
+        .reserve(old_labels.len() + old_series.len() * target_labels.len());
+    batch.series.reserve(old_series.len());
+    for entry in old_series {
+        let start = entry.label_start as usize;
+        s.line_labels.clear();
+        s.line_labels
+            .extend_from_slice(&old_labels[start..start + entry.label_len as usize]);
+        s.line_labels.extend_from_slice(&s.target_refs);
+        if !s.relabeler.process(
+            &mut s.line_labels,
+            &mut batch.arena,
+            &mut s.interner,
+            configs,
+        ) {
+            continue;
+        }
+        let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
+        let label_len = u32::try_from(s.line_labels.len()).unwrap_or(u32::MAX);
+        batch.labels.extend_from_slice(&s.line_labels);
+        batch.series.push(SeriesEntry {
+            label_start,
+            label_len,
+            histogram_idx: entry.histogram_idx,
+            sample: entry.sample,
+            identity_hash: entry.identity_hash,
+        });
+    }
+    batch.sort_all_labels(&mut s.sort_scratch);
+    batch
+}
+
+fn bench_full_pipeline(c: &mut Criterion) {
+    let body = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pgo-corpus/cilium-agent.prom"),
+    )
+    .expect("committed corpus is readable");
+    let target_labels = [
+        Label::new("cluster", "prod"),
+        Label::new("instance", "10.0.0.1:9962"),
+        Label::new("job", "cilium-agent"),
+    ];
+    let pgo_configs = pgo_relabel_configs();
+
+    let mut group = c.benchmark_group("pipeline");
+    group.throughput(Throughput::Bytes(body.len() as u64));
+
+    group.bench_function("owned_cilium_rw2_snappy", |b| {
+        let mut proto_buf = Vec::new();
+        let mut v2_scratch = V2Scratch::default();
+        let mut encoder = snap::raw::Encoder::new();
+        b.iter(|| {
+            let parsed = parser::parse(black_box(&body), 1_700_000_000_000, true).expect("parses");
+            let mut out = Vec::with_capacity(parsed.len());
+            for mut single in parsed {
+                let mut labels = std::mem::take(&mut single.labels);
+                labels.extend(target_labels.iter().cloned());
+                let Some(mut labels) = relabel::process(labels, &pgo_configs) else {
+                    continue;
+                };
+                sort_labels(&mut labels);
+                single.labels = labels;
+                out.push(single);
+            }
+            proto_buf.clear();
+            encode_v2_into(&out, &mut proto_buf, &mut v2_scratch);
+            black_box(
+                encoder
+                    .compress_vec(&proto_buf)
+                    .expect("snappy compress cannot fail"),
+            );
+        });
+    });
+
+    group.bench_function("batch_cilium_rw2_snappy", |b| {
+        let mut proto_buf = Vec::new();
+        let mut v2_scratch = BatchV2Scratch::default();
+        let mut scratch = BenchBatchScratch::default();
+        let mut encoder = snap::raw::Encoder::new();
+        b.iter(|| {
+            let batch = run_batch_cilium_relabel(
+                black_box(&body),
+                &target_labels,
+                &pgo_configs,
+                &mut scratch,
+            );
+            proto_buf.clear();
+            batch.encode_v2_into(0..batch.len(), &mut proto_buf, &mut v2_scratch);
+            black_box(
+                encoder
+                    .compress_vec(&proto_buf)
+                    .expect("snappy compress cannot fail"),
+            );
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parser,
     bench_relabel,
     bench_encode,
     bench_encode_v2,
-    bench_protobuf_parse
+    bench_protobuf_parse,
+    bench_batch_parse,
+    bench_batch_encode,
+    bench_full_pipeline
 );
 criterion_main!(benches);

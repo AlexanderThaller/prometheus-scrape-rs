@@ -12,7 +12,14 @@ use md5::{
 };
 use serde::Deserialize;
 
-use crate::model::Label;
+use crate::{
+    batch::{
+        LabelRef,
+        StringArena,
+        StringInterner,
+    },
+    model::Label,
+};
 
 /// A single relabeling rule.
 #[derive(Debug, Clone, Deserialize)]
@@ -256,11 +263,868 @@ impl<'de> Deserialize<'de> for AnchoredRegex {
 /// regex capture expansions do not allocate per series. `val` is a
 /// [`CompactString`] so single-call `process()` joins ≤24 bytes stay inline
 /// on the stack with zero heap allocations.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(crate) struct Scratch {
+pub struct Scratch {
     val: CompactString,
     target: String,
     replacement: String,
+}
+
+const SYM_DYNAMIC: u32 = 0;
+const SYM_ABSENT: u32 = u32::MAX;
+const CACHE_EMPTY: u32 = u32::MAX;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    #[default]
+    PlainValid,
+    PlainInvalid,
+    Dynamic,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReplKind {
+    #[default]
+    Group1,
+    Plain,
+    Dynamic,
+}
+
+#[derive(Debug, Default)]
+struct PlannedRule {
+    /// Pre-resolved `source_labels` symbol IDs for the current batch:
+    /// - `SYM_ABSENT`: not present in `arena` and no earlier rule creates it.
+    /// - `SYM_DYNAMIC`: may be created by an earlier rule; look up on demand
+    ///   and cache.
+    /// - `1..`: permanent symbol ID in `arena`.
+    source_syms: Vec<u32>,
+    /// Pre-resolved static `target_label` symbol ID (`0` if not yet interned).
+    target_sym: u32,
+    target_kind: TargetKind,
+    repl_kind: ReplKind,
+    /// 1-entry memoization cache for 1-source and 2-source rules.
+    last_s0: u32,
+    last_s1: u32,
+    last_flag: bool,
+    last_out: u32,
+    /// Per-label-name match cache for `LabelDrop`/`LabelKeep` (`0`=unknown,
+    /// `1`=keep, `2`=drop).
+    name_decision: Vec<u8>,
+}
+
+/// Pre-resolved, per-batch relabeling plan operating in place on interned
+/// [`LabelRef`] slices.
+///
+/// Resolving static label names once per batch eliminates per-series
+/// `StringInterner` hash lookups; 1-entry rule memoization skips repeated
+/// regex matching and string interning across series sharing metric names or
+/// target labels (`instance -> host`, `drop` on `__name__`); per-name bitsets
+/// reduce `labeldrop`/`labelkeep` to a single byte load per label.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct BatchRelabeler {
+    rules: Vec<PlannedRule>,
+    scratch: Scratch,
+}
+
+impl BatchRelabeler {
+    /// Resolve `configs` against `arena` / `interner` once before iterating
+    /// through the series in a batch.
+    pub fn prepare(
+        &mut self,
+        configs: &[RelabelConfig],
+        arena: &StringArena,
+        interner: &StringInterner,
+    ) {
+        self.rules.resize_with(configs.len(), PlannedRule::default);
+        let mut may_create_dynamic = false;
+        for (idx, (rule, config)) in self.rules.iter_mut().zip(configs).enumerate() {
+            rule.source_syms.clear();
+            for src in &config.source_labels {
+                let sym = if let Some(s) = interner.lookup(arena, src) {
+                    s
+                } else if !may_create_dynamic
+                    && !src.starts_with("exported_")
+                    && !configs[..idx].iter().any(|prev| prev.target_label == *src)
+                {
+                    SYM_ABSENT
+                } else {
+                    SYM_DYNAMIC
+                };
+                rule.source_syms.push(sym);
+            }
+            let target_plain = !config.target_label.contains('$');
+            rule.target_kind = if !target_plain {
+                TargetKind::Dynamic
+            } else if is_valid_label_name(&config.target_label) {
+                TargetKind::PlainValid
+            } else {
+                TargetKind::PlainInvalid
+            };
+            rule.target_sym = if target_plain {
+                interner.lookup(arena, &config.target_label).unwrap_or(0)
+            } else {
+                0
+            };
+            rule.repl_kind = if config.replacement == "$1" || config.replacement == "${1}" {
+                ReplKind::Group1
+            } else if !config.replacement.contains('$') {
+                ReplKind::Plain
+            } else {
+                ReplKind::Dynamic
+            };
+            rule.last_s0 = CACHE_EMPTY;
+            rule.last_s1 = CACHE_EMPTY;
+            rule.last_flag = false;
+            rule.last_out = 0;
+            if matches!(config.action, Action::LabelDrop | Action::LabelKeep) {
+                rule.name_decision.clear();
+            }
+            if matches!(config.action, Action::LabelMap) || !target_plain {
+                may_create_dynamic = true;
+            }
+        }
+    }
+
+    /// Apply `configs` (previously passed to [`Self::prepare`]) in place to
+    /// `labels`. Returns `false` when the series is dropped; empty-valued
+    /// labels (`value == 0`) are removed afterwards.
+    pub fn process(
+        &mut self,
+        labels: &mut Vec<LabelRef>,
+        arena: &mut StringArena,
+        interner: &mut StringInterner,
+        configs: &[RelabelConfig],
+    ) -> bool {
+        debug_assert_eq!(self.rules.len(), configs.len());
+        for (rule, config) in self.rules.iter_mut().zip(configs) {
+            if !apply_planned(labels, arena, interner, rule, config, &mut self.scratch) {
+                return false;
+            }
+        }
+        labels.retain(|label| label.value != 0);
+        true
+    }
+}
+
+#[inline]
+fn resolve_source_val_sym(
+    labels: &[LabelRef],
+    arena: &StringArena,
+    interner: &StringInterner,
+    cached_sym: &mut u32,
+    name: &str,
+) -> u32 {
+    let sym = match *cached_sym {
+        SYM_ABSENT => return 0,
+        SYM_DYNAMIC => match interner.lookup(arena, name) {
+            Some(s) => {
+                *cached_sym = s;
+                s
+            }
+            None => return 0,
+        },
+        s => s,
+    };
+    labels
+        .iter()
+        .find(|label| label.name == sym)
+        .map_or(0, |label| label.value)
+}
+
+#[inline]
+fn join_planned<'a>(
+    labels: &[LabelRef],
+    arena: &'a StringArena,
+    interner: &StringInterner,
+    source_syms: &mut [u32],
+    source_labels: &[String],
+    separator: &str,
+    buf: &'a mut CompactString,
+) -> &'a str {
+    match source_labels {
+        [] => "",
+        [single] => {
+            let val_sym =
+                resolve_source_val_sym(labels, arena, interner, &mut source_syms[0], single);
+            arena.get(val_sym)
+        }
+        many => {
+            buf.clear();
+            for (i, (sym, name)) in source_syms.iter_mut().zip(many).enumerate() {
+                if i > 0 {
+                    buf.push_str(separator);
+                }
+                let val_sym = resolve_source_val_sym(labels, arena, interner, sym, name);
+                buf.push_str(arena.get(val_sym));
+            }
+            buf.as_str()
+        }
+    }
+}
+
+#[inline]
+fn set_cached_target(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    cached_target: &mut u32,
+    target_name: &str,
+    val_sym: u32,
+) {
+    if val_sym == 0 {
+        if *cached_target != 0 {
+            let target_sym = *cached_target;
+            labels.retain(|label| label.name != target_sym);
+        }
+        return;
+    }
+    let target_sym = if *cached_target != 0 {
+        *cached_target
+    } else {
+        let sym = interner.intern(arena, target_name);
+        *cached_target = sym;
+        sym
+    };
+    if let Some(existing) = labels.iter_mut().find(|label| label.name == target_sym) {
+        existing.value = val_sym;
+    } else {
+        labels.push(LabelRef {
+            name: target_sym,
+            value: val_sym,
+        });
+    }
+}
+
+fn apply_planned(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) -> bool {
+    match config.action {
+        Action::Replace => apply_planned_replace(labels, arena, interner, rule, config, scratch),
+        Action::Keep | Action::Drop => {
+            return apply_planned_keep_drop(labels, arena, interner, rule, config, scratch);
+        }
+        Action::KeepEqual | Action::DropEqual => {
+            return apply_planned_equal(labels, arena, interner, rule, config, scratch);
+        }
+        Action::LabelDrop | Action::LabelKeep => {
+            let keep_on_match = matches!(config.action, Action::LabelKeep);
+            let decision = &mut rule.name_decision;
+            labels.retain(|label| {
+                let idx = label.name as usize;
+                if idx >= decision.len() {
+                    decision.resize(arena.len().max(idx + 1), 0);
+                }
+                let cached = decision[idx];
+                if cached != 0 {
+                    return cached == 1;
+                }
+                let keep = config.regex.matches(arena.get(label.name)) == keep_on_match;
+                decision[idx] = if keep { 1 } else { 2 };
+                keep
+            });
+        }
+        Action::LabelMap => apply_batch_labelmap(labels, arena, interner, config),
+        Action::HashMod | Action::Lowercase | Action::Uppercase => {
+            apply_planned_transform(labels, arena, interner, rule, config, scratch);
+        }
+    }
+    true
+}
+
+#[inline]
+fn apply_planned_keep_drop(
+    labels: &[LabelRef],
+    arena: &StringArena,
+    interner: &StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) -> bool {
+    let keep_on_match = matches!(config.action, Action::Keep);
+    if config.source_labels.len() == 1 {
+        let val_sym = resolve_source_val_sym(
+            labels,
+            arena,
+            interner,
+            &mut rule.source_syms[0],
+            &config.source_labels[0],
+        );
+        if val_sym == rule.last_s0 {
+            return rule.last_flag;
+        }
+        let keep = config.regex.matches(arena.get(val_sym)) == keep_on_match;
+        rule.last_s0 = val_sym;
+        rule.last_flag = keep;
+        return keep;
+    }
+    let joined = join_planned(
+        labels,
+        arena,
+        interner,
+        &mut rule.source_syms,
+        &config.source_labels,
+        &config.separator,
+        &mut scratch.val,
+    );
+    config.regex.matches(joined) == keep_on_match
+}
+
+fn apply_planned_equal(
+    labels: &[LabelRef],
+    arena: &StringArena,
+    interner: &StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) -> bool {
+    let joined = join_planned(
+        labels,
+        arena,
+        interner,
+        &mut rule.source_syms,
+        &config.source_labels,
+        &config.separator,
+        &mut scratch.val,
+    );
+    let target_sym = if rule.target_sym != 0 {
+        Some(rule.target_sym)
+    } else {
+        let found = interner.lookup(arena, &config.target_label);
+        if let Some(s) = found {
+            rule.target_sym = s;
+        }
+        found
+    };
+    let target_val = target_sym.map_or("", |sym| {
+        labels
+            .iter()
+            .find(|l| l.name == sym)
+            .map_or("", |l| arena.get(l.value))
+    });
+    let eq = joined == target_val;
+    if matches!(config.action, Action::KeepEqual) {
+        eq
+    } else {
+        !eq
+    }
+}
+
+fn apply_planned_transform(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) {
+    if config.source_labels.len() == 1 {
+        let val_sym = resolve_source_val_sym(
+            labels,
+            arena,
+            interner,
+            &mut rule.source_syms[0],
+            &config.source_labels[0],
+        );
+        if val_sym == rule.last_s0 {
+            set_cached_target(
+                labels,
+                arena,
+                interner,
+                &mut rule.target_sym,
+                &config.target_label,
+                rule.last_out,
+            );
+            return;
+        }
+        let out_sym = eval_transform(arena, interner, config, val_sym);
+        rule.last_s0 = val_sym;
+        rule.last_out = out_sym;
+        set_cached_target(
+            labels,
+            arena,
+            interner,
+            &mut rule.target_sym,
+            &config.target_label,
+            out_sym,
+        );
+        return;
+    }
+    let out_sym = {
+        let joined = join_planned(
+            labels,
+            arena,
+            interner,
+            &mut rule.source_syms,
+            &config.source_labels,
+            &config.separator,
+            &mut scratch.val,
+        );
+        scratch.replacement.clear();
+        match config.action {
+            Action::HashMod => {
+                scratch
+                    .replacement
+                    .push_str(&hash_mod(joined, config.modulus).to_compact_string());
+            }
+            Action::Lowercase => scratch.replacement.push_str(&joined.to_lowercase()),
+            Action::Uppercase => scratch.replacement.push_str(&joined.to_uppercase()),
+            _ => {}
+        }
+        interner.intern(arena, &scratch.replacement)
+    };
+    set_cached_target(
+        labels,
+        arena,
+        interner,
+        &mut rule.target_sym,
+        &config.target_label,
+        out_sym,
+    );
+}
+
+fn eval_transform(
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    config: &RelabelConfig,
+    val_sym: u32,
+) -> u32 {
+    match config.action {
+        Action::HashMod => {
+            let s = hash_mod(arena.get(val_sym), config.modulus).to_compact_string();
+            interner.intern(arena, &s)
+        }
+        Action::Lowercase => {
+            let s = arena.get(val_sym).to_lowercase();
+            interner.intern(arena, &s)
+        }
+        Action::Uppercase => {
+            let s = arena.get(val_sym).to_uppercase();
+            interner.intern(arena, &s)
+        }
+        _ => 0,
+    }
+}
+
+enum FastReplaceSpan {
+    NoMatch,
+    WholeInput,
+    /// Subslice `0..end` or `start..len` of the input.
+    InputSlice(usize, usize),
+    /// Static `config.replacement`.
+    StaticReplacement,
+    Fallback,
+}
+
+#[inline]
+fn try_replace_fast_span(
+    joined: &str,
+    config: &RelabelConfig,
+    repl_is_g1: bool,
+    repl_plain: bool,
+) -> FastReplaceSpan {
+    match &config.regex.kind {
+        PatternKind::Any { captures } if *captures || repl_plain => {
+            if has_newline(joined) {
+                FastReplaceSpan::NoMatch
+            } else if repl_is_g1 {
+                FastReplaceSpan::WholeInput
+            } else {
+                FastReplaceSpan::StaticReplacement
+            }
+        }
+        PatternKind::NonEmpty { captures } if *captures || repl_plain => {
+            if joined.is_empty() || has_newline(joined) {
+                FastReplaceSpan::NoMatch
+            } else if repl_is_g1 {
+                FastReplaceSpan::WholeInput
+            } else {
+                FastReplaceSpan::StaticReplacement
+            }
+        }
+        PatternKind::Literal if repl_plain => {
+            if joined == config.regex.source {
+                FastReplaceSpan::StaticReplacement
+            } else {
+                FastReplaceSpan::NoMatch
+            }
+        }
+        PatternKind::LiteralPrefix(_) | PatternKind::LiteralAlternation(_) if repl_plain => {
+            if config.regex.matches(joined) {
+                FastReplaceSpan::StaticReplacement
+            } else {
+                FastReplaceSpan::NoMatch
+            }
+        }
+        PatternKind::PrefixCapture(prefix) => {
+            if let Some(rest) = joined
+                .strip_prefix(prefix.as_str())
+                .filter(|rest| !has_newline(rest))
+            {
+                if repl_is_g1 {
+                    FastReplaceSpan::InputSlice(prefix.len(), prefix.len() + rest.len())
+                } else {
+                    FastReplaceSpan::StaticReplacement
+                }
+            } else {
+                FastReplaceSpan::NoMatch
+            }
+        }
+        PatternKind::DelimCapture(delim) => {
+            let bytes = joined.as_bytes();
+            let matched = memchr::memchr(*delim, bytes)
+                .filter(|&pos| pos > 0 && memchr::memchr(b'\n', &bytes[pos + 1..]).is_none());
+            match matched {
+                Some(pos) if repl_is_g1 => FastReplaceSpan::InputSlice(0, pos),
+                Some(_) => FastReplaceSpan::StaticReplacement,
+                None => FastReplaceSpan::NoMatch,
+            }
+        }
+        _ => FastReplaceSpan::Fallback,
+    }
+}
+
+/// Evaluate a `target_plain` replace rule on `joined` (whose `whole_sym` is
+/// `Some(sym)` when `joined` is already interned in `arena`), returning
+/// `Some(out_sym)` on match or `None` on no-match.
+#[inline]
+fn eval_plain_replace(
+    joined: &str,
+    whole_sym: Option<u32>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &PlannedRule,
+    config: &RelabelConfig,
+    replacement_buf: &mut String,
+) -> Option<u32> {
+    if rule.repl_kind != ReplKind::Dynamic {
+        let repl_is_g1 = rule.repl_kind == ReplKind::Group1;
+        let repl_plain = rule.repl_kind == ReplKind::Plain;
+        match try_replace_fast_span(joined, config, repl_is_g1, repl_plain) {
+            FastReplaceSpan::NoMatch => return None,
+            FastReplaceSpan::WholeInput => {
+                return Some(whole_sym.unwrap_or_else(|| interner.intern(arena, joined)));
+            }
+            FastReplaceSpan::StaticReplacement => {
+                return Some(interner.intern(arena, &config.replacement));
+            }
+            FastReplaceSpan::InputSlice(start, end) => {
+                return Some(interner.intern(arena, &joined[start..end]));
+            }
+            FastReplaceSpan::Fallback => {}
+        }
+    }
+    let caps = config.regex.regex.captures(joined)?;
+    replacement_buf.clear();
+    caps.expand(&config.replacement, replacement_buf);
+    Some(interner.intern(arena, replacement_buf))
+}
+
+fn apply_planned_replace(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) {
+    match rule.target_kind {
+        TargetKind::PlainInvalid => return,
+        TargetKind::PlainValid => {
+            match config.source_labels.len() {
+                1 => apply_planned_replace_1(labels, arena, interner, rule, config, scratch),
+                2 => apply_planned_replace_2(labels, arena, interner, rule, config, scratch),
+                _ => apply_planned_replace_n(labels, arena, interner, rule, config, scratch),
+            }
+            return;
+        }
+        TargetKind::Dynamic => {}
+    }
+
+    // Dynamic `target_label` (contains `$` capture reference).
+    let matched = {
+        let joined = join_planned(
+            labels,
+            arena,
+            interner,
+            &mut rule.source_syms,
+            &config.source_labels,
+            &config.separator,
+            &mut scratch.val,
+        );
+        let Some(caps) = config.regex.regex.captures(joined) else {
+            return;
+        };
+        scratch.target.clear();
+        caps.expand(&config.target_label, &mut scratch.target);
+        if !is_valid_label_name(&scratch.target) {
+            return;
+        }
+        scratch.replacement.clear();
+        caps.expand(&config.replacement, &mut scratch.replacement);
+        true
+    };
+    if matched {
+        let mut target_sym = interner.lookup(arena, &scratch.target).unwrap_or(0);
+        let out_sym = interner.intern(arena, &scratch.replacement);
+        set_cached_target(
+            labels,
+            arena,
+            interner,
+            &mut target_sym,
+            &scratch.target,
+            out_sym,
+        );
+    }
+}
+
+fn apply_planned_replace_1(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) {
+    let s0 = resolve_source_val_sym(
+        labels,
+        arena,
+        interner,
+        &mut rule.source_syms[0],
+        &config.source_labels[0],
+    );
+    if s0 == rule.last_s0 {
+        if rule.last_flag {
+            set_cached_target(
+                labels,
+                arena,
+                interner,
+                &mut rule.target_sym,
+                &config.target_label,
+                rule.last_out,
+            );
+        }
+        return;
+    }
+    let matched = eval_plain_replace_sym(s0, arena, interner, rule, config, scratch);
+    rule.last_s0 = s0;
+    match matched {
+        Some(out_sym) => {
+            rule.last_flag = true;
+            rule.last_out = out_sym;
+            set_cached_target(
+                labels,
+                arena,
+                interner,
+                &mut rule.target_sym,
+                &config.target_label,
+                out_sym,
+            );
+        }
+        None => rule.last_flag = false,
+    }
+}
+
+fn eval_plain_replace_sym(
+    s0: u32,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) -> Option<u32> {
+    let input = arena.get(s0);
+    if rule.repl_kind != ReplKind::Dynamic {
+        let repl_is_g1 = rule.repl_kind == ReplKind::Group1;
+        let repl_plain = rule.repl_kind == ReplKind::Plain;
+        match try_replace_fast_span(input, config, repl_is_g1, repl_plain) {
+            FastReplaceSpan::NoMatch => return None,
+            FastReplaceSpan::WholeInput => return Some(s0),
+            FastReplaceSpan::StaticReplacement => {
+                return Some(interner.intern(arena, &config.replacement));
+            }
+            FastReplaceSpan::InputSlice(start, end) => {
+                scratch.replacement.clear();
+                scratch.replacement.push_str(&input[start..end]);
+                return Some(interner.intern(arena, &scratch.replacement));
+            }
+            FastReplaceSpan::Fallback => {}
+        }
+    }
+    scratch.val.clear();
+    scratch.val.push_str(input);
+    eval_plain_replace(
+        &scratch.val,
+        Some(s0),
+        arena,
+        interner,
+        rule,
+        config,
+        &mut scratch.replacement,
+    )
+}
+
+fn apply_planned_replace_2(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) {
+    let s0 = resolve_source_val_sym(
+        labels,
+        arena,
+        interner,
+        &mut rule.source_syms[0],
+        &config.source_labels[0],
+    );
+    let s1 = resolve_source_val_sym(
+        labels,
+        arena,
+        interner,
+        &mut rule.source_syms[1],
+        &config.source_labels[1],
+    );
+    if s0 == rule.last_s0 && s1 == rule.last_s1 {
+        if rule.last_flag {
+            set_cached_target(
+                labels,
+                arena,
+                interner,
+                &mut rule.target_sym,
+                &config.target_label,
+                rule.last_out,
+            );
+        }
+        return;
+    }
+    scratch.val.clear();
+    scratch.val.push_str(arena.get(s0));
+    scratch.val.push_str(&config.separator);
+    scratch.val.push_str(arena.get(s1));
+    let matched = eval_plain_replace(
+        &scratch.val,
+        None,
+        arena,
+        interner,
+        rule,
+        config,
+        &mut scratch.replacement,
+    );
+    rule.last_s0 = s0;
+    rule.last_s1 = s1;
+    match matched {
+        Some(out_sym) => {
+            rule.last_flag = true;
+            rule.last_out = out_sym;
+            set_cached_target(
+                labels,
+                arena,
+                interner,
+                &mut rule.target_sym,
+                &config.target_label,
+                out_sym,
+            );
+        }
+        None => rule.last_flag = false,
+    }
+}
+
+fn apply_planned_replace_n(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) {
+    let _ = join_planned(
+        labels,
+        arena,
+        interner,
+        &mut rule.source_syms,
+        &config.source_labels,
+        &config.separator,
+        &mut scratch.val,
+    );
+    let input = if config.source_labels.is_empty() {
+        ""
+    } else {
+        scratch.val.as_str()
+    };
+    if let Some(out_sym) = eval_plain_replace(
+        input,
+        None,
+        arena,
+        interner,
+        rule,
+        config,
+        &mut scratch.replacement,
+    ) {
+        set_cached_target(
+            labels,
+            arena,
+            interner,
+            &mut rule.target_sym,
+            &config.target_label,
+            out_sym,
+        );
+    }
+}
+
+fn apply_batch_labelmap(
+    labels: &mut Vec<LabelRef>,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    config: &RelabelConfig,
+) {
+    let mut updates: Vec<(CompactString, u32)> = Vec::new();
+    if let PatternKind::PrefixCapture(prefix) = &config.regex.kind
+        && let Some(repl_prefix) = config
+            .replacement
+            .strip_suffix("$1")
+            .or_else(|| config.replacement.strip_suffix("${1}"))
+        && !repl_prefix.contains('$')
+    {
+        for label in labels.iter() {
+            if let Some(rest) = arena.get(label.name).strip_prefix(prefix.as_str())
+                && !has_newline(rest)
+            {
+                let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
+                name.push_str(repl_prefix);
+                name.push_str(rest);
+                updates.push((name, label.value));
+            }
+        }
+    } else {
+        let re = &config.regex.regex;
+        let mut name = String::new();
+        for label in labels.iter() {
+            if let Some(caps) = re.captures(arena.get(label.name)) {
+                name.clear();
+                caps.expand(&config.replacement, &mut name);
+                updates.push((CompactString::from(name.as_str()), label.value));
+            }
+        }
+    }
+    for (name, val_sym) in updates {
+        let name_sym = interner.intern(arena, &name);
+        if let Some(existing) = labels.iter_mut().find(|label| label.name == name_sym) {
+            existing.value = val_sym;
+        } else {
+            labels.push(LabelRef {
+                name: name_sym,
+                value: val_sym,
+            });
+        }
+    }
 }
 
 /// Apply `configs` in order to `labels`.
@@ -630,7 +1494,14 @@ mod tests {
         RelabelConfig,
         process,
     };
-    use crate::model::Label;
+    use crate::{
+        batch::{
+            LabelRef,
+            StringArena,
+            StringInterner,
+        },
+        model::Label,
+    };
 
     /// Build a label set from `(name, value)` pairs.
     fn labels(pairs: &[(&str, &str)]) -> Vec<Label> {
@@ -1138,5 +2009,132 @@ mod tests {
             ..config(Action::Replace)
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    fn run_batch_relabel_cases(
+        cases: &[Vec<Label>],
+        configs: &[RelabelConfig],
+    ) -> Vec<Option<Vec<Label>>> {
+        let mut arena = StringArena::default();
+        let mut interner = StringInterner::default();
+        let all_refs: Vec<Vec<LabelRef>> = cases
+            .iter()
+            .map(|input| {
+                input
+                    .iter()
+                    .map(|l| LabelRef {
+                        name: interner.intern(&mut arena, &l.name),
+                        value: interner.intern(&mut arena, &l.value),
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut relabeler = super::BatchRelabeler::default();
+        relabeler.prepare(configs, &arena, &interner);
+        all_refs
+            .into_iter()
+            .map(|mut refs| {
+                if !relabeler.process(&mut refs, &mut arena, &mut interner, configs) {
+                    return None;
+                }
+                Some(
+                    refs.into_iter()
+                        .map(|r| Label::new(arena.get(r.name), arena.get(r.value)))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn process_batch_labels_matches_owned_process_all_actions() {
+        let yaml = r#"
+- source_labels: [__name__]
+  regex: "drop_me.*"
+  action: drop
+- source_labels: [__name__]
+  regex: "keep_.*|http_.*"
+  action: keep
+- source_labels: [env]
+  target_label: env_lower
+  action: lowercase
+- source_labels: [env]
+  target_label: env_upper
+  action: uppercase
+- source_labels: [instance]
+  regex: "([^:]+):.*"
+  target_label: host
+  replacement: "${1}"
+  action: replace
+- source_labels: [__name__, le]
+  separator: "@"
+  target_label: __tmp_bucket
+  action: replace
+- source_labels: [__name__]
+  target_label: shard
+  modulus: 16
+  action: hashmod
+- regex: "__meta_(.+)"
+  replacement: "meta_${1}"
+  action: labelmap
+- regex: "__tmp_.*"
+  action: labeldrop
+- source_labels: [a]
+  target_label: b
+  action: keepequal
+- source_labels: [x]
+  target_label: y
+  action: dropequal
+- regex: "__name__|instance|env.*|host|shard|meta_.*|a|b|x|y"
+  action: labelkeep
+"#;
+        let configs: Vec<RelabelConfig> = serde_saphyr::from_str(yaml).expect("valid yaml");
+        let cases = [
+            labels(&[
+                ("__name__", "http_requests_total"),
+                ("instance", "node-1.example.com:9100"),
+                ("env", "Prod"),
+                ("le", "0.5"),
+                ("__meta_zone", "eu-west-1"),
+                ("a", "same"),
+                ("b", "same"),
+                ("x", "1"),
+                ("y", "2"),
+            ]),
+            labels(&[
+                ("__name__", "drop_me_now"),
+                ("instance", "node-1:9100"),
+                ("a", "same"),
+                ("b", "same"),
+            ]),
+            labels(&[
+                ("__name__", "keep_other"),
+                ("instance", "no-port"),
+                ("env", "DEV"),
+                ("a", "same"),
+                ("b", "diff"),
+            ]),
+            labels(&[
+                ("__name__", "keep_eq"),
+                ("instance", "a:1"),
+                ("env", "Staging"),
+                ("a", "same"),
+                ("b", "same"),
+                ("x", "9"),
+                ("y", "9"),
+            ]),
+        ];
+        // Include repeated series to exercise 1-entry rule memoization hits.
+        let cases_repeated: Vec<Vec<Label>> =
+            cases.iter().cloned().chain(cases.iter().cloned()).collect();
+        let batch_results = run_batch_relabel_cases(&cases_repeated, &configs);
+        for (input, batch) in cases_repeated.into_iter().zip(batch_results) {
+            let owned = process(input, &configs);
+            match (owned, batch) {
+                (None, None) => {}
+                (Some(w), Some(g)) => assert_labels_eq(g, w),
+                (w, g) => panic!("mismatch: want {w:?}, got {g:?}"),
+            }
+        }
     }
 }

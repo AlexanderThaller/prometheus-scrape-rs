@@ -13,11 +13,18 @@ use std::collections::HashSet;
 
 use compact_str::CompactString;
 
-use crate::model::{
-    Label,
-    METRIC_NAME_LABEL,
-    Sample,
-    TimeSeries,
+use crate::{
+    batch::{
+        LabelRef,
+        SeriesBatch,
+        StringInterner,
+    },
+    model::{
+        Label,
+        METRIC_NAME_LABEL,
+        Sample,
+        TimeSeries,
+    },
 };
 
 /// Hard cap on the labels of a single series, `__name__` included.
@@ -91,6 +98,495 @@ pub fn parse(
 struct PrevLine<'a> {
     metric_name: &'a [u8],
     unescaped_mask: u64,
+}
+
+/// Parse a scrape body directly into a flat, arena-backed [`SeriesBatch`].
+///
+/// Produces the exact same series, labels, values, timestamps and staleness
+/// hashes as [`parse`], but with zero per-series `Vec<Label>` allocations and
+/// zero per-label heap string allocations.
+pub fn parse_batch(
+    body: &str,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+) -> Result<SeriesBatch, ParseError> {
+    let mut interner = StringInterner::default();
+    parse_batch_with_options(
+        body,
+        default_timestamp_ms,
+        honor_timestamps,
+        true,
+        &mut interner,
+    )
+}
+
+/// Internal entry point reusing `interner` across scrapes and skipping
+/// staleness identity hashing when staleness tracking is disabled.
+#[doc(hidden)]
+pub fn parse_batch_with_options(
+    body: &str,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+    compute_identity_hash: bool,
+    interner: &mut StringInterner,
+) -> Result<SeriesBatch, ParseError> {
+    let bytes = body.as_bytes();
+    let estimate = (bytes.len() / 96).saturating_add(1).min(1 << 16);
+    let mut batch = SeriesBatch::with_capacity(
+        estimate,
+        estimate.saturating_mul(6),
+        (bytes.len() / 4).clamp(4096, 1 << 20),
+    );
+    interner.clear();
+    let metric_name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);
+
+    let mut line_labels: Vec<LabelRef> = Vec::with_capacity(32);
+    let mut prev_labels: Vec<LabelRef> = Vec::with_capacity(32);
+    let mut unescape_buf = String::new();
+    let mut prev_metric: &[u8] = &[];
+    let mut prev_metric_sym: u32 = 0;
+    let mut prev_unescaped: u64 = 0;
+
+    let mut line_no: usize = 0;
+    let mut pos: usize = 0;
+    let len = bytes.len();
+
+    while pos < len {
+        line_no += 1;
+        let line_start = pos;
+        let line_end = memchr::memchr(b'\n', &bytes[pos..]).map_or(len, |offset| pos + offset);
+        pos = if line_end < len {
+            line_end + 1
+        } else {
+            line_end
+        };
+        let mut end = line_end;
+        if end > line_start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+
+        let mut ctx = BatchLineCtx {
+            body,
+            line_no,
+            default_timestamp_ms,
+            honor_timestamps,
+            compute_identity_hash,
+            metric_name_sym,
+            batch: &mut batch,
+            interner,
+            line_labels: &mut line_labels,
+            prev_labels: &prev_labels,
+            unescape_buf: &mut unescape_buf,
+            prev_metric,
+            prev_metric_sym,
+            prev_unescaped,
+        };
+        if let Some(parsed) = parse_line_into_batch(&mut ctx, line_start, end)? {
+            prev_metric = parsed.metric_bytes;
+            prev_metric_sym = parsed.metric_sym;
+            prev_unescaped = parsed.unescaped_mask;
+            std::mem::swap(&mut prev_labels, &mut line_labels);
+        }
+    }
+
+    Ok(batch)
+}
+
+struct ParsedBatchLine<'a> {
+    metric_bytes: &'a [u8],
+    metric_sym: u32,
+    unescaped_mask: u64,
+}
+
+struct BatchLineCtx<'a, 'b> {
+    body: &'a str,
+    line_no: usize,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+    compute_identity_hash: bool,
+    metric_name_sym: u32,
+    batch: &'b mut SeriesBatch,
+    interner: &'b mut StringInterner,
+    line_labels: &'b mut Vec<LabelRef>,
+    prev_labels: &'b [LabelRef],
+    unescape_buf: &'b mut String,
+    prev_metric: &'a [u8],
+    prev_metric_sym: u32,
+    prev_unescaped: u64,
+}
+
+fn parse_line_into_batch<'a>(
+    ctx: &mut BatchLineCtx<'a, '_>,
+    start: usize,
+    end: usize,
+) -> Result<Option<ParsedBatchLine<'a>>, ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let mut i = start;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] == b'#' {
+        return Ok(None);
+    }
+
+    // --- metric name ---
+    let name_start = i;
+    let prev_len = ctx.prev_metric.len();
+    let metric_sym = if prev_len > 0
+        && end - i >= prev_len
+        && &bytes[i..i + prev_len] == ctx.prev_metric
+        && (i + prev_len == end || !is_name_continue(bytes[i + prev_len], true))
+    {
+        i += prev_len;
+        ctx.prev_metric_sym
+    } else {
+        if !is_name_start(bytes[i], true) {
+            return Err(ParseError::new(
+                ctx.line_no,
+                format!("invalid start of metric name: {:?}", bytes[i] as char),
+            ));
+        }
+        i = scan_name_continue(bytes, i + 1, end, true);
+        let metric_name = str_from(ctx.body, name_start, i);
+        ctx.interner.intern(&mut ctx.batch.arena, metric_name)
+    };
+    let metric_bytes = &bytes[name_start..i];
+    let mut identity_end = i;
+
+    ctx.line_labels.clear();
+    ctx.line_labels.push(LabelRef {
+        name: ctx.metric_name_sym,
+        value: metric_sym,
+    });
+
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+
+    // --- optional label set ---
+    let mut unescaped_mask = 0u64;
+    if i < end && bytes[i] == b'{' {
+        let (next, mask) = parse_labels_into_batch(ctx, i, end)?;
+        i = next;
+        unescaped_mask = mask;
+        identity_end = i;
+        while i < end && is_space(bytes[i]) {
+            i += 1;
+        }
+    }
+
+    // --- value ---
+    if i >= end {
+        return Err(ParseError::new(ctx.line_no, "missing value"));
+    }
+    let (value, next_i) = scan_and_parse_value(ctx.body, i, end, ctx.line_no)?;
+    i = next_i;
+
+    let timestamp = if i < end {
+        parse_trailing(
+            ctx.body,
+            i,
+            end,
+            ctx.line_no,
+            ctx.default_timestamp_ms,
+            ctx.honor_timestamps,
+        )?
+    } else {
+        ctx.default_timestamp_ms
+    };
+
+    let identity_hash = if ctx.compute_identity_hash {
+        crate::hash::hash_bytes(&bytes[name_start..identity_end])
+    } else {
+        0
+    };
+
+    ctx.batch.push_series(
+        ctx.line_labels,
+        Sample { value, timestamp },
+        identity_hash,
+        None,
+    );
+    Ok(Some(ParsedBatchLine {
+        metric_bytes,
+        metric_sym,
+        unescaped_mask,
+    }))
+}
+
+#[inline]
+fn try_parse_prev_batch_label(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    i: usize,
+    end: usize,
+    prev_ref: LabelRef,
+    prev_unescaped: bool,
+) -> Result<Option<(usize, bool)>, ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let pname = ctx.batch.arena.get(prev_ref.name).as_bytes();
+    if end - i <= pname.len() + 1
+        || &bytes[i..i + pname.len()] != pname
+        || bytes[i + pname.len()] != b'='
+        || bytes[i + pname.len() + 1] != b'"'
+    {
+        return Ok(None);
+    }
+    let quote_pos = i + pname.len() + 1;
+    let content_start = quote_pos + 1;
+    if prev_unescaped {
+        let pval = ctx.batch.arena.get(prev_ref.value).as_bytes();
+        if end - content_start > pval.len()
+            && &bytes[content_start..content_start + pval.len()] == pval
+            && bytes[content_start + pval.len()] == b'"'
+        {
+            ctx.line_labels.push(prev_ref);
+            return Ok(Some((content_start + pval.len() + 1, true)));
+        }
+    }
+    let (val_sym, next, unescaped) = parse_label_value_interned(
+        ctx.body,
+        quote_pos,
+        end,
+        ctx.line_no,
+        &mut ctx.batch.arena,
+        ctx.interner,
+        ctx.unescape_buf,
+    )?;
+    ctx.line_labels.push(LabelRef {
+        name: prev_ref.name,
+        value: val_sym,
+    });
+    Ok(Some((next, unescaped)))
+}
+
+fn parse_labels_into_batch(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    open: usize,
+    end: usize,
+) -> Result<(usize, u64), ParseError> {
+    let bytes = ctx.body.as_bytes();
+    debug_assert_eq!(bytes[open], b'{');
+    let mut i = open + 1;
+    let mut seen: Option<HashSet<u32>> = None;
+    let mut matched_prev_names = true;
+    let mut unescaped_mask = 0u64;
+
+    loop {
+        while i < end && is_space(bytes[i]) {
+            i += 1;
+        }
+        if i >= end {
+            return Err(ParseError::new(
+                ctx.line_no,
+                "unterminated label set (expected '}')",
+            ));
+        }
+        if bytes[i] == b'}' {
+            return Ok((i + 1, unescaped_mask));
+        }
+
+        let k = ctx.line_labels.len();
+        if matched_prev_names
+            && k <= DUPLICATE_SCAN_LINEAR_LIMIT
+            && let Some(&prev_ref) = ctx.prev_labels.get(k)
+            && let Some((next, unescaped)) = try_parse_prev_batch_label(
+                ctx,
+                i,
+                end,
+                prev_ref,
+                (ctx.prev_unescaped & (1u64 << k)) != 0,
+            )?
+        {
+            i = next;
+            if unescaped {
+                unescaped_mask |= 1u64 << k;
+            }
+            if i < end && bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if i < end && bytes[i] == b'}' {
+                return Ok((i + 1, unescaped_mask));
+            }
+            i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+            if bytes[i - 1] == b'}' {
+                return Ok((i, unescaped_mask));
+            }
+            continue;
+        }
+        matched_prev_names = false;
+
+        // --- label name & value ---
+        let (next, unescaped) = parse_new_batch_label(ctx, i, end, &mut seen)?;
+        i = next;
+        if unescaped && k <= DUPLICATE_SCAN_LINEAR_LIMIT {
+            unescaped_mask |= 1u64 << k;
+        }
+
+        i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+        if bytes[i - 1] == b'}' {
+            return Ok((i, unescaped_mask));
+        }
+    }
+}
+
+fn parse_new_batch_label(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    mut i: usize,
+    end: usize,
+    seen: &mut Option<HashSet<u32>>,
+) -> Result<(usize, bool), ParseError> {
+    let bytes = ctx.body.as_bytes();
+    if !is_name_start(bytes[i], false) {
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!("invalid start of label name: {:?}", bytes[i] as char),
+        ));
+    }
+    let name_start = i;
+    i = scan_name_continue(bytes, i + 1, end, false);
+    let name = str_from(ctx.body, name_start, i);
+    let name_sym = ctx.interner.intern(&mut ctx.batch.arena, name);
+
+    let duplicate = match seen {
+        Some(set) => set.contains(&name_sym),
+        None => ctx.line_labels.iter().any(|l| l.name == name_sym),
+    };
+    if duplicate {
+        if name_sym == ctx.metric_name_sym {
+            return Err(ParseError::new(
+                ctx.line_no,
+                "label name '__name__' is not allowed inside braces",
+            ));
+        }
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!("duplicate label name: {name:?}"),
+        ));
+    }
+    if ctx.line_labels.len() >= MAX_LABELS_PER_SERIES {
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!("too many labels (limit {MAX_LABELS_PER_SERIES})"),
+        ));
+    }
+
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] != b'=' {
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!("expected '=' after label name {name:?}"),
+        ));
+    }
+    i += 1;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] != b'"' {
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!("expected '\"' to start value of label {name:?}"),
+        ));
+    }
+
+    let (val_sym, next, unescaped) = parse_label_value_interned(
+        ctx.body,
+        i,
+        end,
+        ctx.line_no,
+        &mut ctx.batch.arena,
+        ctx.interner,
+        ctx.unescape_buf,
+    )?;
+    ctx.line_labels.push(LabelRef {
+        name: name_sym,
+        value: val_sym,
+    });
+    match seen {
+        Some(set) => {
+            set.insert(name_sym);
+        }
+        None if ctx.line_labels.len() > DUPLICATE_SCAN_LINEAR_LIMIT => {
+            *seen = Some(ctx.line_labels.iter().map(|l| l.name).collect());
+        }
+        None => {}
+    }
+    Ok((next, unescaped))
+}
+
+fn parse_label_value_interned(
+    body: &str,
+    open: usize,
+    end: usize,
+    line_no: usize,
+    arena: &mut crate::batch::StringArena,
+    interner: &mut StringInterner,
+    unescape_buf: &mut String,
+) -> Result<(u32, usize, bool), ParseError> {
+    let bytes = body.as_bytes();
+    debug_assert_eq!(bytes[open], b'"');
+    let content_start = open + 1;
+    let mut i = content_start;
+    let mut has_escape = false;
+
+    loop {
+        let Some(offset) = memchr::memchr2(b'"', b'\\', &bytes[i..end]) else {
+            return Err(ParseError::new(
+                line_no,
+                "unterminated label value (missing closing '\"')",
+            ));
+        };
+        i += offset;
+        if bytes[i] == b'"' {
+            break;
+        }
+        has_escape = true;
+        if i + 1 >= end {
+            return Err(ParseError::new(
+                line_no,
+                "unterminated label value (trailing backslash)",
+            ));
+        }
+        i += 2;
+    }
+    let close = i;
+
+    if !has_escape {
+        let s = utf8_from(body, content_start, close, line_no)?;
+        return Ok((interner.intern(arena, s), close + 1, true));
+    }
+
+    unescape_buf.clear();
+    let raw = &bytes[content_start..close];
+    let mut j = 0;
+    while j < raw.len() {
+        if raw[j] == b'\\' {
+            j += 1;
+            match raw[j] {
+                b'\\' => unescape_buf.push('\\'),
+                b'"' => unescape_buf.push('"'),
+                b'n' => unescape_buf.push('\n'),
+                other => {
+                    return Err(ParseError::new(
+                        line_no,
+                        format!("invalid escape sequence: \\{}", other as char),
+                    ));
+                }
+            }
+            j += 1;
+        } else {
+            let run_start = j;
+            while j < raw.len() && raw[j] != b'\\' {
+                j += 1;
+            }
+            let run = utf8_from(body, content_start + run_start, content_start + j, line_no)?;
+            unescape_buf.push_str(run);
+        }
+    }
+
+    Ok((interner.intern(arena, unescape_buf), close + 1, false))
 }
 
 /// Internal entry point that lets the scrape pipeline skip the staleness
@@ -1358,5 +1854,53 @@ rpc_duration_seconds_count 2693
         // Line 2 matches prefix label `a` from line 1, then duplicates `a`.
         let dup = "m{a=\"1\",b=\"2\"} 1\nm{a=\"1\",a=\"2\"} 2\n";
         assert!(parse(dup, TS, true).is_err());
+        assert!(parse_batch(dup, TS, true).is_err());
+        assert!(parse_batch(body, TS, true).is_err());
+    }
+
+    #[test]
+    fn parse_batch_matches_owned_parse_on_corpus_and_edge_cases() {
+        for file in ["cilium-agent.prom", "mimir.prom"] {
+            let body = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("pgo-corpus")
+                    .join(file),
+            )
+            .expect("corpus readable");
+            let owned = parse(&body, TS, true).expect("owned parses");
+            let batch = parse_batch(&body, TS, true)
+                .expect("batch parses")
+                .to_timeseries();
+            assert_eq!(batch.len(), owned.len(), "length mismatch on {file}");
+            for (idx, (got, want)) in batch.iter().zip(&owned).enumerate() {
+                assert_eq!(got.labels, want.labels, "{file} series {idx} labels");
+                assert_eq!(
+                    got.sample.timestamp, want.sample.timestamp,
+                    "{file} series {idx} timestamp"
+                );
+                assert_eq!(
+                    got.sample.value.to_bits(),
+                    want.sample.value.to_bits(),
+                    "{file} series {idx} value"
+                );
+                assert_eq!(
+                    got.identity_hash, want.identity_hash,
+                    "{file} series {idx} identity_hash"
+                );
+                assert_eq!(
+                    got.histogram, want.histogram,
+                    "{file} series {idx} histogram"
+                );
+            }
+        }
+        let escapes = r#"metric{a="back\\slash",b="quote\"here",c="new\nline",empty=""} 1 500
+metric{a="back\\slash",b="quote\"here",c="other",empty=""} 2.5
+"#;
+        assert_eq!(
+            parse_batch(escapes, TS, true)
+                .expect("parses")
+                .to_timeseries(),
+            parse(escapes, TS, true).expect("parses")
+        );
     }
 }

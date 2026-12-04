@@ -35,15 +35,19 @@ use tracing::{
 
 use crate::{
     auth::Credentials,
+    batch::{
+        BatchV2Scratch,
+        LabelRef,
+        SeriesBatch,
+        SeriesEntry,
+        SortScratch,
+        StringInterner,
+    },
     config::{
         ProtobufMessage,
         RemoteWriteConfig,
     },
-    model::{
-        TimeSeries,
-        WriteRequest,
-        sort_labels,
-    },
+    model::TimeSeries,
     relabel::{
         self,
         RelabelConfig,
@@ -54,15 +58,15 @@ use crate::{
 /// configured remote-write endpoints.
 #[derive(Debug, Clone)]
 pub struct RemoteWriteHandle {
-    senders: Vec<mpsc::Sender<Vec<TimeSeries>>>,
+    senders: Vec<mpsc::Sender<SeriesBatch>>,
     /// Total series dropped because an endpoint queue was full.
     dropped: Arc<AtomicU64>,
 }
 
 impl RemoteWriteHandle {
-    /// Fan a batch out to every endpoint. Non-blocking: a full endpoint
-    /// queue drops the batch for that endpoint (logged and counted).
-    pub fn send(&self, mut batch: Vec<TimeSeries>) {
+    /// Fan a [`SeriesBatch`] out to every endpoint. Non-blocking: a full
+    /// endpoint queue drops the batch for that endpoint (logged and counted).
+    pub fn send_batch(&self, mut batch: SeriesBatch) {
         if batch.is_empty() || self.senders.is_empty() {
             return;
         }
@@ -91,6 +95,15 @@ impl RemoteWriteHandle {
                 );
             }
         }
+    }
+
+    /// Fan owned [`TimeSeries`] out to every endpoint (used by self-monitoring
+    /// and public callers).
+    pub fn send(&self, batch: Vec<TimeSeries>) {
+        if batch.is_empty() || self.senders.is_empty() {
+            return;
+        }
+        self.send_batch(SeriesBatch::from_timeseries_owned(batch));
     }
 
     #[must_use]
@@ -196,14 +209,12 @@ impl Endpoint {
         })
     }
 
-    async fn run(self, mut rx: mpsc::Receiver<Vec<TimeSeries>>) {
+    async fn run(self, mut rx: mpsc::Receiver<SeriesBatch>) {
         info!(endpoint = self.name, "remote-write sender started");
-        let mut pending: Vec<TimeSeries> = Vec::new();
-        let mut pending_samples = 0usize;
-        // Reused encode buffers; snappy output is allocated per request.
-        let mut proto_buf = Vec::new();
-        let mut scratch = V2Scratch::default();
-        let mut encoder = snap::raw::Encoder::new();
+        let mut pending = SeriesBatch::default();
+        let mut pending_interner = StringInterner::default();
+        let mut merge_remap: Vec<u32> = Vec::new();
+        let mut state = SenderScratch::default();
         let mut deadline = tokio::time::interval(self.batch_send_deadline);
         deadline.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -212,112 +223,164 @@ impl Endpoint {
                 received = rx.recv() => match received {
                     Some(mut batch) => {
                         if !self.send_native_histograms {
-                            drop_native_histograms(&mut batch);
+                            batch.drop_native_histograms();
                         }
-                        pending_samples += batch.len();
-                        pending.extend(batch);
-                        while pending_samples >= self.max_samples_per_send {
-                            let (chunk, samples) = split_batch(&mut pending, self.max_samples_per_send);
-                            pending_samples -= samples;
-                            self.flush(chunk, &mut proto_buf, &mut scratch, &mut encoder).await;
-                            deadline.reset();
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        // Fast path: when nothing is queued and the incoming
+                        // batch already fills >=1 request, encode full chunks
+                        // straight from `batch` without copying into `pending`.
+                        if pending.is_empty() && batch.len() >= self.max_samples_per_send {
+                            let mut start = 0usize;
+                            while batch.len() - start >= self.max_samples_per_send {
+                                let end = start + self.max_samples_per_send;
+                                let payload = self.encode_range(&batch, start..end, &mut state);
+                                start = end;
+                                if let Some(payload) = payload {
+                                    self.deliver(payload).await;
+                                    deadline.reset();
+                                }
+                            }
+                            if start < batch.len() {
+                                pending_interner.clear();
+                                pending.append_batch_range(
+                                    &batch,
+                                    start..batch.len(),
+                                    &mut pending_interner,
+                                    &mut merge_remap,
+                                );
+                            }
+                            continue;
+                        }
+
+                        if pending.is_empty() {
+                            pending_interner.clear();
+                        }
+                        pending.append_batch(&batch, &mut pending_interner, &mut merge_remap);
+                        drop(batch);
+
+                        let mut start = 0usize;
+                        while pending.len() - start >= self.max_samples_per_send {
+                            let end = start + self.max_samples_per_send;
+                            let payload = self.encode_range(&pending, start..end, &mut state);
+                            start = end;
+                            // Clear `pending` before awaiting the network when
+                            // this chunk drains it completely.
+                            if start == pending.len() {
+                                pending.clear();
+                                pending_interner.clear();
+                                start = 0;
+                                if let Some(payload) = payload {
+                                    self.deliver(payload).await;
+                                    deadline.reset();
+                                }
+                                break;
+                            }
+                            if let Some(payload) = payload {
+                                self.deliver(payload).await;
+                                deadline.reset();
+                            }
+                        }
+                        if start > 0 {
+                            let mut compacted = SeriesBatch::default();
+                            pending_interner.clear();
+                            compacted.append_batch_range(
+                                &pending,
+                                start..pending.len(),
+                                &mut pending_interner,
+                                &mut merge_remap,
+                            );
+                            pending = compacted;
                         }
                     }
                     None => break,
                 },
                 _ = deadline.tick() => {
                     if !pending.is_empty() {
-                        let batch = std::mem::take(&mut pending);
-                        pending_samples = 0;
-                        self.flush(batch, &mut proto_buf, &mut scratch, &mut encoder).await;
+                        let payload = self.encode_range(&pending, 0..pending.len(), &mut state);
+                        pending.clear();
+                        pending_interner.clear();
+                        if let Some(payload) = payload {
+                            self.deliver(payload).await;
+                        }
                     }
                 }
             }
         }
         if !pending.is_empty() {
-            self.flush(
-                std::mem::take(&mut pending),
-                &mut proto_buf,
-                &mut scratch,
-                &mut encoder,
-            )
-            .await;
+            let payload = self.encode_range(&pending, 0..pending.len(), &mut state);
+            pending.clear();
+            if let Some(payload) = payload {
+                self.deliver(payload).await;
+            }
         }
         info!(endpoint = self.name, "remote-write sender stopped");
     }
 
-    async fn flush(
+    fn encode_range(
         &self,
-        mut batch: Vec<TimeSeries>,
-        proto_buf: &mut Vec<u8>,
-        scratch: &mut V2Scratch,
-        encoder: &mut snap::raw::Encoder,
-    ) {
-        if !self.write_relabel_configs.is_empty() {
-            let mut relabel_scratch = relabel::Scratch::default();
-            batch = batch
-                .into_iter()
-                .filter_map(|mut series| {
-                    let labels = relabel::process_with_scratch(
-                        std::mem::take(&mut series.labels),
-                        &self.write_relabel_configs,
-                        &mut relabel_scratch,
-                    )?;
-                    series.labels = labels;
-                    sort_labels(&mut series.labels);
-                    Some(series)
-                })
-                .collect();
+        batch: &SeriesBatch,
+        range: std::ops::Range<usize>,
+        state: &mut SenderScratch,
+    ) -> Option<EncodedPayload> {
+        let relabeled;
+        let (source, encode_range) = if self.write_relabel_configs.is_empty() {
+            (batch, range)
+        } else {
+            relabeled = relabel_batch_range(batch, range, &self.write_relabel_configs, state);
+            let len = relabeled.len();
+            (&relabeled, 0..len)
+        };
+        let series_count = encode_range.len();
+        if series_count == 0 {
+            return None;
         }
-        if batch.is_empty() {
-            return;
-        }
-
-        let series_count = batch.len();
-        let histogram_count = batch
-            .iter()
-            .filter(|series| series.histogram.is_some())
-            .count() as u64;
+        let histogram_count = source.histogram_count(encode_range.clone());
         let written = Written {
-            samples: batch.len() as u64 - histogram_count,
+            samples: series_count as u64 - histogram_count,
             histograms: histogram_count,
         };
-        proto_buf.clear();
+        state.proto_buf.clear();
         match self.protocol {
             ProtobufMessage::WriteRequestV1 => {
-                WriteRequest { timeseries: batch }.encode_into(proto_buf);
+                source.encode_v1_into(encode_range, &mut state.proto_buf);
             }
             ProtobufMessage::WriteRequestV2 => {
-                encode_v2_into(&batch, proto_buf, scratch);
-                // Free the series Vec and its label allocations before snappy
-                // compression and the (potentially long-retried) HTTP send,
-                // matching the V1 branch above.
-                drop(batch);
+                source.encode_v2_into(encode_range, &mut state.proto_buf, &mut state.v2);
             }
         }
-        // `Bytes` so the per-attempt body handoff below is a refcount
-        // bump instead of a full copy of the compressed payload.
-        let compressed: bytes::Bytes = match encoder.compress_vec(proto_buf) {
+        let compressed: bytes::Bytes = match state.encoder.compress_vec(&state.proto_buf) {
             Ok(compressed) => compressed.into(),
             Err(err) => {
                 error!(endpoint = self.name, %err, "snappy compression failed; dropping batch");
-                return;
+                return None;
             }
         };
+        Some(EncodedPayload {
+            compressed,
+            written,
+            series_count,
+        })
+    }
 
+    async fn deliver(&self, payload: EncodedPayload) {
         let mut backoff = self.min_backoff;
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            match self.send_once(compressed.clone(), written).await {
+            match self
+                .send_once(payload.compressed.clone(), payload.written)
+                .await
+            {
                 Ok(()) => {
                     crate::telemetry::METRICS.remote_write_batches_total.inc();
                     crate::telemetry::METRICS
                         .remote_write_sent_bytes_total
-                        .add(compressed.len() as u64);
+                        .add(payload.compressed.len() as u64);
                     debug!(
                         endpoint = self.name,
-                        series = series_count,
+                        series = payload.series_count,
                         attempt,
                         "batch sent"
                     );
@@ -329,7 +392,7 @@ impl Endpoint {
                         .inc();
                     error!(
                         endpoint = self.name,
-                        series = series_count,
+                        series = payload.series_count,
                         error = message,
                         "unrecoverable remote-write error; dropping batch"
                     );
@@ -423,6 +486,88 @@ impl Endpoint {
             Err(SendError::Unrecoverable(message))
         }
     }
+}
+
+struct EncodedPayload {
+    compressed: bytes::Bytes,
+    written: Written,
+    series_count: usize,
+}
+
+struct SenderScratch {
+    proto_buf: Vec<u8>,
+    v2: BatchV2Scratch,
+    encoder: snap::raw::Encoder,
+    relabel: relabel::BatchRelabeler,
+    relabel_interner: StringInterner,
+    relabel_labels: Vec<LabelRef>,
+    relabel_remap: Vec<u32>,
+    sort: SortScratch,
+}
+
+impl Default for SenderScratch {
+    fn default() -> Self {
+        Self {
+            proto_buf: Vec::new(),
+            v2: BatchV2Scratch::default(),
+            encoder: snap::raw::Encoder::new(),
+            relabel: relabel::BatchRelabeler::default(),
+            relabel_interner: StringInterner::default(),
+            relabel_labels: Vec::with_capacity(32),
+            relabel_remap: Vec::new(),
+            sort: SortScratch::default(),
+        }
+    }
+}
+
+fn relabel_batch_range(
+    batch: &SeriesBatch,
+    range: std::ops::Range<usize>,
+    configs: &[RelabelConfig],
+    state: &mut SenderScratch,
+) -> SeriesBatch {
+    let mut out = SeriesBatch::with_capacity(range.len(), range.len() * 8, 4096);
+    state.relabel_interner.clear();
+    out.append_batch_range(
+        batch,
+        range,
+        &mut state.relabel_interner,
+        &mut state.relabel_remap,
+    );
+    state
+        .relabel
+        .prepare(configs, &out.arena, &state.relabel_interner);
+    let old_labels = std::mem::take(&mut out.labels);
+    let old_series = std::mem::take(&mut out.series);
+    out.labels.reserve(old_labels.len());
+    out.series.reserve(old_series.len());
+    for entry in old_series {
+        let start = entry.label_start as usize;
+        state.relabel_labels.clear();
+        state
+            .relabel_labels
+            .extend_from_slice(&old_labels[start..start + entry.label_len as usize]);
+        if !state.relabel.process(
+            &mut state.relabel_labels,
+            &mut out.arena,
+            &mut state.relabel_interner,
+            configs,
+        ) {
+            continue;
+        }
+        let label_start = u32::try_from(out.labels.len()).unwrap_or(u32::MAX);
+        let label_len = u32::try_from(state.relabel_labels.len()).unwrap_or(u32::MAX);
+        out.labels.extend_from_slice(&state.relabel_labels);
+        out.series.push(SeriesEntry {
+            label_start,
+            label_len,
+            histogram_idx: entry.histogram_idx,
+            sample: entry.sample,
+            identity_hash: entry.identity_hash,
+        });
+    }
+    out.sort_all_labels(&mut state.sort);
+    out
 }
 
 enum SendError {
@@ -909,12 +1054,14 @@ fn write_varint_u32(value: u32, dst: &mut [u8], pos: &mut usize) {
 /// Remove native histogram samples, as Prometheus does for an endpoint
 /// without `send_native_histograms`. Stale markers of histogram series are
 /// float samples and stay.
+#[cfg(test)]
 fn drop_native_histograms(batch: &mut Vec<TimeSeries>) {
     batch.retain(|series| series.histogram.is_none());
 }
 
 /// Split off up to `max_samples` worth of leading series from `pending`.
 /// Returns the chunk and the number of samples it holds (one per series).
+#[cfg(test)]
 fn split_batch(pending: &mut Vec<TimeSeries>, max_samples: usize) -> (Vec<TimeSeries>, usize) {
     let cut = max_samples.min(pending.len());
     let rest = pending.split_off(cut);
@@ -933,6 +1080,7 @@ mod tests {
         Sample,
         TimeSeriesV2,
         WireHistogram,
+        WriteRequest,
         WriteRequestV2,
     };
 

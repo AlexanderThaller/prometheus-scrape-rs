@@ -24,6 +24,14 @@ use tracing::{
 
 use crate::{
     auth::Credentials,
+    batch::{
+        LabelRef,
+        SeriesBatch,
+        SeriesEntry,
+        SortScratch,
+        StringArena,
+        StringInterner,
+    },
     config::{
         Config,
         GlobalConfig,
@@ -34,7 +42,6 @@ use crate::{
         Label,
         METRIC_NAME_LABEL,
         Sample,
-        TimeSeries,
         sort_labels,
     },
     relabel::{
@@ -46,6 +53,14 @@ use crate::{
 };
 
 const EXPORTED_LABEL_PREFIX: &str = "exported_";
+
+const REPORT_METRIC_NAMES: [&str; 5] = [
+    "up",
+    "scrape_duration_seconds",
+    "scrape_samples_scraped",
+    "scrape_samples_post_metric_relabeling",
+    "scrape_series_added",
+];
 
 /// Spawn one manager task per scrape job. Tasks stop when `shutdown` flips
 /// to true.
@@ -418,14 +433,34 @@ struct ScrapeBody {
     format: BodyFormat,
 }
 
-/// Parse a scrape body with the parser for its format. Shared by live
-/// scrapes and staleness re-derivation, which must produce the same series.
+/// Reusable per-target scrape buffers kept across scrape intervals so
+/// interning, label assembly, relabeling and batch merging avoid steady-state
+/// heap churn.
+#[derive(Default)]
+struct ScrapeScratch {
+    interner: StringInterner,
+    line_labels: Vec<LabelRef>,
+    target_refs: Vec<LabelRef>,
+    external_refs: Vec<LabelRef>,
+    relabel: relabel::BatchRelabeler,
+    sort: SortScratch,
+    exported_buf: String,
+    remap: Vec<u32>,
+}
+
+/// Parse a scrape body into a flat [`SeriesBatch`]. Shared by live scrapes
+/// and staleness re-derivation, which must produce the same series.
+///
+/// On `Ok`, `interner` stays synchronized with the returned batch's
+/// [`StringArena`] so subsequent finalization can intern target/relabel
+/// strings directly into the same arena without re-indexing.
 fn parse_body(
     target: &Target,
     body: &[u8],
     format: BodyFormat,
     default_timestamp_ms: i64,
-) -> Result<Vec<TimeSeries>, String> {
+    interner: &mut StringInterner,
+) -> Result<SeriesBatch, String> {
     match format {
         BodyFormat::Text => {
             // Validation instead of a lossy conversion: no full-body copy
@@ -433,19 +468,21 @@ fn parse_body(
             // anyway becomes a scrape error, not mojibake.
             let text = std::str::from_utf8(body)
                 .map_err(|err| format!("scrape body is not valid UTF-8: {err}"))?;
-            crate::parser::parse_with_options(
+            crate::parser::parse_batch_with_options(
                 text,
                 default_timestamp_ms,
                 target.honor_timestamps,
                 target.track_staleness,
+                interner,
             )
             .map_err(|err| format!("scrape body failed to parse: {err}"))
         }
-        BodyFormat::Protobuf => crate::protobuf::parse_with_options(
+        BodyFormat::Protobuf => crate::protobuf::parse_batch_with_options(
             body,
             default_timestamp_ms,
             target.protobuf,
             target.track_staleness,
+            interner,
         )
         .map_err(|err| format!("protobuf scrape body failed to parse: {err}")),
     }
@@ -480,7 +517,8 @@ async fn scrape_loop(
     // Prometheus (staleness only applies to scrape-timestamped samples).
     // `None` when tracking is off: no retained body, no hashes, no markers.
     let mut tracker = target.track_staleness.then(SeriesTracker::default);
-    let mut report_series: Vec<Vec<Label>> = Vec::new();
+    let mut report_emitted = false;
+    let mut scratch = ScrapeScratch::default();
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -489,47 +527,33 @@ async fn scrape_loop(
                 // Target left the target set: everything it wrote ends now.
                 let Some(tracker) = &mut tracker else { return };
                 let timestamp = now_ms();
-                let mut markers = tracker.drain_all(&target, timestamp);
-                markers.extend(report_series.drain(..).map(|labels| stale_series(labels, timestamp)));
+                let mut markers = tracker.drain_all(&target, timestamp, &mut scratch);
+                if report_emitted {
+                    append_report_series(
+                        &mut markers,
+                        &target,
+                        timestamp,
+                        [crate::model::stale_nan(); 5],
+                        &mut scratch.interner,
+                        &mut scratch.line_labels,
+                    );
+                }
                 debug!(url = target.url, series = markers.len(), "target removed; staleness markers sent");
-                remote_write.send(markers);
+                remote_write.send_batch(markers);
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &credentials).await;
+        let outcome = scrape_once(&target, &client, &credentials, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
         }
-        match (&last_error, &outcome.error) {
-            (None, Some(message)) => {
-                failures = 1;
-                warn!(url = target.url, error = message, "target scrape failing");
-            }
-            (Some(previous), Some(message)) => {
-                failures += 1;
-                if previous == message {
-                    debug!(
-                        url = target.url,
-                        error = message,
-                        failures,
-                        "target still failing"
-                    );
-                } else {
-                    warn!(
-                        url = target.url,
-                        error = message,
-                        failures,
-                        "target scrape still failing, error changed"
-                    );
-                }
-            }
-            (Some(_), None) => {
-                info!(url = target.url, failures, "target scrape recovered");
-                failures = 0;
-            }
-            (None, None) => {}
-        }
+        log_scrape_transition(
+            &target.url,
+            last_error.as_deref(),
+            outcome.error.as_deref(),
+            &mut failures,
+        );
         last_error = outcome.error;
 
         let mut batch = outcome.series;
@@ -538,13 +562,57 @@ async fn scrape_loop(
             crate::telemetry::METRICS
                 .staleness_markers_total
                 .add(markers.len() as u64);
-            batch.extend(markers);
-            if report_series.is_empty() {
-                report_series = outcome.report.iter().map(|s| s.labels.clone()).collect();
+            if !markers.is_empty() {
+                batch.append_batch(&markers, &mut scratch.interner, &mut scratch.remap);
+            }
+            report_emitted = true;
+        }
+        append_report_series(
+            &mut batch,
+            &target,
+            outcome.start_ms,
+            outcome.report_values,
+            &mut scratch.interner,
+            &mut scratch.line_labels,
+        );
+        remote_write.send_batch(batch);
+    }
+}
+
+fn log_scrape_transition(
+    url: &str,
+    last_error: Option<&str>,
+    current_error: Option<&str>,
+    failures: &mut u64,
+) {
+    match (last_error, current_error) {
+        (None, Some(message)) => {
+            *failures = 1;
+            warn!(url, error = message, "target scrape failing");
+        }
+        (Some(previous), Some(message)) => {
+            *failures += 1;
+            if previous == message {
+                debug!(
+                    url,
+                    error = message,
+                    failures = *failures,
+                    "target still failing"
+                );
+            } else {
+                warn!(
+                    url,
+                    error = message,
+                    failures = *failures,
+                    "target scrape still failing, error changed"
+                );
             }
         }
-        batch.extend(outcome.report);
-        remote_write.send(batch);
+        (Some(_), None) => {
+            info!(url, failures = *failures, "target scrape recovered");
+            *failures = 0;
+        }
+        (None, None) => {}
     }
 }
 
@@ -607,17 +675,18 @@ impl SeriesTracker {
     fn advance(
         &mut self,
         target: &Target,
-        batch: &[TimeSeries],
+        batch: &SeriesBatch,
         retained_body: Option<ScrapeBody>,
         start_ms: i64,
-    ) -> Vec<TimeSeries> {
+    ) -> SeriesBatch {
         self.scratch_hashes.clear();
         self.scratch_hashes.reserve(batch.len());
         self.scratch_hashes.extend(
             batch
+                .series
                 .iter()
-                .filter(|series| series.sample.timestamp == start_ms)
-                .map(|series| series.identity_hash),
+                .filter(|entry| entry.sample.timestamp == start_ms)
+                .map(|entry| entry.identity_hash),
         );
         self.scratch_hashes.sort_unstable();
         self.scratch_hashes.dedup();
@@ -627,7 +696,7 @@ impl SeriesTracker {
         // valid (skip recompression).
         let unchanged = self.hashes == self.scratch_hashes;
         let markers = if unchanged {
-            Vec::new()
+            SeriesBatch::default()
         } else {
             // Linear O(N) two-pointer merge diff over two sorted slices
             // instead of N binary searches.
@@ -643,7 +712,8 @@ impl SeriesTracker {
                     vanished.push(old_hash);
                 }
             }
-            self.rederive_markers(target, &vanished, start_ms)
+            let mut scratch = ScrapeScratch::default();
+            self.rederive_markers(target, &vanished, start_ms, &mut scratch)
         };
 
         // The retained body exists only to re-derive label sets of vanished
@@ -683,9 +753,15 @@ impl SeriesTracker {
     }
 
     /// Emit markers for everything currently tracked (target removal).
-    fn drain_all(&mut self, target: &Target, timestamp: i64) -> Vec<TimeSeries> {
+    /// Leaves `scratch.interner` synchronized with the returned batch's arena.
+    fn drain_all(
+        &mut self,
+        target: &Target,
+        timestamp: i64,
+        scratch: &mut ScrapeScratch,
+    ) -> SeriesBatch {
         let vanished = std::mem::take(&mut self.hashes);
-        let markers = self.rederive_markers(target, &vanished, timestamp);
+        let markers = self.rederive_markers(target, &vanished, timestamp, scratch);
         crate::telemetry::METRICS
             .staleness_markers_total
             .add(markers.len() as u64);
@@ -697,17 +773,22 @@ impl SeriesTracker {
     /// Re-parse the retained body and rebuild the final label sets of the
     /// `vanished` hashes (must be sorted). The pipeline is deterministic,
     /// so re-derived label sets are identical to what was originally sent.
+    ///
+    /// Leaves `scratch.interner` synchronized with the returned batch's arena.
     fn rederive_markers(
         &self,
         target: &Target,
         vanished: &[u64],
         timestamp: i64,
-    ) -> Vec<TimeSeries> {
+        scratch: &mut ScrapeScratch,
+    ) -> SeriesBatch {
         if vanished.is_empty() {
-            return Vec::new();
+            scratch.interner.clear();
+            return SeriesBatch::default();
         }
         let Some(retained) = &self.retained else {
-            return Vec::new();
+            scratch.interner.clear();
+            return SeriesBatch::default();
         };
         // The body compressed cleanly when it was retained; failures from
         // here on would be determinism bugs.
@@ -716,45 +797,71 @@ impl SeriesTracker {
                 url = target.url,
                 "retained scrape body failed to decompress; staleness markers skipped"
             );
-            return Vec::new();
+            scratch.interner.clear();
+            return SeriesBatch::default();
         };
-        let series = match parse_body(target, &body, retained.format, retained.start_ms) {
-            Ok(series) => series,
+        let mut parsed = match parse_body(
+            target,
+            &body,
+            retained.format,
+            retained.start_ms,
+            &mut scratch.interner,
+        ) {
+            Ok(batch) => batch,
             Err(err) => {
                 warn!(
                     url = target.url,
                     err, "retained scrape body failed to re-parse; staleness markers skipped"
                 );
-                return Vec::new();
+                scratch.interner.clear();
+                return SeriesBatch::default();
             }
         };
+        intern_target_and_external_labels(target, &mut parsed.arena, scratch);
+        if !target.metric_relabel_configs.is_empty() {
+            scratch.relabel.prepare(
+                &target.metric_relabel_configs,
+                &parsed.arena,
+                &scratch.interner,
+            );
+        }
+        let old_labels = std::mem::take(&mut parsed.labels);
+        let old_series = std::mem::take(&mut parsed.series);
+        parsed.histograms.clear();
+        parsed.series.reserve(vanished.len());
+
         let mut consumed = vec![false; vanished.len()];
-        let mut markers = Vec::with_capacity(vanished.len());
-        let mut relabel_scratch = relabel::Scratch::default();
-        for mut single in series {
-            if single.sample.timestamp != retained.start_ms {
+        for entry in old_series {
+            if entry.sample.timestamp != retained.start_ms {
                 continue;
             }
             // Identity is the parser's raw-line hash, so matching happens
             // before label finalization — only vanished series pay for the
             // merge/relabel/sort pipeline here.
-            let Ok(index) = vanished.binary_search(&single.identity_hash) else {
+            let Ok(index) = vanished.binary_search(&entry.identity_hash) else {
                 continue;
             };
             if consumed[index] {
                 continue;
             }
-            let Some(labels) = finalize_series_labels(
-                std::mem::take(&mut single.labels),
-                target,
-                &mut relabel_scratch,
-            ) else {
+            let start = entry.label_start as usize;
+            let raw = &old_labels[start..start + entry.label_len as usize];
+            if !finalize_one_series_labels(raw, target, &mut parsed.arena, scratch) {
                 continue;
-            };
+            }
             consumed[index] = true;
-            markers.push(stale_series(labels, timestamp));
+            parsed.push_series(
+                &scratch.line_labels,
+                Sample {
+                    value: crate::model::stale_nan(),
+                    timestamp,
+                },
+                0,
+                None,
+            );
         }
-        markers
+        parsed.sort_all_labels(&mut scratch.sort);
+        parsed
     }
 
     fn update_gauge(&mut self) {
@@ -784,26 +891,12 @@ impl Drop for SeriesTracker {
     }
 }
 
-/// A single-sample series carrying the staleness marker. Markers are
-/// appended to the batch after the tracker advanced, so they are never
-/// tracked themselves and carry no identity.
-fn stale_series(labels: Vec<Label>, timestamp: i64) -> TimeSeries {
-    TimeSeries {
-        labels,
-        sample: Sample {
-            value: crate::model::stale_nan(),
-            timestamp,
-        },
-        identity_hash: 0,
-        histogram: None,
-    }
-}
-
 /// One scrape's output, kept apart so staleness tracking can tell scraped
 /// data from the synthetic report series.
 struct ScrapeOutcome {
-    series: Vec<TimeSeries>,
-    report: Vec<TimeSeries>,
+    series: SeriesBatch,
+    /// Values for [`REPORT_METRIC_NAMES`] in declaration order.
+    report_values: [f64; 5],
     /// Raw exposition body, present only when staleness tracking is on and
     /// `series` was actually emitted — tracking must reflect what was sent.
     retained_body: Option<ScrapeBody>,
@@ -815,6 +908,7 @@ async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
     credentials: &Credentials,
+    scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
@@ -826,80 +920,97 @@ async fn scrape_once(
     let mut kept = 0usize;
     let mut error = None;
     let mut retained_body = None;
-    let mut batch: Vec<TimeSeries> = Vec::new();
+    let mut batch = SeriesBatch::default();
 
     match result {
-        Ok(body) => match parse_body(target, &body.bytes, body.format, start_ms) {
-            Ok(series) => {
-                scraped = series.len();
+        Ok(body) => match parse_body(
+            target,
+            &body.bytes,
+            body.format,
+            start_ms,
+            &mut scratch.interner,
+        ) {
+            Ok(mut parsed) => {
+                scraped = parsed.len();
                 crate::telemetry::METRICS
                     .samples_scraped_total
                     .add(scraped as u64);
                 if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
+                    scratch.interner.clear();
                     error = Some(format!(
                         "sample_limit exceeded ({scraped} > {}); scrape discarded",
                         target.sample_limit
                     ));
                 } else {
                     up = 1.0;
-                    batch.reserve(series.len() + 5);
-                    let mut relabel_scratch = relabel::Scratch::default();
-                    for mut single in series {
-                        // identity_hash stays as the parser set it.
-                        let Some(labels) = finalize_series_labels(
-                            std::mem::take(&mut single.labels),
-                            target,
-                            &mut relabel_scratch,
-                        ) else {
-                            continue;
-                        };
-                        single.labels = labels;
-                        batch.push(single);
-                    }
-                    kept = batch.len();
+                    finalize_batch(&mut parsed, target, scratch);
+                    kept = parsed.len();
+                    batch = parsed;
                     if target.track_staleness {
                         retained_body = Some(body);
                     }
                 }
             }
-            Err(message) => error = Some(message),
+            Err(message) => {
+                scratch.interner.clear();
+                error = Some(message);
+            }
         },
         Err(err) => {
+            scratch.interner.clear();
             error = Some(format!("{err:#}"));
         }
     }
 
-    // Synthetic report series, always emitted (pre-sorted target + external
-    // labels with `__name__` spliced at its sorted slot).
-    let mut report: Vec<TimeSeries> = Vec::with_capacity(5);
-    let pos = target.report_name_pos;
-    for (name, value) in [
-        ("up", up),
-        ("scrape_duration_seconds", duration.as_secs_f64()),
-        ("scrape_samples_scraped", to_f64(scraped)),
-        ("scrape_samples_post_metric_relabeling", to_f64(kept)),
-        ("scrape_series_added", to_f64(kept)),
-    ] {
-        let mut labels = Vec::with_capacity(target.report_labels.len() + 1);
-        labels.extend_from_slice(&target.report_labels[..pos]);
-        labels.push(Label::new(METRIC_NAME_LABEL, name));
-        labels.extend_from_slice(&target.report_labels[pos..]);
-        report.push(TimeSeries {
-            labels,
-            sample: Sample {
-                value,
-                timestamp: start_ms,
-            },
-            identity_hash: 0,
-            histogram: None,
-        });
-    }
     ScrapeOutcome {
         series: batch,
-        report,
+        report_values: [
+            up,
+            duration.as_secs_f64(),
+            to_f64(scraped),
+            to_f64(kept),
+            to_f64(kept),
+        ],
         retained_body,
         start_ms,
         error,
+    }
+}
+
+/// Append the 5 synthetic report series (`up`, `scrape_duration_seconds`, ...)
+/// directly into `batch`, using `target.report_labels` pre-sorted with
+/// `__name__` spliced at `target.report_name_pos`.
+fn append_report_series(
+    batch: &mut SeriesBatch,
+    target: &Target,
+    timestamp: i64,
+    values: [f64; 5],
+    interner: &mut StringInterner,
+    line_labels: &mut Vec<LabelRef>,
+) {
+    let name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);
+    let pos = target.report_name_pos;
+    line_labels.clear();
+    line_labels.reserve(target.report_labels.len() + 1);
+    for label in &target.report_labels[..pos] {
+        line_labels.push(LabelRef {
+            name: interner.intern(&mut batch.arena, &label.name),
+            value: interner.intern(&mut batch.arena, &label.value),
+        });
+    }
+    line_labels.push(LabelRef {
+        name: name_sym,
+        value: 0,
+    });
+    for label in &target.report_labels[pos..] {
+        line_labels.push(LabelRef {
+            name: interner.intern(&mut batch.arena, &label.name),
+            value: interner.intern(&mut batch.arena, &label.value),
+        });
+    }
+    for (metric_name, value) in REPORT_METRIC_NAMES.into_iter().zip(values) {
+        line_labels[pos].value = interner.intern(&mut batch.arena, metric_name);
+        batch.push_series(line_labels, Sample { value, timestamp }, 0, None);
     }
 }
 
@@ -967,78 +1078,173 @@ async fn read_body(response: &mut reqwest::Response, limit: u64) -> anyhow::Resu
     Ok(body.freeze())
 }
 
-/// The deterministic series-building pipeline: merge target labels, apply
-/// metric relabeling, attach external labels, sort. Shared by live scrapes
-/// and staleness re-derivation, which must reproduce identical label sets.
+/// Pre-intern `target.labels` and `target.external_labels` once per scrape into
+/// `arena` via `scratch.interner`, so per-series merging and external-label
+/// attachment reduce to `u32` symbol comparisons.
+fn intern_target_and_external_labels(
+    target: &Target,
+    arena: &mut StringArena,
+    scratch: &mut ScrapeScratch,
+) {
+    scratch.target_refs.clear();
+    scratch
+        .target_refs
+        .extend(target.labels.iter().map(|label| LabelRef {
+            name: scratch.interner.intern(arena, &label.name),
+            value: scratch.interner.intern(arena, &label.value),
+        }));
+    scratch.external_refs.clear();
+    scratch
+        .external_refs
+        .extend(target.external_labels.iter().map(|label| LabelRef {
+            name: scratch.interner.intern(arena, &label.name),
+            value: scratch.interner.intern(arena, &label.value),
+        }));
+}
+
+/// Finalize every series in `batch` in place: merge target labels, apply
+/// metric relabeling, attach external labels, and sort label sets.
+///
+/// Requires `scratch.interner` to be synchronized with `batch.arena` (as left
+/// by [`parse_body`]); leaves it synchronized on return.
+fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut ScrapeScratch) {
+    intern_target_and_external_labels(target, &mut batch.arena, scratch);
+    if !target.metric_relabel_configs.is_empty() {
+        scratch.relabel.prepare(
+            &target.metric_relabel_configs,
+            &batch.arena,
+            &scratch.interner,
+        );
+    }
+    let old_labels = std::mem::take(&mut batch.labels);
+    let old_series = std::mem::take(&mut batch.series);
+    let extra_per_series = target.labels.len() + target.external_labels.len();
+    batch
+        .labels
+        .reserve(old_labels.len() + old_series.len() * extra_per_series);
+    batch.series.reserve(old_series.len() + 5);
+
+    for entry in old_series {
+        let start = entry.label_start as usize;
+        let raw = &old_labels[start..start + entry.label_len as usize];
+        if !finalize_one_series_labels(raw, target, &mut batch.arena, scratch) {
+            continue;
+        }
+        let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
+        let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
+        batch.labels.extend_from_slice(&scratch.line_labels);
+        batch.series.push(SeriesEntry {
+            label_start,
+            label_len,
+            histogram_idx: entry.histogram_idx,
+            sample: entry.sample,
+            identity_hash: entry.identity_hash,
+        });
+    }
+    batch.sort_all_labels(&mut scratch.sort);
+}
+
+/// The deterministic per-series pipeline: merge target labels, apply metric
+/// relabeling, attach external labels. Sorting runs once across the whole batch
+/// via [`SeriesBatch::sort_all_labels`].
 ///
 /// The staleness identity is *not* derived here: the parser hashes the raw
 /// exposition bytes while the line is in cache (re-hashing the finalized
 /// labels per series per scrape was 11% of live CPU, bound on the `FxHash`
 /// multiply chain).
-fn finalize_series_labels(
-    mut raw: Vec<Label>,
+///
+/// Leaves the finalized (unsorted) labels in `scratch.line_labels` and returns
+/// `false` if metric relabeling dropped the series.
+fn finalize_one_series_labels(
+    raw: &[LabelRef],
     target: &Target,
-    relabel_scratch: &mut relabel::Scratch,
-) -> Option<Vec<Label>> {
-    // Reserve once for both target and external labels so external labels
-    // cannot trigger a second realloc after `merge_target_labels`.
-    raw.reserve(target.labels.len() + target.external_labels.len());
-    let mut labels = merge_target_labels(raw, &target.labels, target.honor_labels);
+    arena: &mut StringArena,
+    scratch: &mut ScrapeScratch,
+) -> bool {
+    scratch.line_labels.clear();
+    scratch
+        .line_labels
+        .reserve(raw.len() + target.labels.len() + target.external_labels.len());
+    scratch.line_labels.extend_from_slice(raw);
+    merge_target_label_refs(
+        &mut scratch.line_labels,
+        &scratch.target_refs,
+        &target.labels,
+        target.honor_labels,
+        arena,
+        &mut scratch.interner,
+        &mut scratch.exported_buf,
+    );
     if target.metric_relabel_configs.is_empty() {
-        labels.retain(|label| !label.value.is_empty());
-    } else {
-        labels =
-            relabel::process_with_scratch(labels, &target.metric_relabel_configs, relabel_scratch)?;
+        scratch.line_labels.retain(|label| label.value != 0);
+    } else if !scratch.relabel.process(
+        &mut scratch.line_labels,
+        arena,
+        &mut scratch.interner,
+        &target.metric_relabel_configs,
+    ) {
+        return false;
     }
-    let pre_external_len = labels.len();
-    for external in target.external_labels.iter() {
-        if !labels[..pre_external_len]
+    let pre_external_len = scratch.line_labels.len();
+    for &external in &scratch.external_refs {
+        if !scratch.line_labels[..pre_external_len]
             .iter()
             .any(|label| label.name == external.name)
         {
-            labels.push(external.clone());
+            scratch.line_labels.push(external);
         }
     }
-    sort_labels(&mut labels);
-    Some(labels)
+    true
 }
 
-/// Attach target labels to a scraped series.
+/// Attach target labels to a scraped series in [`LabelRef`] form.
 ///
 /// `honor_labels: true` keeps the scraped label on conflict; `false` moves
 /// the scraped value to `exported_<name>` and the target label wins.
-fn merge_target_labels(
-    mut labels: Vec<Label>,
+fn merge_target_label_refs(
+    labels: &mut Vec<LabelRef>,
+    target_refs: &[LabelRef],
     target_labels: &[Label],
     honor_labels: bool,
-) -> Vec<Label> {
-    labels.reserve(target_labels.len());
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    exported_buf: &mut String,
+) {
     // Target label names are unique, so in the common no-conflict path we only
     // need to scan the original scraped labels rather than re-scanning every
     // target label pushed so far. If a conflict synthesizes an `exported_*`
     // label, widen `scan_end` so any later target label of that name sees it.
     let mut scan_end = labels.len();
-    for target_label in target_labels {
+    for (&target_ref, target_label) in target_refs.iter().zip(target_labels) {
         if honor_labels {
             if !labels[..scan_end]
                 .iter()
-                .any(|label| label.name == target_label.name)
+                .any(|label| label.name == target_ref.name)
             {
-                labels.push(target_label.clone());
+                labels.push(target_ref);
             }
         } else if let Some(existing) = labels[..scan_end]
             .iter_mut()
-            .find(|label| label.name == target_label.name)
+            .find(|label| label.name == target_ref.name)
         {
-            let exported_name = format!("{EXPORTED_LABEL_PREFIX}{}", target_label.name);
-            let exported_value = std::mem::replace(&mut existing.value, target_label.value.clone());
-            set_label(&mut labels, &exported_name, exported_value);
+            let exported_value = std::mem::replace(&mut existing.value, target_ref.value);
+            exported_buf.clear();
+            exported_buf.push_str(EXPORTED_LABEL_PREFIX);
+            exported_buf.push_str(&target_label.name);
+            let exported_name = interner.intern(arena, exported_buf);
+            if let Some(slot) = labels.iter_mut().find(|label| label.name == exported_name) {
+                slot.value = exported_value;
+            } else {
+                labels.push(LabelRef {
+                    name: exported_name,
+                    value: exported_value,
+                });
+            }
             scan_end = labels.len();
         } else {
-            labels.push(target_label.clone());
+            labels.push(target_ref);
         }
     }
-    labels
 }
 
 fn get_label<'a>(labels: &'a [Label], name: &str) -> &'a str {
@@ -1106,20 +1312,63 @@ mod tests {
             .collect()
     }
 
+    fn merge_labels_for_test(
+        scraped: &[(&str, &str)],
+        target: &[Label],
+        honor_labels: bool,
+    ) -> Vec<Label> {
+        let mut arena = StringArena::default();
+        let mut interner = StringInterner::default();
+        let mut labels: Vec<LabelRef> = scraped
+            .iter()
+            .map(|(n, v)| LabelRef {
+                name: interner.intern(&mut arena, n),
+                value: interner.intern(&mut arena, v),
+            })
+            .collect();
+        let target_refs: Vec<LabelRef> = target
+            .iter()
+            .map(|l| LabelRef {
+                name: interner.intern(&mut arena, &l.name),
+                value: interner.intern(&mut arena, &l.value),
+            })
+            .collect();
+        let mut exported_buf = String::new();
+        merge_target_label_refs(
+            &mut labels,
+            &target_refs,
+            target,
+            honor_labels,
+            &mut arena,
+            &mut interner,
+            &mut exported_buf,
+        );
+        labels
+            .into_iter()
+            .map(|l| Label::new(arena.get(l.name), arena.get(l.value)))
+            .collect()
+    }
+
     #[test]
     fn merge_honor_labels_keeps_scraped_value() {
-        let scraped = label_vec(&[(METRIC_NAME_LABEL, "m"), ("job", "custom")]);
         let target = label_vec(&[("job", "node"), ("instance", "a:9100")]);
-        let merged = merge_target_labels(scraped, &target, true);
+        let merged = merge_labels_for_test(
+            &[(METRIC_NAME_LABEL, "m"), ("job", "custom")],
+            &target,
+            true,
+        );
         assert_eq!(get_label(&merged, "job"), "custom");
         assert_eq!(get_label(&merged, "instance"), "a:9100");
     }
 
     #[test]
     fn merge_without_honor_labels_exports_conflicts() {
-        let scraped = label_vec(&[(METRIC_NAME_LABEL, "m"), ("job", "custom")]);
         let target = label_vec(&[("job", "node"), ("instance", "a:9100")]);
-        let merged = merge_target_labels(scraped, &target, false);
+        let merged = merge_labels_for_test(
+            &[(METRIC_NAME_LABEL, "m"), ("job", "custom")],
+            &target,
+            false,
+        );
         assert_eq!(get_label(&merged, "job"), "node");
         assert_eq!(get_label(&merged, "exported_job"), "custom");
         assert_eq!(get_label(&merged, "instance"), "a:9100");
@@ -1173,37 +1422,35 @@ mod tests {
 
     /// Reproduce the live pipeline for a raw body: parse + finalize labels
     /// (the identity hash stays as the parser computed it).
-    fn simulate_scrape(target: &Target, body: &str, start_ms: i64) -> Vec<TimeSeries> {
-        let parsed =
-            crate::parser::parse(body, start_ms, target.honor_timestamps).expect("body parses");
-        let mut scratch = relabel::Scratch::default();
+    fn simulate_scrape(target: &Target, body: &str, start_ms: i64) -> SeriesBatch {
+        let mut scratch = ScrapeScratch::default();
+        let mut parsed = crate::parser::parse_batch_with_options(
+            body,
+            start_ms,
+            target.honor_timestamps,
+            target.track_staleness,
+            &mut scratch.interner,
+        )
+        .expect("body parses");
+        finalize_batch(&mut parsed, target, &mut scratch);
         parsed
-            .into_iter()
-            .filter_map(|mut single| {
-                let labels = finalize_series_labels(
-                    std::mem::take(&mut single.labels),
-                    target,
-                    &mut scratch,
-                )?;
-                single.labels = labels;
-                Some(single)
-            })
-            .collect()
     }
 
     #[test]
     fn staleness_markers_for_vanished_series() {
         let target = test_target();
         let mut tracker = SeriesTracker::default();
+        let empty = SeriesBatch::default();
 
         // First scrape: metric_a, metric_b, and one explicitly timestamped
         // series (exempt from staleness tracking).
         let body1 = "metric_a{case=\"x\"} 1\nmetric_b 2\nexplicit 3 500\n";
         let ts1 = 1_000;
         let batch1 = simulate_scrape(&target, body1, ts1);
-        assert_eq!(
-            tracker.advance(&target, &batch1, Some(retained(body1)), ts1),
-            Vec::<TimeSeries>::new()
+        assert!(
+            tracker
+                .advance(&target, &batch1, Some(retained(body1)), ts1)
+                .is_empty()
         );
         assert_eq!(tracker.hashes.len(), 2);
 
@@ -1212,7 +1459,9 @@ mod tests {
         let body2 = "metric_a{case=\"x\"} 1\nexplicit 3 500\n";
         let ts2 = 2_000;
         let batch2 = simulate_scrape(&target, body2, ts2);
-        let markers = tracker.advance(&target, &batch2, Some(retained(body2)), ts2);
+        let markers = tracker
+            .advance(&target, &batch2, Some(retained(body2)), ts2)
+            .to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "metric_b");
         assert_eq!(get_label(&markers[0].labels, "job"), "test");
@@ -1227,7 +1476,7 @@ mod tests {
         // Failed scrape (nothing emitted, no body): everything left goes
         // stale, re-derived from the retained body of scrape 2.
         let ts3 = 3_000;
-        let markers = tracker.advance(&target, &[], None, ts3);
+        let markers = tracker.advance(&target, &empty, None, ts3).to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "metric_a");
         assert_eq!(get_label(&markers[0].labels, "case"), "x");
@@ -1237,13 +1486,17 @@ mod tests {
         // Recovery: series returns, no markers.
         let ts4 = 4_000;
         let batch4 = simulate_scrape(&target, body2, ts4);
-        assert_eq!(
-            tracker.advance(&target, &batch4, Some(retained(body2)), ts4),
-            Vec::<TimeSeries>::new()
+        assert!(
+            tracker
+                .advance(&target, &batch4, Some(retained(body2)), ts4)
+                .is_empty()
         );
 
         // Target removal drains everything tracked.
-        let markers = tracker.drain_all(&target, 5_000);
+        let mut scratch = ScrapeScratch::default();
+        let markers = tracker
+            .drain_all(&target, 5_000, &mut scratch)
+            .to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "metric_a");
         assert_eq!(tracker.hashes, Vec::<u64>::new());
@@ -1264,9 +1517,10 @@ mod tests {
             (3_000, "metric_a 9\nmetric_b 10\n"),
         ] {
             let batch = simulate_scrape(&target, body, timestamp);
-            assert_eq!(
-                tracker.advance(&target, &batch, Some(retained(body)), timestamp),
-                Vec::<TimeSeries>::new()
+            assert!(
+                tracker
+                    .advance(&target, &batch, Some(retained(body)), timestamp)
+                    .is_empty()
             );
         }
         let retained_scrape = tracker.retained.as_ref().expect("body retained");
@@ -1279,7 +1533,9 @@ mod tests {
         // body, with the full final label set.
         let body4 = "metric_a 12\n";
         let batch4 = simulate_scrape(&target, body4, 4_000);
-        let markers = tracker.advance(&target, &batch4, Some(retained(body4)), 4_000);
+        let markers = tracker
+            .advance(&target, &batch4, Some(retained(body4)), 4_000)
+            .to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "metric_b");
         assert_eq!(get_label(&markers[0].labels, "job"), "test");
@@ -1301,6 +1557,7 @@ mod tests {
         )
         .expect("valid config");
         let mut tracker = SeriesTracker::default();
+        let empty = SeriesBatch::default();
 
         let body1 = "kept_a 1\ndropped_b 2\n";
         let batch1 = simulate_scrape(&target, body1, 1_000);
@@ -1309,19 +1566,38 @@ mod tests {
         assert_eq!(tracker.hashes.len(), 1);
 
         // Everything vanishes; only kept_a may produce a marker.
-        let markers = tracker.advance(&target, &[], None, 2_000);
+        let markers = tracker
+            .advance(&target, &empty, None, 2_000)
+            .to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "kept_a");
     }
 
     #[test]
-    fn stale_series_carries_the_marker_bits() {
-        // Wire round-tripping of the stale NaN is covered by the model
-        // parity tests; here only the construction is checked.
-        let series = stale_series(label_vec(&[(METRIC_NAME_LABEL, "x")]), 1);
-        assert!(crate::model::is_stale_nan(series.sample.value));
-        assert_eq!(series.sample.timestamp, 1);
-        assert_eq!(series.identity_hash, 0, "markers are never tracked");
+    fn report_series_stale_markers_carry_marker_bits() {
+        let target = test_target();
+        let mut batch = SeriesBatch::default();
+        let mut interner = StringInterner::default();
+        let mut line_labels = Vec::new();
+        append_report_series(
+            &mut batch,
+            &target,
+            1,
+            [crate::model::stale_nan(); 5],
+            &mut interner,
+            &mut line_labels,
+        );
+        let series = batch.to_timeseries();
+        assert_eq!(series.len(), 5);
+        for item in &series {
+            assert!(crate::model::is_stale_nan(item.sample.value));
+            assert_eq!(item.sample.timestamp, 1);
+            assert_eq!(item.identity_hash, 0, "markers are never tracked");
+            assert!(
+                item.labels.windows(2).all(|w| w[0].name < w[1].name),
+                "report labels must be sorted"
+            );
+        }
     }
 
     #[test]
@@ -1468,20 +1744,18 @@ relabel_configs:
         }
     }
 
-    fn simulate_body(target: &Target, body: &ScrapeBody, start_ms: i64) -> Vec<TimeSeries> {
-        let mut scratch = relabel::Scratch::default();
-        parse_body(target, &body.bytes, body.format, start_ms)
-            .expect("body parses")
-            .into_iter()
-            .filter_map(|mut single| {
-                single.labels = finalize_series_labels(
-                    std::mem::take(&mut single.labels),
-                    target,
-                    &mut scratch,
-                )?;
-                Some(single)
-            })
-            .collect()
+    fn simulate_body(target: &Target, body: &ScrapeBody, start_ms: i64) -> SeriesBatch {
+        let mut scratch = ScrapeScratch::default();
+        let mut parsed = parse_body(
+            target,
+            &body.bytes,
+            body.format,
+            start_ms,
+            &mut scratch.interner,
+        )
+        .expect("body parses");
+        finalize_batch(&mut parsed, target, &mut scratch);
+        parsed
     }
 
     /// A vanished native histogram gets a (float) staleness marker, like in
@@ -1493,16 +1767,19 @@ relabel_configs:
 
         let body1 = protobuf_body(&["latency_seconds", "size_bytes"]);
         let batch1 = simulate_body(&target, &body1, 1_000);
-        assert_eq!(batch1.iter().filter(|s| s.histogram.is_some()).count(), 2);
-        assert_eq!(
-            tracker.advance(&target, &batch1, Some(body1), 1_000),
-            Vec::<TimeSeries>::new()
+        assert_eq!(batch1.histogram_count(0..batch1.len()), 2);
+        assert!(
+            tracker
+                .advance(&target, &batch1, Some(body1), 1_000)
+                .is_empty()
         );
         assert_eq!(tracker.hashes.len(), 3);
 
         let body2 = protobuf_body(&["latency_seconds"]);
         let batch2 = simulate_body(&target, &body2, 2_000);
-        let markers = tracker.advance(&target, &batch2, Some(body2), 2_000);
+        let markers = tracker
+            .advance(&target, &batch2, Some(body2), 2_000)
+            .to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(
             get_label(&markers[0].labels, METRIC_NAME_LABEL),
