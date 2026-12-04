@@ -317,7 +317,8 @@ fn main() -> anyhow::Result<()> {
         taken: public.clone(),
         ..Pseudonymizer::default()
     };
-    // Identity values seen in the raw input, so the scan can prove none survived.
+    // Identity values seen in the raw input, so the scan can prove none
+    // survived.
     let mut high_risk = BTreeSet::new();
     let mut report = BTreeMap::<String, usize>::new();
 
@@ -392,12 +393,12 @@ fn public_vocabulary(bodies: &[String]) -> BTreeSet<String> {
             }
         }
     }
-    // Only identity-*shaped* values are withheld from the vocabulary. A label like
-    // `datasource_type` mixes both kinds: it carries tenant names, but also the
-    // plain public type names "prometheus" and "tempo", which `plugin_id` uses
-    // too. Withholding those would pseudonymize them in one label while the
-    // allowlisted label kept them verbatim — splitting one raw value into two
-    // output values for no privacy gain. See [`is_distinctive`].
+    // Only identity-*shaped* values are withheld from the vocabulary. A label
+    // like `datasource_type` mixes both kinds: it carries tenant names, but
+    // also the plain public type names "prometheus" and "tempo", which
+    // `plugin_id` uses too. Withholding those would pseudonymize them in one
+    // label while the allowlisted label kept them verbatim — splitting one raw
+    // value into two output values for no privacy gain. See [`is_distinctive`].
     public.retain(|v| !(identity.contains(v) && is_distinctive(v)));
     public
 }
@@ -484,7 +485,8 @@ fn rewrite_labels(
         out.push_str("=\"");
 
         // Track identity values regardless of what we do with them, so the scan
-        // still fires if one reaches the output via a wrongly-allowlisted label.
+        // still fires if one reaches the output via a wrongly-allowlisted
+        // label.
         if HIGH_RISK.contains(&name) && !value.is_empty() {
             high_risk.insert(value.to_owned());
         }
