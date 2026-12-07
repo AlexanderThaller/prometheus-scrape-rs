@@ -61,7 +61,7 @@ Criterion baseline saved as `round10-base` at `c45eed2`:
 
 == Changes
 
-=== 1. Shared Kubernetes target-group snapshots (`DiscoveryCache`), zero-clone `Arc<[TargetGroup]>` & pre-filtered `build_targets` — *done, 22.2 µs / 18.0 Melem/s across 400 filtered groups (+ N→1 shared `build()`)*
+=== 1. Shared Kubernetes target-group snapshots (`DiscoveryCache`), zero-clone `Arc<[TargetGroup]>` & pre-filtered `build_targets` — *done, −96.0% (`24.5×`) `build_targets` + N→1 shared `build()`*
 
 Files: `src/config.rs`, `src/sd_k8s.rs`, `src/sd.rs`, `src/scrape.rs`,
 `benches/benchmarks.rs`.
@@ -92,9 +92,9 @@ Files: `src/config.rs`, `src/sd_k8s.rs`, `src/sd.rs`, `src/scrape.rs`,
    `relabel::Scratch` via `relabel::process_with_scratch`.
 * Covered by `discovery_cache_shares_snapshots_and_aborts_on_last_drop` and
   `build_targets_prefilter_matches_full_relabel_semantics`.
-* Measured `sd_k8s/build_targets_400_groups_filtered`: *`22.19 µs`*
-  (`18.03 Melem/s`, ~55 ns per target group; exact before/after vs `origin/main`
-  captured in the final sweep below).
+* Measured `sd_k8s/build_targets_400_groups_filtered` (400 groups from 50
+  services, keeping 1 service's 4 pods): `570.43 µs` (`701.2 Kelem/s`) →
+  *`23.28 µs`* (`17.18 Melem/s`, ~58 ns per target group, *`−96.0%` / `24.5×`*).
 
 === 2. Remote-write `write_relabel_configs`: zero-copy filter-only segment path & order-preserving sort skip — *done, −41.6% (1.71×) filter+RW2 encode*
 
@@ -236,4 +236,91 @@ File: `src/batch.rs`.
 | *`−29.0%`* (`+40.8%` thrpt)
 |===
 
+== Final benchmark summary (`origin/main` `c45eed2` vs `perf/round-10`)
+
+Back-to-back Criterion comparison on AMD Ryzen 9 5950X
+(`-C target-cpu=x86-64-v3`, `mimalloc`, baseline `main-r10-final` recorded on
+detached `origin/main` at `c45eed2` immediately before `perf/round-10`):
+
+[cols="3,2,2,2",options="header"]
+|===
+| Benchmark | `origin/main` (`c45eed2`) | `perf/round-10` | Delta
+
+| `sd_k8s/build_targets_400_groups_filtered`
+| `570.43 µs` (`701.2 Kelem/s`)
+| *`23.28 µs` (`17.18 Melem/s`)*
+| *`−96.0%`* (`24.5×`)
+
+| `sender/write_relabel_v2` ^(1)^
+| `85.66 µs` (`23.39 Melem/s`)
+| *`50.02 µs` (`40.06 Melem/s`)*
+| *`−41.6%`* (`1.71×`)
+
+| `batch/rw1_2000_series_snappy`
+| `110.87 µs` (`18.04 Melem/s`)
+| *`76.88 µs` (`26.02 Melem/s`)*
+| *`−30.5%`* (`1.44×` / `+43.9%` thrpt)
+
+| `batch/protobuf_parse_mixed_metrics`
+| `70.23 µs` (`518.2 MiB/s`)
+| *`56.18 µs` (`647.7 MiB/s`)*
+| *`−19.9%`* (`1.25×` / `+24.9%` thrpt)
+
+| `sd_k8s/pod_build_200_pods`
+| `639.77 µs` (`312.6 Kelem/s`)
+| *`607.11 µs` (`329.4 Kelem/s`)*
+| *`−5.9%`* (`+6.3%` thrpt)
+
+| `sd_k8s/endpointslice_build_200_pods`
+| `1.040 ms` (`192.4 Kelem/s`)
+| `1.038 ms` (`192.7 Kelem/s`)
+| `+0.6%` (noise)
+
+| `batch/parse_1000_series`
+| `43.27 µs` (`1.478 GiB/s`)
+| `42.95 µs` (`1.489 GiB/s`)
+| `−0.7%` (noise)
+
+| `batch/parse_10000_series`
+| `460.65 µs` (`1.429 GiB/s`)
+| `461.29 µs` (`1.427 GiB/s`)
+| `−0.3%` (no change)
+
+| `batch/rw2_cilium_snappy`
+| `97.37 µs` (`20.58 Melem/s`)
+| `97.93 µs` (`20.46 Melem/s`)
+| `+1.2%` (noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `431.37 µs` (`517.6 MiB/s`)
+| `432.35 µs` (`516.4 MiB/s`)
+| `−0.8%` (no change)
+
+| `pipeline/owned_cilium_rw2_snappy` (control)
+| `1.151 ms` (`194.0 MiB/s`)
+| `1.134 ms` (`196.8 MiB/s`)
+| `−2.0%` (control)
+|===
+
+^(1)^ `sender/write_relabel_v2` compares the merge + relabel + sort + RW2
+encode baseline (`sender/write_relabel_v2_merge_baseline`) against the new
+zero-copy filter-only segment + RW2 encode path (`sender/write_relabel_v2_filter_only`).
+
+In addition to the single-job microbenchmarks above:
+
+* `DiscoveryCache` collapses *N* scrape jobs sharing a Kubernetes
+  `{role, namespaces, attach_node}` key onto *1* debounced `build()` producer
+  and passes `Arc<[TargetGroup]>` with zero cloning across `sd.rs` → `scrape.rs`.
+* `BodyBufferPool` / `PooledBodyBuf` reuses up to 16 scrape response buffers
+  (up to 2 MiB each) across concurrent scrapes, eliminating steady-state
+  large-allocation and page-fault churn while keeping idle RSS O(concurrency).
+
 == Verification
+
+All checks pass on `perf/round-10` with `unsafe_code = "forbid"` and zero
+changes to `Cargo.toml`, `Cargo.lock`, or `MODULE.bazel.lock`:
+
+* `cargo +nightly fmt --all -- --check` — clean
+* `cargo clippy --all-targets --all-features -- -D warnings` (nightly) — clean
+* `cargo +1.100.1 clippy --all-targets --all-features -- -D warnings` (Bazel CI toolchain) — clean
+* `cargo nextest run --all-targets --all-features` — all tests passing
