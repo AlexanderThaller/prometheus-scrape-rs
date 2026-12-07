@@ -146,6 +146,67 @@ File: `src/parser.rs`.
 | *`−8.05%`* (`−3.0%` / `−13.5 µs` step delta)
 |===
 
+=== 3. Pre-finalization `raw_labels` buffer recycling, exact `batch.labels` sizing & zero-temp `SortScratch::push_sorted` — *done, −2.3% extra on full RW2 pipeline (−9.8% cumulative)*
+
+Files: `src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`, `src/scrape.rs`,
+`src/pgo.rs`, `benches/benchmarks.rs`.
+
+* *Why recycled two-pass beat single-pass streaming fusion:*
+** An initial single-pass streaming prototype (`parse_batch_streaming`) that
+   interleaved line parsing with per-series relabeling and sorting regressed
+   `pipeline/batch_cilium_rw2_snappy` by `+48 µs` (`441.14 µs → 489.16 µs`) and
+   `batch/parse_1000_series` by `+6.4%`. Interleaving the parser, relabeler and
+   sorter in one loop thrashed L1i/branch predictors, broke single-caller
+   inlining of `parse_line_into_batch`, and forfeited whole-batch
+   `BatchRelabeler::prepare` visibility (`target_initially_absent` and
+   dead-rule elision).
+* *Recycled `raw_labels` buffer (`parse_batch_with_labels`):*
+** Added `SeriesBatch::with_capacity_and_labels` and `parse_batch_with_labels`
+   to both the text (`parser.rs`) and protobuf (`protobuf.rs`) batch parsers.
+   `ScrapeScratch::raw_labels` is swapped into `batch.labels` before parsing
+   and reclaimed at the end of `finalize_batch` / `rederive_markers` (and in
+   `pgo.rs` and `benches/benchmarks.rs`), eliminating per-scrape `old_labels`
+   allocation and deallocation across both protocols while preserving the tight
+   two-pass hot loops and whole-batch relabeler optimizations.
+* *Steady-state `last_final_labels` capacity hint:*
+** `finalize_batch` previously reserved `old_labels.len() + series * (target + external)`,
+   which under-allocated whenever `metric_relabel_configs` added labels (such as
+   `host` in the Cilium relabel chain) and forced a mid-loop `batch.labels`
+   reallocation and copy on every scrape. Tracking `ScrapeScratch::last_final_labels`
+   sizes `batch.labels` in one allocation in steady state.
+* *Zero-temp `SortScratch::push_sorted`:*
+** Replaced the 192-byte stack `tmp = [LabelRef::default(); 24]` zero-init +
+   gather + `extend_from_slice` with a direct
+   `dst.extend(schema.perm[..len].iter().map(|&idx| src[idx as usize]))`
+   straight into `batch.labels`.
+
+==== Measurements
+
+*Criterion comparison vs `round9-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round9-base` | After #2 | After #3 | Cumulative vs `round9-base`
+
+| `batch/parse_1000_series`
+| `44.12 µs` (`1.449 GiB/s`)
+| `44.30 µs` (`1.443 GiB/s`)
+| `43.67 µs` (`1.464 GiB/s`)
+| `−1.12%` (noise)
+
+| `pipeline/owned_cilium_rw2_snappy` (control)
+| `1.146 ms` (`194.8 MiB/s`)
+| —
+| `1.137 ms` (`196.4 MiB/s`)
+| `−0.78%` (noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs` (`467.3 MiB/s`)
+| `441.14 µs` (`506.1 MiB/s`)
+| *`430.94 µs` (`518.1 MiB/s`)*
+| *`−9.8%`* (`−2.3%` / `−10.2 µs` step delta)
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.

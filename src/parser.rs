@@ -123,6 +123,7 @@ pub fn parse_batch(
 /// Internal entry point reusing `interner` across scrapes and skipping
 /// staleness identity hashing when staleness tracking is disabled.
 #[doc(hidden)]
+#[inline]
 pub fn parse_batch_with_options(
     body: &str,
     default_timestamp_ms: i64,
@@ -130,12 +131,36 @@ pub fn parse_batch_with_options(
     compute_identity_hash: bool,
     interner: &mut StringInterner,
 ) -> Result<SeriesBatch, ParseError> {
+    parse_batch_with_labels(
+        body,
+        default_timestamp_ms,
+        honor_timestamps,
+        compute_identity_hash,
+        interner,
+        Vec::new(),
+    )
+}
+
+/// Like [`parse_batch_with_options`], but reuses a caller-supplied
+/// `labels_buf` allocation as `batch.labels` so steady-state scrapes recycle
+/// the pre-finalization label buffer instead of allocating and freeing it per
+/// scrape.
+#[doc(hidden)]
+pub fn parse_batch_with_labels(
+    body: &str,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+    compute_identity_hash: bool,
+    interner: &mut StringInterner,
+    labels_buf: Vec<LabelRef>,
+) -> Result<SeriesBatch, ParseError> {
     let bytes = body.as_bytes();
     let estimate = (bytes.len() / 96).saturating_add(1).min(1 << 16);
-    let mut batch = SeriesBatch::with_capacity(
+    let mut batch = SeriesBatch::with_capacity_and_labels(
         estimate,
         estimate.saturating_mul(6),
         (bytes.len() / 4).clamp(4096, 1 << 20),
+        labels_buf,
     );
     interner.clear();
     let metric_name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);

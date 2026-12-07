@@ -498,8 +498,10 @@ struct BenchBatchScratch {
     interner: StringInterner,
     relabeler: relabel::BatchRelabeler,
     sort_scratch: SortScratch,
+    raw_labels: Vec<LabelRef>,
     line_labels: Vec<LabelRef>,
     target_refs: Vec<LabelRef>,
+    last_final_labels: usize,
 }
 
 fn run_batch_cilium_relabel(
@@ -508,9 +510,16 @@ fn run_batch_cilium_relabel(
     configs: &[RelabelConfig],
     s: &mut BenchBatchScratch,
 ) -> SeriesBatch {
-    let mut batch =
-        parser::parse_batch_with_options(body, 1_700_000_000_000, true, true, &mut s.interner)
-            .expect("parses");
+    let raw_labels = std::mem::take(&mut s.raw_labels);
+    let mut batch = parser::parse_batch_with_labels(
+        body,
+        1_700_000_000_000,
+        true,
+        true,
+        &mut s.interner,
+        raw_labels,
+    )
+    .expect("parses");
     s.target_refs.clear();
     s.target_refs
         .extend(target_labels.iter().map(|label| LabelRef {
@@ -518,10 +527,10 @@ fn run_batch_cilium_relabel(
             value: s.interner.intern(&mut batch.arena, &label.value),
         }));
     s.relabeler.prepare(configs, &batch.arena, &s.interner);
-    let old_labels = std::mem::take(&mut batch.labels);
-    batch
-        .labels
-        .reserve(old_labels.len() + batch.series.len() * target_labels.len());
+    let mut old_labels = std::mem::take(&mut batch.labels);
+    batch.labels.reserve(
+        (old_labels.len() + batch.series.len() * target_labels.len()).max(s.last_final_labels),
+    );
     s.sort_scratch.reset();
     let mut write_idx = 0usize;
     let total = batch.series.len();
@@ -557,6 +566,9 @@ fn run_batch_cilium_relabel(
         write_idx += 1;
     }
     batch.series.truncate(write_idx);
+    s.last_final_labels = batch.labels.len();
+    old_labels.clear();
+    s.raw_labels = old_labels;
     batch
 }
 

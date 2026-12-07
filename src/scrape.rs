@@ -469,6 +469,10 @@ struct ScrapeBody {
 #[derive(Default)]
 struct ScrapeScratch {
     interner: StringInterner,
+    /// Recycled pre-finalization label buffer swapped into `batch.labels` for
+    /// parsing and reclaimed in `finalize_batch`, avoiding per-scrape
+    /// `old_labels` alloc/free churn.
+    raw_labels: Vec<LabelRef>,
     line_labels: Vec<LabelRef>,
     target_refs: Vec<LabelRef>,
     external_refs: Vec<LabelRef>,
@@ -480,6 +484,10 @@ struct ScrapeScratch {
     /// `read_body`'s initial allocation on gzipped/chunked responses (no
     /// `Content-Length`) without retaining the body buffer while sleeping.
     last_body_len: usize,
+    /// Final label count of the previous finalized batch; sizes the next
+    /// scrape's `batch.labels` in one allocation even when metric relabeling
+    /// adds labels.
+    last_final_labels: usize,
 }
 
 /// Parse a scrape body into a flat [`SeriesBatch`]. Shared by live scrapes
@@ -494,6 +502,7 @@ fn parse_body(
     format: BodyFormat,
     default_timestamp_ms: i64,
     interner: &mut StringInterner,
+    labels_buf: Vec<LabelRef>,
 ) -> Result<SeriesBatch, String> {
     match format {
         BodyFormat::Text => {
@@ -502,21 +511,23 @@ fn parse_body(
             // anyway becomes a scrape error, not mojibake.
             let text = std::str::from_utf8(body)
                 .map_err(|err| format!("scrape body is not valid UTF-8: {err}"))?;
-            crate::parser::parse_batch_with_options(
+            crate::parser::parse_batch_with_labels(
                 text,
                 default_timestamp_ms,
                 target.honor_timestamps,
                 target.track_staleness,
                 interner,
+                labels_buf,
             )
             .map_err(|err| format!("scrape body failed to parse: {err}"))
         }
-        BodyFormat::Protobuf => crate::protobuf::parse_batch_with_options(
+        BodyFormat::Protobuf => crate::protobuf::parse_batch_with_labels(
             body,
             default_timestamp_ms,
             target.protobuf,
             target.track_staleness,
             interner,
+            labels_buf,
         )
         .map_err(|err| format!("protobuf scrape body failed to parse: {err}")),
     }
@@ -837,12 +848,14 @@ impl SeriesTracker {
             scratch.interner.clear();
             return SeriesBatch::default();
         };
+        let raw_labels = std::mem::take(&mut scratch.raw_labels);
         let mut parsed = match parse_body(
             target,
             &body,
             retained.format,
             retained.start_ms,
             &mut scratch.interner,
+            raw_labels,
         ) {
             Ok(batch) => batch,
             Err(err) => {
@@ -863,7 +876,7 @@ impl SeriesTracker {
                 &scratch.interner,
             );
         }
-        let old_labels = std::mem::take(&mut parsed.labels);
+        let mut old_labels = std::mem::take(&mut parsed.labels);
         let old_series = std::mem::take(&mut parsed.series);
         parsed.histograms.clear();
         parsed.series.reserve(vanished.len());
@@ -912,6 +925,8 @@ impl SeriesTracker {
                 identity_hash: 0,
             });
         }
+        old_labels.clear();
+        scratch.raw_labels = old_labels;
         parsed
     }
 
@@ -975,12 +990,14 @@ async fn scrape_once(
     match result {
         Ok(body) => {
             scratch.last_body_len = body.bytes.len();
+            let raw_labels = std::mem::take(&mut scratch.raw_labels);
             match parse_body(
                 target,
                 &body.bytes,
                 body.format,
                 start_ms,
                 &mut scratch.interner,
+                raw_labels,
             ) {
                 Ok(mut parsed) => {
                     scraped = parsed.len();
@@ -988,6 +1005,8 @@ async fn scrape_once(
                         .samples_scraped_total
                         .add(scraped as u64);
                     if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
+                        parsed.labels.clear();
+                        scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
                         error = Some(format!(
                             "sample_limit exceeded ({scraped} > {}); scrape discarded",
@@ -1200,11 +1219,11 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
             &scratch.interner,
         );
     }
-    let old_labels = std::mem::take(&mut batch.labels);
+    let mut old_labels = std::mem::take(&mut batch.labels);
     let extra_per_series = target.labels.len() + target.external_labels.len();
-    batch
-        .labels
-        .reserve(old_labels.len() + batch.series.len() * extra_per_series);
+    let reserve_labels =
+        (old_labels.len() + batch.series.len() * extra_per_series).max(scratch.last_final_labels);
+    batch.labels.reserve(reserve_labels);
     scratch.sort.reset();
 
     let mut write_idx = 0usize;
@@ -1241,6 +1260,9 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         write_idx += 1;
     }
     batch.series.truncate(write_idx);
+    scratch.last_final_labels = batch.labels.len();
+    old_labels.clear();
+    scratch.raw_labels = old_labels;
 }
 
 /// The deterministic per-series pipeline: merge target labels, apply metric
@@ -1884,6 +1906,7 @@ relabel_configs:
             body.format,
             start_ms,
             &mut scratch.interner,
+            Vec::new(),
         )
         .expect("body parses");
         finalize_batch(&mut parsed, target, &mut scratch);
