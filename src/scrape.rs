@@ -103,6 +103,9 @@ pub fn spawn_jobs(
         .collect()
 }
 
+const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
+    reqwest::header::HeaderName::from_static("x-prometheus-scrape-timeout-seconds");
+
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
@@ -111,25 +114,49 @@ async fn run_job(
     mut shutdown: watch::Receiver<bool>,
     track_staleness: bool,
 ) {
-    let client = match crate::auth::build_client(job.timeout(&global), &job.tls_config) {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
-            return;
-        }
-    };
     let credentials = match Credentials::resolve(
         job.basic_auth.as_ref(),
         job.authorization.as_ref(),
         job.bearer_token.as_deref(),
         job.bearer_token_file.as_deref(),
     ) {
-        Ok(credentials) => Arc::new(credentials),
+        Ok(credentials) => credentials,
         Err(err) => {
             warn!(job = job.job_name, %err, "cannot resolve credentials; job disabled");
             return;
         }
     };
+    let timeout = job.timeout(&global);
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
+        Ok(accept) => {
+            default_headers.insert(reqwest::header::ACCEPT, accept);
+        }
+        Err(err) => {
+            warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
+            return;
+        }
+    }
+    match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
+        Ok(timeout_header) => {
+            default_headers.insert(HEADER_SCRAPE_TIMEOUT, timeout_header);
+        }
+        Err(err) => {
+            warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
+            return;
+        }
+    }
+    if let Some(auth) = credentials.header_value() {
+        default_headers.insert(reqwest::header::AUTHORIZATION, auth.clone());
+    }
+    let client =
+        match crate::auth::build_client_with_headers(timeout, &job.tls_config, default_headers) {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
+                return;
+            }
+        };
 
     let (mut groups_rx, _sd_tasks) = crate::sd::watch(&job);
     // Running scrape loops keyed by target identity. On discovery change,
@@ -163,7 +190,6 @@ async fn run_job(
                 let handle = tokio::spawn(scrape_loop(
                     Arc::new(target),
                     client.clone(),
-                    Arc::clone(&credentials),
                     remote_write.clone(),
                     shutdown.clone(),
                     removed_rx,
@@ -215,6 +241,10 @@ const MAX_PREALLOCATED_BODY: u64 = 8 * 1024 * 1024;
 struct Target {
     url: String,
     params: Vec<(String, String)>,
+    /// Pre-parsed request URL with `params` already query-encoded so scrapes
+    /// skip per-request URL parsing and query serialization; `None` if `url`
+    /// is malformed (surfaced on scrape).
+    request_url: Option<reqwest::Url>,
     /// Sorted, `__`-prefixed labels stripped, includes `job` and `instance`.
     labels: Vec<Label>,
     /// Pre-merged, sorted `labels` + `external_labels` used for the synthetic
@@ -223,17 +253,12 @@ struct Target {
     /// Index in `report_labels` where `__name__` belongs to stay sorted.
     report_name_pos: usize,
     interval: Duration,
-    timeout: Duration,
-    /// Pre-formatted `X-Prometheus-Scrape-Timeout-Seconds` header value.
-    timeout_header: String,
     honor_labels: bool,
     honor_timestamps: bool,
     sample_limit: u64,
     /// Maximum decoded response body accepted from the target, in bytes.
     /// `0` disables the limit.
     body_size_limit: u64,
-    /// `Accept` header offering the job's `scrape_protocols`.
-    accept: String,
     /// Conversion settings for protobuf bodies (native histograms).
     protobuf: crate::protobuf::Options,
     /// Keep per-series state so vanished series get staleness markers.
@@ -268,7 +293,6 @@ fn build_targets(
     track_staleness: bool,
 ) -> Vec<Target> {
     let mut targets = Vec::new();
-    let accept = accept_header(&job.protocols(global));
     let protobuf = crate::protobuf::Options {
         honor_timestamps: job.honor_timestamps,
         native_histograms: job.native_histograms(global),
@@ -325,22 +349,28 @@ fn build_targets(
 
             let (report_labels, report_name_pos) =
                 build_report_labels(&labels, external_labels.as_ref());
-            let timeout = job.timeout(global);
+            let url = format!("{scheme}://{address}{path}");
+            let request_url = reqwest::Url::parse(&url).ok().map(|mut parsed| {
+                if !params.is_empty() {
+                    parsed
+                        .query_pairs_mut()
+                        .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                }
+                parsed
+            });
 
             targets.push(Target {
-                url: format!("{scheme}://{address}{path}"),
+                url,
                 params,
+                request_url,
                 labels,
                 report_labels,
                 report_name_pos,
                 interval: job.interval(global),
-                timeout,
-                timeout_header: format!("{}", timeout.as_secs_f64()),
                 honor_labels: job.honor_labels,
                 honor_timestamps: job.honor_timestamps,
                 sample_limit: job.sample_limit,
                 body_size_limit: job.body_size_limit.as_bytes(),
-                accept: accept.clone(),
                 protobuf,
                 track_staleness,
                 metric_relabel_configs: job.metric_relabel_configs.clone(),
@@ -429,7 +459,7 @@ impl BodyFormat {
 /// A fetched scrape body and the format it is in.
 #[derive(Debug, Clone)]
 struct ScrapeBody {
-    bytes: bytes::Bytes,
+    bytes: Vec<u8>,
     format: BodyFormat,
 }
 
@@ -446,6 +476,10 @@ struct ScrapeScratch {
     sort: SortScratch,
     exported_buf: String,
     remap: Vec<u32>,
+    /// Decoded byte length of the previous successful scrape body; seeds
+    /// `read_body`'s initial allocation on gzipped/chunked responses (no
+    /// `Content-Length`) without retaining the body buffer while sleeping.
+    last_body_len: usize,
 }
 
 /// Parse a scrape body into a flat [`SeriesBatch`]. Shared by live scrapes
@@ -491,7 +525,6 @@ fn parse_body(
 async fn scrape_loop(
     target: Arc<Target>,
     client: reqwest::Client,
-    credentials: Arc<Credentials>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
@@ -543,7 +576,7 @@ async fn scrape_loop(
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &credentials, &mut scratch).await;
+        let outcome = scrape_once(&target, &client, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -655,13 +688,12 @@ impl Default for SeriesTracker {
 }
 
 struct RetainedScrape {
-    /// Snappy-compressed exposition body. Measured ~7x smaller than the
-    /// raw text on the pgo-corpus bodies at ~2.2 GB/s compression (~23 µs
-    /// per 50 KiB scrape); decompressed only on vanish events. snappy beat
-    /// lz4 on compression speed at near-equal ratio and needs no new
-    /// dependency; zstd's better ratio (11.5x) was not worth a C dependency
-    /// in the static musl build.
-    compressed: Vec<u8>,
+    /// Snappy-compressed exposition body, exact-sized (`Box<[u8]>`) rather
+    /// than `compress_vec`'s over-allocated `Vec<u8>` (which retained ~1.17×
+    /// the uncompressed capacity). Measured ~7x smaller than the raw text on
+    /// the pgo-corpus bodies at ~2.2 GB/s compression (~23 µs per 50 KiB
+    /// scrape); decompressed only on vanish events.
+    compressed: Box<[u8]>,
     format: BodyFormat,
     start_ms: i64,
 }
@@ -727,9 +759,14 @@ impl SeriesTracker {
             None => self.retained = None,
             Some(body) => {
                 if self.retained.is_none() || !unchanged {
-                    self.retained = match self.encoder.compress_vec(&body.bytes) {
+                    let mut tmp = Vec::new();
+                    self.retained = match crate::remote_write::compress_snappy(
+                        &mut self.encoder,
+                        &body.bytes,
+                        &mut tmp,
+                    ) {
                         Ok(compressed) => Some(RetainedScrape {
-                            compressed,
+                            compressed: Box::from(compressed),
                             format: body.format,
                             start_ms,
                         }),
@@ -817,7 +854,8 @@ impl SeriesTracker {
                 return SeriesBatch::default();
             }
         };
-        intern_target_and_external_labels(target, &mut parsed.arena, scratch);
+        let (target_conflict_free, external_conflict_free) =
+            intern_target_and_external_labels(target, &mut parsed.arena, scratch);
         if !target.metric_relabel_configs.is_empty() {
             scratch.relabel.prepare(
                 &target.metric_relabel_configs,
@@ -829,6 +867,7 @@ impl SeriesTracker {
         let old_series = std::mem::take(&mut parsed.series);
         parsed.histograms.clear();
         parsed.series.reserve(vanished.len());
+        scratch.sort.reset();
 
         let mut consumed = vec![false; vanished.len()];
         for entry in old_series {
@@ -846,21 +885,33 @@ impl SeriesTracker {
             }
             let start = entry.label_start as usize;
             let raw = &old_labels[start..start + entry.label_len as usize];
-            if !finalize_one_series_labels(raw, target, &mut parsed.arena, scratch) {
+            if !finalize_one_series_labels(
+                raw,
+                target,
+                target_conflict_free,
+                external_conflict_free,
+                &mut parsed.arena,
+                scratch,
+            ) {
                 continue;
             }
             consumed[index] = true;
-            parsed.push_series(
-                &scratch.line_labels,
-                Sample {
+            let label_start = u32::try_from(parsed.labels.len()).unwrap_or(u32::MAX);
+            let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
+            scratch
+                .sort
+                .push_sorted(&parsed.arena, &scratch.line_labels, &mut parsed.labels);
+            parsed.series.push(SeriesEntry {
+                label_start,
+                label_len,
+                histogram_idx: 0,
+                sample: Sample {
                     value: crate::model::stale_nan(),
                     timestamp,
                 },
-                0,
-                None,
-            );
+                identity_hash: 0,
+            });
         }
-        parsed.sort_all_labels(&mut scratch.sort);
         parsed
     }
 
@@ -907,12 +958,11 @@ struct ScrapeOutcome {
 async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
-    credentials: &Credentials,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, credentials).await;
+    let result = fetch(target, client, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -923,39 +973,42 @@ async fn scrape_once(
     let mut batch = SeriesBatch::default();
 
     match result {
-        Ok(body) => match parse_body(
-            target,
-            &body.bytes,
-            body.format,
-            start_ms,
-            &mut scratch.interner,
-        ) {
-            Ok(mut parsed) => {
-                scraped = parsed.len();
-                crate::telemetry::METRICS
-                    .samples_scraped_total
-                    .add(scraped as u64);
-                if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
-                    scratch.interner.clear();
-                    error = Some(format!(
-                        "sample_limit exceeded ({scraped} > {}); scrape discarded",
-                        target.sample_limit
-                    ));
-                } else {
-                    up = 1.0;
-                    finalize_batch(&mut parsed, target, scratch);
-                    kept = parsed.len();
-                    batch = parsed;
-                    if target.track_staleness {
-                        retained_body = Some(body);
+        Ok(body) => {
+            scratch.last_body_len = body.bytes.len();
+            match parse_body(
+                target,
+                &body.bytes,
+                body.format,
+                start_ms,
+                &mut scratch.interner,
+            ) {
+                Ok(mut parsed) => {
+                    scraped = parsed.len();
+                    crate::telemetry::METRICS
+                        .samples_scraped_total
+                        .add(scraped as u64);
+                    if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
+                        scratch.interner.clear();
+                        error = Some(format!(
+                            "sample_limit exceeded ({scraped} > {}); scrape discarded",
+                            target.sample_limit
+                        ));
+                    } else {
+                        up = 1.0;
+                        finalize_batch(&mut parsed, target, scratch);
+                        kept = parsed.len();
+                        batch = parsed;
+                        if target.track_staleness {
+                            retained_body = Some(body);
+                        }
                     }
                 }
+                Err(message) => {
+                    scratch.interner.clear();
+                    error = Some(message);
+                }
             }
-            Err(message) => {
-                scratch.interner.clear();
-                error = Some(message);
-            }
-        },
+        }
         Err(err) => {
             scratch.interner.clear();
             error = Some(format!("{err:#}"));
@@ -1017,20 +1070,18 @@ fn append_report_series(
 async fn fetch(
     target: &Target,
     client: &reqwest::Client,
-    credentials: &Credentials,
+    last_body_len: usize,
 ) -> anyhow::Result<ScrapeBody> {
-    let mut builder = client
-        .get(&target.url)
-        .header(reqwest::header::ACCEPT, &target.accept)
-        .header(
-            "X-Prometheus-Scrape-Timeout-Seconds",
-            &target.timeout_header,
-        )
-        .timeout(target.timeout);
-    if !target.params.is_empty() {
-        builder = builder.query(&target.params);
-    }
-    let mut response = credentials.apply(builder).send().await?;
+    let builder = if let Some(url) = &target.request_url {
+        client.get(url.clone())
+    } else {
+        let mut builder = client.get(&target.url);
+        if !target.params.is_empty() {
+            builder = builder.query(&target.params);
+        }
+        builder
+    };
+    let mut response = builder.send().await?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("server returned HTTP {status}");
@@ -1041,7 +1092,7 @@ async fn fetch(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     )?;
-    let bytes = read_body(&mut response, target.body_size_limit).await?;
+    let bytes = read_body(&mut response, target.body_size_limit, last_body_len).await?;
     Ok(ScrapeBody { bytes, format })
 }
 
@@ -1052,7 +1103,16 @@ async fn fetch(
 /// announced `Content-Length` covers neither chunked nor gzipped responses, so
 /// only a running count of the decoded bytes bounds what a hostile or broken
 /// target can make the agent allocate.
-async fn read_body(response: &mut reqwest::Response, limit: u64) -> anyhow::Result<bytes::Bytes> {
+///
+/// When `Content-Length` is absent (every gzipped/chunked response),
+/// `last_body_len` (+ 6.25% headroom) sizes the initial `Vec<u8>` to the
+/// target's steady-state body size in one allocation — avoiding 64 KiB →
+/// 128 KiB → … doubling reallocations while freeing the buffer between scrapes.
+async fn read_body(
+    response: &mut reqwest::Response,
+    limit: u64,
+    last_body_len: usize,
+) -> anyhow::Result<Vec<u8>> {
     let announced = response.content_length();
     if limit > 0
         && let Some(length) = announced
@@ -1061,54 +1121,78 @@ async fn read_body(response: &mut reqwest::Response, limit: u64) -> anyhow::Resu
         anyhow::bail!("response body is {length} bytes, over body_size_limit of {limit}");
     }
 
-    // Size to what the target announced (bounded by the limit, since the
-    // announcement is unverified); gzipped responses announce nothing, so
-    // those grow from a modest start.
+    let hint = if last_body_len > 0 {
+        (last_body_len as u64).saturating_add((last_body_len as u64) / 16)
+    } else {
+        DEFAULT_BODY_CAPACITY
+    };
     let capacity = announced
-        .unwrap_or(DEFAULT_BODY_CAPACITY)
+        .unwrap_or(hint)
         .min(if limit == 0 { u64::MAX } else { limit })
         .min(MAX_PREALLOCATED_BODY);
-    let mut body = bytes::BytesMut::with_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+    let mut body = Vec::with_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
         if limit > 0 && body.len() as u64 + chunk.len() as u64 > limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body.freeze())
+    Ok(body)
 }
 
 /// Pre-intern `target.labels` and `target.external_labels` once per scrape into
 /// `arena` via `scratch.interner`, so per-series merging and external-label
 /// attachment reduce to `u32` symbol comparisons.
+///
+/// Returns `(target_conflict_free, external_conflict_free)`:
+/// * `target_conflict_free` is `true` when none of `target.labels`'s names
+///   existed in `arena` before interning (proving no scraped series in the
+///   batch can conflict with any target label, so merging is a bulk slice
+///   append with zero linear scans).
+/// * `external_conflict_free` is `true` when `metric_relabel_configs` is empty
+///   and none of `target.external_labels`'s names existed in `arena` before
+///   interning (so external labels also bulk-append with zero scans).
 fn intern_target_and_external_labels(
     target: &Target,
     arena: &mut StringArena,
     scratch: &mut ScrapeScratch,
-) {
+) -> (bool, bool) {
+    let pre_target_syms = arena.len();
+    let mut target_conflict_free = true;
     scratch.target_refs.clear();
-    scratch
-        .target_refs
-        .extend(target.labels.iter().map(|label| LabelRef {
-            name: scratch.interner.intern(arena, &label.name),
-            value: scratch.interner.intern(arena, &label.value),
-        }));
+    for label in &target.labels {
+        let name = scratch.interner.intern(arena, &label.name);
+        if (name as usize) < pre_target_syms {
+            target_conflict_free = false;
+        }
+        let value = scratch.interner.intern(arena, &label.value);
+        scratch.target_refs.push(LabelRef { name, value });
+    }
+
+    let pre_external_syms = arena.len();
+    let mut external_conflict_free = target.metric_relabel_configs.is_empty();
     scratch.external_refs.clear();
-    scratch
-        .external_refs
-        .extend(target.external_labels.iter().map(|label| LabelRef {
-            name: scratch.interner.intern(arena, &label.name),
-            value: scratch.interner.intern(arena, &label.value),
-        }));
+    for label in target.external_labels.iter() {
+        let name = scratch.interner.intern(arena, &label.name);
+        if (name as usize) < pre_external_syms {
+            external_conflict_free = false;
+        }
+        let value = scratch.interner.intern(arena, &label.value);
+        scratch.external_refs.push(LabelRef { name, value });
+    }
+    (target_conflict_free, external_conflict_free)
 }
 
 /// Finalize every series in `batch` in place: merge target labels, apply
-/// metric relabeling, attach external labels, and sort label sets.
+/// metric relabeling, attach external labels, and emit sorted label sets in a
+/// single pass (compacting `batch.series` in place and fusing sorting via
+/// [`SortScratch::push_sorted`]).
 ///
 /// Requires `scratch.interner` to be synchronized with `batch.arena` (as left
 /// by [`parse_body`]); leaves it synchronized on return.
 fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut ScrapeScratch) {
-    intern_target_and_external_labels(target, &mut batch.arena, scratch);
+    let (target_conflict_free, external_conflict_free) =
+        intern_target_and_external_labels(target, &mut batch.arena, scratch);
     if !target.metric_relabel_configs.is_empty() {
         scratch.relabel.prepare(
             &target.metric_relabel_configs,
@@ -1117,36 +1201,50 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         );
     }
     let old_labels = std::mem::take(&mut batch.labels);
-    let old_series = std::mem::take(&mut batch.series);
     let extra_per_series = target.labels.len() + target.external_labels.len();
     batch
         .labels
-        .reserve(old_labels.len() + old_series.len() * extra_per_series);
-    batch.series.reserve(old_series.len() + 5);
+        .reserve(old_labels.len() + batch.series.len() * extra_per_series);
+    scratch.sort.reset();
 
-    for entry in old_series {
+    let mut write_idx = 0usize;
+    let total = batch.series.len();
+    for read_idx in 0..total {
+        let entry = &batch.series[read_idx];
         let start = entry.label_start as usize;
         let raw = &old_labels[start..start + entry.label_len as usize];
-        if !finalize_one_series_labels(raw, target, &mut batch.arena, scratch) {
+        let histogram_idx = entry.histogram_idx;
+        let sample = entry.sample.clone();
+        let identity_hash = entry.identity_hash;
+        if !finalize_one_series_labels(
+            raw,
+            target,
+            target_conflict_free,
+            external_conflict_free,
+            &mut batch.arena,
+            scratch,
+        ) {
             continue;
         }
         let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
-        batch.labels.extend_from_slice(&scratch.line_labels);
-        batch.series.push(SeriesEntry {
+        scratch
+            .sort
+            .push_sorted(&batch.arena, &scratch.line_labels, &mut batch.labels);
+        batch.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
-            histogram_idx: entry.histogram_idx,
-            sample: entry.sample,
-            identity_hash: entry.identity_hash,
-        });
+            histogram_idx,
+            sample,
+            identity_hash,
+        };
+        write_idx += 1;
     }
-    batch.sort_all_labels(&mut scratch.sort);
+    batch.series.truncate(write_idx);
 }
 
 /// The deterministic per-series pipeline: merge target labels, apply metric
-/// relabeling, attach external labels. Sorting runs once across the whole batch
-/// via [`SeriesBatch::sort_all_labels`].
+/// relabeling, attach external labels.
 ///
 /// The staleness identity is *not* derived here: the parser hashes the raw
 /// exposition bytes while the line is in cache (re-hashing the finalized
@@ -1158,6 +1256,8 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
 fn finalize_one_series_labels(
     raw: &[LabelRef],
     target: &Target,
+    target_conflict_free: bool,
+    external_conflict_free: bool,
     arena: &mut StringArena,
     scratch: &mut ScrapeScratch,
 ) -> bool {
@@ -1166,15 +1266,19 @@ fn finalize_one_series_labels(
         .line_labels
         .reserve(raw.len() + target.labels.len() + target.external_labels.len());
     scratch.line_labels.extend_from_slice(raw);
-    merge_target_label_refs(
-        &mut scratch.line_labels,
-        &scratch.target_refs,
-        &target.labels,
-        target.honor_labels,
-        arena,
-        &mut scratch.interner,
-        &mut scratch.exported_buf,
-    );
+    if target_conflict_free {
+        scratch.line_labels.extend_from_slice(&scratch.target_refs);
+    } else {
+        merge_target_label_refs(
+            &mut scratch.line_labels,
+            &scratch.target_refs,
+            &target.labels,
+            target.honor_labels,
+            arena,
+            &mut scratch.interner,
+            &mut scratch.exported_buf,
+        );
+    }
     if target.metric_relabel_configs.is_empty() {
         scratch.line_labels.retain(|label| label.value != 0);
     } else if !scratch.relabel.process(
@@ -1185,13 +1289,19 @@ fn finalize_one_series_labels(
     ) {
         return false;
     }
-    let pre_external_len = scratch.line_labels.len();
-    for &external in &scratch.external_refs {
-        if !scratch.line_labels[..pre_external_len]
-            .iter()
-            .any(|label| label.name == external.name)
-        {
-            scratch.line_labels.push(external);
+    if external_conflict_free {
+        scratch
+            .line_labels
+            .extend_from_slice(&scratch.external_refs);
+    } else {
+        let pre_external_len = scratch.line_labels.len();
+        for &external in &scratch.external_refs {
+            if !scratch.line_labels[..pre_external_len]
+                .iter()
+                .any(|label| label.name == external.name)
+            {
+                scratch.line_labels.push(external);
+            }
         }
     }
     true
@@ -1375,6 +1485,26 @@ mod tests {
     }
 
     #[test]
+    fn finalize_batch_handles_both_conflict_free_and_conflicting_scrapes() {
+        let target = test_target();
+        let clean = simulate_scrape(&target, "m{z=\"1\",a=\"2\"} 1\n", 1_000).to_timeseries();
+        assert_eq!(clean.len(), 1);
+        assert!(clean[0].labels.windows(2).all(|w| w[0].name < w[1].name));
+        assert_eq!(get_label(&clean[0].labels, "job"), "test");
+        assert_eq!(get_label(&clean[0].labels, "origin"), "tracker-test");
+
+        // Scraped label `job` conflicts with target label `job` -> triggers
+        // slow path.
+        let conflict =
+            simulate_scrape(&target, "m{job=\"scraped\",z=\"1\"} 1\n", 1_000).to_timeseries();
+        assert_eq!(conflict.len(), 1);
+        assert!(conflict[0].labels.windows(2).all(|w| w[0].name < w[1].name));
+        assert_eq!(get_label(&conflict[0].labels, "job"), "test");
+        assert_eq!(get_label(&conflict[0].labels, "exported_job"), "scraped");
+        assert_eq!(get_label(&conflict[0].labels, "origin"), "tracker-test");
+    }
+
+    #[test]
     fn hash_bytes_is_deterministic() {
         // The hash is process-internal: only self-consistency matters,
         // there is no external reference vector to pin.
@@ -1390,17 +1520,15 @@ mod tests {
         Target {
             url: "http://t:1/metrics".to_owned(),
             params: Vec::new(),
+            request_url: reqwest::Url::parse("http://t:1/metrics").ok(),
             labels,
             report_labels,
             report_name_pos,
             interval: Duration::from_secs(1),
-            timeout: Duration::from_secs(1),
-            timeout_header: "1".to_owned(),
             honor_labels: false,
             honor_timestamps: true,
             sample_limit: 0,
             body_size_limit: 0,
-            accept: accept_header(&[ScrapeProtocol::PrometheusText0_0_4]),
             protobuf: crate::protobuf::Options {
                 honor_timestamps: true,
                 native_histograms: true,
@@ -1415,7 +1543,7 @@ mod tests {
     /// A scrape body as the tracker receives it from `fetch`.
     fn retained(body: &str) -> ScrapeBody {
         ScrapeBody {
-            bytes: bytes::Bytes::copy_from_slice(body.as_bytes()),
+            bytes: body.as_bytes().to_vec(),
             format: BodyFormat::Text,
         }
     }
@@ -1626,6 +1754,10 @@ relabel_configs:
         let target = &targets[0];
         assert_eq!(target.url, "http://a:8080/custom");
         assert_eq!(
+            target.request_url.as_ref().map(reqwest::Url::as_str),
+            Some("http://a:8080/custom?module=http_2xx")
+        );
+        assert_eq!(
             target.params,
             vec![("module".to_owned(), "http_2xx".to_owned())]
         );
@@ -1739,7 +1871,7 @@ relabel_configs:
                 .expect("Vec grows as needed");
         }
         ScrapeBody {
-            bytes: bytes.into(),
+            bytes,
             format: BodyFormat::Protobuf,
         }
     }

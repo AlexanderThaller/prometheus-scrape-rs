@@ -33,11 +33,25 @@ pub fn ensure_crypto_provider() {
 /// libc `getaddrinfo` threadpool — reqwest enables it by default when the
 /// `hickory-dns` feature is on.
 pub fn build_client(timeout: Duration, tls: &TlsConfig) -> anyhow::Result<reqwest::Client> {
+    build_client_with_headers(timeout, tls, reqwest::header::HeaderMap::new())
+}
+
+/// Build an HTTP client honoring the given TLS settings and attaching
+/// `default_headers` to every request made through it (avoiding per-request
+/// header parsing and map insertion).
+pub fn build_client_with_headers(
+    timeout: Duration,
+    tls: &TlsConfig,
+    default_headers: reqwest::header::HeaderMap,
+) -> anyhow::Result<reqwest::Client> {
     ensure_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(concat!("prometheus-scrape-rs/", env!("CARGO_PKG_VERSION")))
         .gzip(true);
+    if !default_headers.is_empty() {
+        builder = builder.default_headers(default_headers);
+    }
 
     if tls.insecure_skip_verify {
         builder = builder.danger_accept_invalid_certs(true);
@@ -58,21 +72,16 @@ pub fn build_client(timeout: Duration, tls: &TlsConfig) -> anyhow::Result<reqwes
     builder.build().context("building HTTP client")
 }
 
-/// Pre-resolved request credentials.
+/// Pre-resolved request credentials, stored as a validated, sensitive
+/// `Authorization` [`reqwest::header::HeaderValue`] so per-request application
+/// does no Base64 encoding or header parsing.
 ///
 /// Credential files are read once at startup, matching how often Prometheus
 /// effectively re-reads them per scrape; hot-reload of credential files is not
 /// supported.
 #[derive(Debug, Clone, Default)]
-pub enum Credentials {
-    #[default]
-    None,
-    Basic {
-        username: String,
-        password: String,
-    },
-    /// Pre-formatted `Authorization` header value, e.g. `Bearer <token>`.
-    Header(String),
+pub struct Credentials {
+    authorization: Option<reqwest::header::HeaderValue>,
 }
 
 impl Credentials {
@@ -82,7 +91,7 @@ impl Credentials {
         bearer_token: Option<&str>,
         bearer_token_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        if let Some(basic) = basic_auth {
+        let raw = if let Some(basic) = basic_auth {
             let password = match (&basic.password, &basic.password_file) {
                 (Some(password), None) => password.clone(),
                 (None, Some(file)) => read_secret_file(file)?,
@@ -91,12 +100,8 @@ impl Credentials {
                     anyhow::bail!("basic_auth: password and password_file are mutually exclusive")
                 }
             };
-            return Ok(Self::Basic {
-                username: basic.username.clone(),
-                password,
-            });
-        }
-        if let Some(authorization) = authorization {
+            Some(basic_auth_header(&basic.username, &password))
+        } else if let Some(authorization) = authorization {
             let credentials = match (&authorization.credentials, &authorization.credentials_file) {
                 (Some(credentials), None) => credentials.clone(),
                 (None, Some(file)) => read_secret_file(file)?,
@@ -105,31 +110,116 @@ impl Credentials {
                     "authorization: credentials and credentials_file are mutually exclusive"
                 ),
             };
-            return Ok(Self::Header(format!(
-                "{} {credentials}",
-                authorization.r#type
-            )));
-        }
-        if let Some(token) = bearer_token {
-            return Ok(Self::Header(format!("Bearer {token}")));
-        }
-        if let Some(file) = bearer_token_file {
-            return Ok(Self::Header(format!("Bearer {}", read_secret_file(file)?)));
-        }
-        Ok(Self::None)
+            Some(format!("{} {credentials}", authorization.r#type))
+        } else if let Some(token) = bearer_token {
+            Some(format!("Bearer {token}"))
+        } else if let Some(file) = bearer_token_file {
+            Some(format!("Bearer {}", read_secret_file(file)?))
+        } else {
+            None
+        };
+
+        let authorization = match raw {
+            Some(text) => {
+                let mut value = reqwest::header::HeaderValue::from_str(&text)
+                    .context("invalid Authorization header value in credentials")?;
+                value.set_sensitive(true);
+                Some(value)
+            }
+            None => None,
+        };
+        Ok(Self { authorization })
+    }
+
+    /// Pre-parsed `Authorization` header value, if any.
+    #[must_use]
+    pub fn header_value(&self) -> Option<&reqwest::header::HeaderValue> {
+        self.authorization.as_ref()
     }
 
     pub fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self {
-            Self::None => builder,
-            Self::Basic { username, password } => builder.basic_auth(username, Some(password)),
-            Self::Header(value) => builder.header(reqwest::header::AUTHORIZATION, value.clone()),
+        match &self.authorization {
+            None => builder,
+            Some(value) => builder.header(reqwest::header::AUTHORIZATION, value.clone()),
         }
     }
+}
+
+/// Format an RFC 7617 HTTP Basic `Authorization` header value (`Basic <b64>`).
+fn basic_auth_header(username: &str, password: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut plain = Vec::with_capacity(username.len() + 1 + password.len());
+    plain.extend_from_slice(username.as_bytes());
+    plain.push(b':');
+    plain.extend_from_slice(password.as_bytes());
+
+    let mut out = String::with_capacity(6 + plain.len().div_ceil(3) * 4);
+    out.push_str("Basic ");
+    for chunk in plain.chunks(3) {
+        let b0 = usize::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, usize::from);
+        let b2 = chunk.get(2).copied().map_or(0, usize::from);
+        out.push(char::from(TABLE[b0 >> 2]));
+        out.push(char::from(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[b2 & 0x3f]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn read_secret_file(path: &Path) -> anyhow::Result<String> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("reading credentials file {}", path.display()))?;
     Ok(contents.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_auth_matches_reqwest_encoding() {
+        ensure_crypto_provider();
+        let client = reqwest::Client::new();
+        for (username, password) in [
+            ("a", ""),
+            ("user", "pass"),
+            ("alice", "s3cr3t!"),
+            ("prometheus-agent", "long-password-1234567890"),
+            ("üser", "päss"),
+        ] {
+            let basic = BasicAuth {
+                username: username.to_owned(),
+                password: Some(password.to_owned()),
+                password_file: None,
+            };
+            let creds = Credentials::resolve(Some(&basic), None, None, None)
+                .expect("basic credentials resolve");
+            let ours = creds.header_value().expect("header present");
+            assert!(ours.is_sensitive());
+
+            let req = client
+                .get("http://example.com")
+                .basic_auth(username, Some(password))
+                .build()
+                .expect("request builds");
+            let expected = req
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .expect("reqwest sets Authorization");
+            assert_eq!(
+                ours, expected,
+                "username={username:?} password={password:?}"
+            );
+        }
+    }
 }

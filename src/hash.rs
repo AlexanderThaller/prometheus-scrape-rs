@@ -91,7 +91,7 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     hash ^ (hash >> 33)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct FxHasher {
     hash: u64,
 }

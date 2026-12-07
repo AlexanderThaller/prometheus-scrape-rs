@@ -146,6 +146,11 @@ pub fn parse_batch_with_options(
     let mut prev_metric: &[u8] = &[];
     let mut prev_metric_sym: u32 = 0;
     let mut prev_unescaped: u64 = 0;
+    // Raw byte prefix from `name_start` through the opening `"` of the last
+    // label on the previous line (`metric{l1="v1",...,last_k="`). Matching
+    // this in one SIMD `memcmp` lets consecutive histogram buckets and
+    // metric-family series skip re-verifying every unchanged leading label.
+    let mut prev_prefix: &[u8] = &[];
 
     let mut line_no: usize = 0;
     let mut pos: usize = 0;
@@ -164,6 +169,9 @@ pub fn parse_batch_with_options(
         if end > line_start && bytes[end - 1] == b'\r' {
             end -= 1;
         }
+        if line_start >= end || bytes[line_start] == b'#' {
+            continue;
+        }
 
         let mut ctx = BatchLineCtx {
             body,
@@ -180,11 +188,13 @@ pub fn parse_batch_with_options(
             prev_metric,
             prev_metric_sym,
             prev_unescaped,
+            prev_prefix,
         };
         if let Some(parsed) = parse_line_into_batch(&mut ctx, line_start, end)? {
             prev_metric = parsed.metric_bytes;
             prev_metric_sym = parsed.metric_sym;
             prev_unescaped = parsed.unescaped_mask;
+            prev_prefix = parsed.prefix_bytes;
             std::mem::swap(&mut prev_labels, &mut line_labels);
         }
     }
@@ -196,6 +206,7 @@ struct ParsedBatchLine<'a> {
     metric_bytes: &'a [u8],
     metric_sym: u32,
     unescaped_mask: u64,
+    prefix_bytes: &'a [u8],
 }
 
 struct BatchLineCtx<'a, 'b> {
@@ -213,6 +224,7 @@ struct BatchLineCtx<'a, 'b> {
     prev_metric: &'a [u8],
     prev_metric_sym: u32,
     prev_unescaped: u64,
+    prev_prefix: &'a [u8],
 }
 
 fn parse_line_into_batch<'a>(
@@ -229,8 +241,141 @@ fn parse_line_into_batch<'a>(
         return Ok(None);
     }
 
-    // --- metric name ---
     let name_start = i;
+    let prefix_len = ctx.prev_prefix.len();
+    let parsed = if prefix_len > 0
+        && end - name_start > prefix_len
+        && &bytes[name_start..name_start + prefix_len] == ctx.prev_prefix
+    {
+        parse_prefixed_labels_into_batch(ctx, name_start, end, prefix_len)?
+    } else {
+        parse_metric_and_labels_into_batch(ctx, name_start, end)?
+    };
+
+    // --- value ---
+    if parsed.next_i >= end {
+        return Err(ParseError::new(ctx.line_no, "missing value"));
+    }
+    let (value, next_i) = scan_and_parse_value(ctx.body, parsed.next_i, end, ctx.line_no)?;
+
+    let timestamp = if next_i < end {
+        parse_trailing(
+            ctx.body,
+            next_i,
+            end,
+            ctx.line_no,
+            ctx.default_timestamp_ms,
+            ctx.honor_timestamps,
+        )?
+    } else {
+        ctx.default_timestamp_ms
+    };
+
+    let identity_hash = if ctx.compute_identity_hash {
+        crate::hash::hash_bytes(&bytes[name_start..parsed.identity_end])
+    } else {
+        0
+    };
+
+    ctx.batch.push_series(
+        ctx.line_labels,
+        Sample { value, timestamp },
+        identity_hash,
+        None,
+    );
+    Ok(Some(ParsedBatchLine {
+        metric_bytes: parsed.metric_bytes,
+        metric_sym: parsed.metric_sym,
+        unescaped_mask: parsed.unescaped_mask,
+        prefix_bytes: parsed.prefix_bytes,
+    }))
+}
+
+#[inline]
+fn parse_prefixed_labels_into_batch<'a>(
+    ctx: &mut BatchLineCtx<'a, '_>,
+    name_start: usize,
+    end: usize,
+    prefix_len: usize,
+) -> Result<ParsedMetricLabels<'a>, ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let last_idx = ctx.prev_labels.len() - 1;
+    ctx.line_labels.clear();
+    ctx.line_labels
+        .extend_from_slice(&ctx.prev_labels[..last_idx]);
+    let last_quote_pos = name_start + prefix_len - 1;
+    let (val_sym, next_i, last_unescaped) = parse_label_value_interned(
+        ctx.body,
+        last_quote_pos,
+        end,
+        ctx.line_no,
+        &mut ctx.batch.arena,
+        ctx.interner,
+        ctx.unescape_buf,
+    )?;
+    ctx.line_labels.push(LabelRef {
+        name: ctx.prev_labels[last_idx].name,
+        value: val_sym,
+    });
+    let mut unescaped_mask = ctx.prev_unescaped & !(1u64 << last_idx);
+    if last_unescaped {
+        unescaped_mask |= 1u64 << last_idx;
+    }
+
+    let mut i;
+    let identity_end;
+    let mut prefix_bytes: &'a [u8] = &[];
+    if next_i < end && bytes[next_i] == b'}' {
+        i = next_i + 1;
+        identity_end = i;
+        prefix_bytes = &bytes[name_start..=last_quote_pos];
+    } else {
+        let after_delim = finish_label_delimiter(bytes, next_i, end, ctx.line_no)?;
+        if bytes[after_delim - 1] == b'}' {
+            i = after_delim;
+            identity_end = i;
+            prefix_bytes = &bytes[name_start..=last_quote_pos];
+        } else {
+            let (next, mask, tail_quote) =
+                parse_remaining_labels_into_batch(ctx, after_delim, end, unescaped_mask)?;
+            i = next;
+            identity_end = i;
+            unescaped_mask = mask;
+            let final_quote = tail_quote.unwrap_or(last_quote_pos);
+            if ctx.line_labels.len() <= DUPLICATE_SCAN_LINEAR_LIMIT {
+                prefix_bytes = &bytes[name_start..=final_quote];
+            }
+        }
+    }
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    Ok(ParsedMetricLabels {
+        metric_bytes: ctx.prev_metric,
+        metric_sym: ctx.prev_metric_sym,
+        unescaped_mask,
+        prefix_bytes,
+        identity_end,
+        next_i: i,
+    })
+}
+
+struct ParsedMetricLabels<'a> {
+    metric_bytes: &'a [u8],
+    metric_sym: u32,
+    unescaped_mask: u64,
+    prefix_bytes: &'a [u8],
+    identity_end: usize,
+    next_i: usize,
+}
+
+fn parse_metric_and_labels_into_batch<'a>(
+    ctx: &mut BatchLineCtx<'a, '_>,
+    name_start: usize,
+    end: usize,
+) -> Result<ParsedMetricLabels<'a>, ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let mut i = name_start;
     let prev_len = ctx.prev_metric.len();
     let metric_sym = if prev_len > 0
         && end - i >= prev_len
@@ -263,55 +408,31 @@ fn parse_line_into_batch<'a>(
         i += 1;
     }
 
-    // --- optional label set ---
     let mut unescaped_mask = 0u64;
+    let mut prefix_bytes: &'a [u8] = &[];
     if i < end && bytes[i] == b'{' {
-        let (next, mask) = parse_labels_into_batch(ctx, i, end)?;
+        let (next, mask, last_quote_pos) = parse_labels_into_batch(ctx, i, end)?;
         i = next;
         unescaped_mask = mask;
         identity_end = i;
+        if let Some(quote_pos) = last_quote_pos
+            && ctx.line_labels.len() <= DUPLICATE_SCAN_LINEAR_LIMIT
+        {
+            prefix_bytes = &bytes[name_start..=quote_pos];
+        }
         while i < end && is_space(bytes[i]) {
             i += 1;
         }
     }
 
-    // --- value ---
-    if i >= end {
-        return Err(ParseError::new(ctx.line_no, "missing value"));
-    }
-    let (value, next_i) = scan_and_parse_value(ctx.body, i, end, ctx.line_no)?;
-    i = next_i;
-
-    let timestamp = if i < end {
-        parse_trailing(
-            ctx.body,
-            i,
-            end,
-            ctx.line_no,
-            ctx.default_timestamp_ms,
-            ctx.honor_timestamps,
-        )?
-    } else {
-        ctx.default_timestamp_ms
-    };
-
-    let identity_hash = if ctx.compute_identity_hash {
-        crate::hash::hash_bytes(&bytes[name_start..identity_end])
-    } else {
-        0
-    };
-
-    ctx.batch.push_series(
-        ctx.line_labels,
-        Sample { value, timestamp },
-        identity_hash,
-        None,
-    );
-    Ok(Some(ParsedBatchLine {
+    Ok(ParsedMetricLabels {
         metric_bytes,
         metric_sym,
         unescaped_mask,
-    }))
+        prefix_bytes,
+        identity_end,
+        next_i: i,
+    })
 }
 
 #[inline]
@@ -321,9 +442,9 @@ fn try_parse_prev_batch_label(
     end: usize,
     prev_ref: LabelRef,
     prev_unescaped: bool,
-) -> Result<Option<(usize, bool)>, ParseError> {
+) -> Result<Option<(usize, bool, usize)>, ParseError> {
     let bytes = ctx.body.as_bytes();
-    let pname = ctx.batch.arena.get(prev_ref.name).as_bytes();
+    let pname = ctx.batch.arena.get_bytes(prev_ref.name);
     if end - i <= pname.len() + 1
         || &bytes[i..i + pname.len()] != pname
         || bytes[i + pname.len()] != b'='
@@ -334,13 +455,13 @@ fn try_parse_prev_batch_label(
     let quote_pos = i + pname.len() + 1;
     let content_start = quote_pos + 1;
     if prev_unescaped {
-        let pval = ctx.batch.arena.get(prev_ref.value).as_bytes();
+        let pval = ctx.batch.arena.get_bytes(prev_ref.value);
         if end - content_start > pval.len()
             && &bytes[content_start..content_start + pval.len()] == pval
             && bytes[content_start + pval.len()] == b'"'
         {
             ctx.line_labels.push(prev_ref);
-            return Ok(Some((content_start + pval.len() + 1, true)));
+            return Ok(Some((content_start + pval.len() + 1, true, quote_pos)));
         }
     }
     let (val_sym, next, unescaped) = parse_label_value_interned(
@@ -356,20 +477,21 @@ fn try_parse_prev_batch_label(
         name: prev_ref.name,
         value: val_sym,
     });
-    Ok(Some((next, unescaped)))
+    Ok(Some((next, unescaped, quote_pos)))
 }
 
 fn parse_labels_into_batch(
     ctx: &mut BatchLineCtx<'_, '_>,
     open: usize,
     end: usize,
-) -> Result<(usize, u64), ParseError> {
+) -> Result<(usize, u64, Option<usize>), ParseError> {
     let bytes = ctx.body.as_bytes();
     debug_assert_eq!(bytes[open], b'{');
     let mut i = open + 1;
     let mut seen: Option<HashSet<u32>> = None;
     let mut matched_prev_names = true;
     let mut unescaped_mask = 0u64;
+    let mut last_quote_pos: Option<usize> = None;
 
     loop {
         while i < end && is_space(bytes[i]) {
@@ -382,14 +504,14 @@ fn parse_labels_into_batch(
             ));
         }
         if bytes[i] == b'}' {
-            return Ok((i + 1, unescaped_mask));
+            return Ok((i + 1, unescaped_mask, last_quote_pos));
         }
 
         let k = ctx.line_labels.len();
         if matched_prev_names
             && k <= DUPLICATE_SCAN_LINEAR_LIMIT
             && let Some(&prev_ref) = ctx.prev_labels.get(k)
-            && let Some((next, unescaped)) = try_parse_prev_batch_label(
+            && let Some((next, unescaped, quote_pos)) = try_parse_prev_batch_label(
                 ctx,
                 i,
                 end,
@@ -398,6 +520,7 @@ fn parse_labels_into_batch(
             )?
         {
             i = next;
+            last_quote_pos = Some(quote_pos);
             if unescaped {
                 unescaped_mask |= 1u64 << k;
             }
@@ -406,26 +529,68 @@ fn parse_labels_into_batch(
                 continue;
             }
             if i < end && bytes[i] == b'}' {
-                return Ok((i + 1, unescaped_mask));
+                return Ok((i + 1, unescaped_mask, last_quote_pos));
             }
             i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
             if bytes[i - 1] == b'}' {
-                return Ok((i, unescaped_mask));
+                return Ok((i, unescaped_mask, last_quote_pos));
             }
             continue;
         }
         matched_prev_names = false;
 
         // --- label name & value ---
-        let (next, unescaped) = parse_new_batch_label(ctx, i, end, &mut seen)?;
+        let (next, unescaped, quote_pos) = parse_new_batch_label(ctx, i, end, &mut seen)?;
         i = next;
+        last_quote_pos = Some(quote_pos);
         if unescaped && k <= DUPLICATE_SCAN_LINEAR_LIMIT {
             unescaped_mask |= 1u64 << k;
         }
 
         i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
         if bytes[i - 1] == b'}' {
-            return Ok((i, unescaped_mask));
+            return Ok((i, unescaped_mask, last_quote_pos));
+        }
+    }
+}
+
+/// Continuation of [`parse_labels_into_batch`] used only when a line matches
+/// the previous line's whole prefix and then carries additional labels (or a
+/// trailing comma) after the matched final label.
+#[cold]
+fn parse_remaining_labels_into_batch(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    mut i: usize,
+    end: usize,
+    mut unescaped_mask: u64,
+) -> Result<(usize, u64, Option<usize>), ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let mut seen: Option<HashSet<u32>> = None;
+    let mut last_quote_pos: Option<usize> = None;
+
+    loop {
+        while i < end && is_space(bytes[i]) {
+            i += 1;
+        }
+        if i >= end {
+            return Err(ParseError::new(
+                ctx.line_no,
+                "unterminated label set (expected '}')",
+            ));
+        }
+        if bytes[i] == b'}' {
+            return Ok((i + 1, unescaped_mask, last_quote_pos));
+        }
+        let k = ctx.line_labels.len();
+        let (next, unescaped, quote_pos) = parse_new_batch_label(ctx, i, end, &mut seen)?;
+        i = next;
+        last_quote_pos = Some(quote_pos);
+        if unescaped && k <= DUPLICATE_SCAN_LINEAR_LIMIT {
+            unescaped_mask |= 1u64 << k;
+        }
+        i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+        if bytes[i - 1] == b'}' {
+            return Ok((i, unescaped_mask, last_quote_pos));
         }
     }
 }
@@ -435,7 +600,7 @@ fn parse_new_batch_label(
     mut i: usize,
     end: usize,
     seen: &mut Option<HashSet<u32>>,
-) -> Result<(usize, bool), ParseError> {
+) -> Result<(usize, bool, usize), ParseError> {
     let bytes = ctx.body.as_bytes();
     if !is_name_start(bytes[i], false) {
         return Err(ParseError::new(
@@ -491,9 +656,10 @@ fn parse_new_batch_label(
         ));
     }
 
+    let quote_pos = i;
     let (val_sym, next, unescaped) = parse_label_value_interned(
         ctx.body,
-        i,
+        quote_pos,
         end,
         ctx.line_no,
         &mut ctx.batch.arena,
@@ -513,7 +679,7 @@ fn parse_new_batch_label(
         }
         None => {}
     }
-    Ok((next, unescaped))
+    Ok((next, unescaped, quote_pos))
 }
 
 fn parse_label_value_interned(
@@ -762,9 +928,23 @@ pub(crate) fn is_valid_name(name: &str, allow_colon: bool) -> bool {
         && bytes.all(|b| is_name_continue(b, allow_colon))
 }
 
-/// Parse a metric value starting at `bytes[i]` in a single pass, fast-pathing
-/// non-negative ASCII integers up to 15 digits (lossless in `f64`). Returns
-/// `(value, next_index)`.
+/// Exact integer powers of 10 (`10^0..=10^22`), all represented without
+/// rounding in IEEE-754 `f64` (`5^22 < 2^53`).
+const EXACT_POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Largest integer represented exactly in `f64` (`2^53 - 1`).
+const MAX_EXACT_F64_INT: u64 = (1u64 << 53) - 1;
+
+/// Parse a metric value starting at `bytes[i]` in a single pass.
+///
+/// Fast-paths non-negative integers up to `2^53 - 1`, then Clinger's exact
+/// `f64` decimal/scientific fast path (significand `<= 2^53 - 1` and total
+/// base-10 exponent in `-22..=22` — IEEE-754 bit-identical to `f64::from_str`),
+/// falling back to [`parse_value_slow`] for wider significands, extreme
+/// exponents, `NaN`, and `±Inf`. Returns `(value, next_index)`.
 #[inline]
 fn scan_and_parse_value(
     body: &str,
@@ -777,27 +957,36 @@ fn scan_and_parse_value(
     if first.is_ascii_digit() {
         let mut acc = u64::from(first - b'0');
         let mut j = i + 1;
-        let mut digits = 1usize;
+        let mut overflow = false;
         while j < end {
             let d = bytes[j].wrapping_sub(b'0');
             if d < 10 {
-                acc = acc * 10 + u64::from(d);
-                digits += 1;
-                j += 1;
-                if digits > 15 {
+                let next = acc * 10 + u64::from(d);
+                if next > MAX_EXACT_F64_INT {
+                    overflow = true;
                     break;
                 }
+                acc = next;
+                j += 1;
             } else {
                 break;
             }
         }
-        if digits <= 15 && (j == end || is_space(bytes[j])) {
+        // Hot path #1: plain non-negative integer (counters, histogram
+        // buckets).
+        if !overflow && (j == end || is_space(bytes[j])) {
             #[expect(
                 clippy::cast_precision_loss,
-                reason = "at most 15 decimal digits (< 10^15 < 2^53), exact in f64"
+                reason = "acc <= 2^53 - 1 is exact in f64"
             )]
             return Ok((acc as f64, j));
         }
+
+        // Hot path #2: Clinger's exact decimal / scientific float path.
+        if !overflow && let Some((val, next_j)) = parse_decimal_tail(bytes, j, end, acc, false) {
+            return Ok((val, next_j));
+        }
+
         while j < end && !is_space(bytes[j]) {
             j += 1;
         }
@@ -805,6 +994,49 @@ fn scan_and_parse_value(
         let value = parse_value_slow(tok)
             .ok_or_else(|| ParseError::new(line_no, format!("invalid value: {tok:?}")))?;
         return Ok((value, j));
+    }
+    scan_and_parse_signed_or_slow(body, i, end, line_no)
+}
+
+#[cold]
+fn scan_and_parse_signed_or_slow(
+    body: &str,
+    i: usize,
+    end: usize,
+    line_no: usize,
+) -> Result<(f64, usize), ParseError> {
+    let bytes = body.as_bytes();
+    let first = bytes[i];
+    if (first == b'-' || first == b'+') && i + 1 < end && bytes[i + 1].is_ascii_digit() {
+        let neg = first == b'-';
+        let mut acc = u64::from(bytes[i + 1] - b'0');
+        let mut j = i + 2;
+        let mut overflow = false;
+        while j < end {
+            let d = bytes[j].wrapping_sub(b'0');
+            if d < 10 {
+                let next = acc * 10 + u64::from(d);
+                if next > MAX_EXACT_F64_INT {
+                    overflow = true;
+                    break;
+                }
+                acc = next;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if !overflow && (j == end || is_space(bytes[j])) {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "acc <= 2^53 - 1 is exact in f64"
+            )]
+            let v = acc as f64;
+            return Ok((if neg { -v } else { v }, j));
+        }
+        if !overflow && let Some((val, next_j)) = parse_decimal_tail(bytes, j, end, acc, neg) {
+            return Ok((val, next_j));
+        }
     }
     let mut j = i + 1;
     while j < end && !is_space(bytes[j]) {
@@ -814,6 +1046,97 @@ fn scan_and_parse_value(
     let value = parse_value_slow(tok)
         .ok_or_else(|| ParseError::new(line_no, format!("invalid value: {tok:?}")))?;
     Ok((value, j))
+}
+
+/// Finish parsing `.frac` and/or `e±exp` after the integer significand `acc`
+/// (`<= 2^53 - 1`), returning `Some((val, next_j))` only when Clinger's exact
+/// IEEE-754 conditions hold (single rounding on exact operands).
+#[inline]
+fn parse_decimal_tail(
+    bytes: &[u8],
+    mut j: usize,
+    end: usize,
+    mut acc: u64,
+    neg: bool,
+) -> Option<(f64, usize)> {
+    let mut frac_digits: i32 = 0;
+    if j < end && bytes[j] == b'.' {
+        j += 1;
+        while j < end {
+            let d = bytes[j].wrapping_sub(b'0');
+            if d < 10 {
+                let next = acc * 10 + u64::from(d);
+                if next > MAX_EXACT_F64_INT {
+                    return None;
+                }
+                acc = next;
+                frac_digits += 1;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut parsed_exp: i32 = 0;
+    if j < end && (bytes[j] == b'e' || bytes[j] == b'E') {
+        j += 1;
+        let exp_neg = if j < end && bytes[j] == b'-' {
+            j += 1;
+            true
+        } else if j < end && bytes[j] == b'+' {
+            j += 1;
+            false
+        } else {
+            false
+        };
+        let exp_start = j;
+        while j < end {
+            let d = bytes[j].wrapping_sub(b'0');
+            if d < 10 {
+                parsed_exp = parsed_exp.saturating_mul(10).saturating_add(i32::from(d));
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j == exp_start || parsed_exp > 99 {
+            return None;
+        }
+        if exp_neg {
+            parsed_exp = -parsed_exp;
+        }
+    }
+
+    if j < end && !is_space(bytes[j]) {
+        return None;
+    }
+
+    let exp = parsed_exp - frac_digits;
+    if !(-22..=22).contains(&exp) {
+        return None;
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "acc <= 2^53 - 1 is exact in f64"
+    )]
+    let mut val = acc as f64;
+    if exp > 0 {
+        #[expect(clippy::cast_sign_loss, reason = "exp checked > 0 and <= 22")]
+        {
+            val *= EXACT_POW10[exp as usize];
+        }
+    } else if exp < 0 {
+        #[expect(clippy::cast_sign_loss, reason = "-exp checked > 0 and <= 22")]
+        {
+            val /= EXACT_POW10[(-exp) as usize];
+        }
+    }
+    if neg {
+        val = -val;
+    }
+    Some((val, j))
 }
 
 /// Parse trailing optional timestamp and/or `OpenMetrics` exemplar after the
@@ -1902,5 +2225,96 @@ metric{a="back\\slash",b="quote\"here",c="other",empty=""} 2.5
                 .to_timeseries(),
             parse(escapes, TS, true).expect("parses")
         );
+    }
+
+    #[test]
+    fn prefix_fast_path_handles_tail_labels_trailing_commas_and_errors() {
+        let valid = "\
+m{a=\"1\",b=\"x\\\"y\",le=\"0.005\"} 1
+m{a=\"1\",b=\"x\\\"y\",le=\"0.01\"} 2
+m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"yes\"} 3
+m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"no\",} 4
+m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
+";
+        assert_eq!(
+            parse_batch(valid, TS, true)
+                .expect("batch parses")
+                .to_timeseries(),
+            parse(valid, TS, true).expect("owned parses")
+        );
+
+        // Prefix matches through `le="`, then appends duplicate label `a`.
+        let dup_after_prefix = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"0.01\",a=\"2\"} 2\n";
+        assert!(parse_batch(dup_after_prefix, TS, true).is_err());
+
+        // Prefix matches through `le="`, then invalid escape in final value.
+        let bad_escape = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"bad\\x\"} 2\n";
+        assert!(parse_batch(bad_escape, TS, true).is_err());
+
+        // Prefix matches through `le="`, then missing closing brace.
+        let missing_brace = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"0.01\" 2\n";
+        assert!(parse_batch(missing_brace, TS, true).is_err());
+    }
+
+    #[test]
+    fn scan_and_parse_value_bit_identical_to_std_parse() {
+        let cases = [
+            "0",
+            "-0",
+            "+0",
+            "0.0",
+            "-0.0",
+            "1",
+            "-1",
+            "+1.5",
+            "1.",
+            ".5",
+            "0.005",
+            "0.0000000000000000000001",
+            "630.4191197489982",
+            "2.834714812000009",
+            "6.152450895999961",
+            "27.084700193999662",
+            "8122.265316230167",
+            "1.073057e+06",
+            "1.5e-05",
+            "-1.5E+03",
+            "1e-22",
+            "1e22",
+            "1e-23",
+            "1e23",
+            "9007199254740991",
+            "9007199254740992",
+            "9007199254740993",
+            "-9007199254740991",
+            "9007199254740991e-22",
+            "9007199254740991e22",
+            "Inf",
+            "+Inf",
+            "-Inf",
+            "NaN",
+        ];
+        for tok in cases {
+            let line = format!("m {tok} 100");
+            let (got, next) = scan_and_parse_value(&line, 2, line.len(), 1)
+                .unwrap_or_else(|e| panic!("failed on {tok:?}: {e}"));
+            assert_eq!(next, 2 + tok.len(), "token end mismatch on {tok:?}");
+            let expected = parse_value_slow(tok).expect("reference parses");
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN for {tok:?}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "bit mismatch on {tok:?}: got={got:?} expected={expected:?}"
+                );
+            }
+        }
+        for bad in ["+", "-", ".", "1e", "1e+", "1e-", "1.2.3", "1e2e3", "1abc"] {
+            assert!(
+                scan_and_parse_value(bad, 0, bad.len(), 1).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

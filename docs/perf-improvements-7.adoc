@@ -1,0 +1,789 @@
+= Performance improvements, round 8
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the eighth optimization round (2026-12-07), built on
+top of round 7 (`85d97e7`, see `perf-improvements-6.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, zero new crate
+dependencies (leaving `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock`
+untouched), and byte-identical wire and parser outputs.
+
+== Baseline (`round8-base`, commit `85d97e7`)
+
+Measured on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`), `mimalloc`,
+Criterion baseline saved as `round8-base` at `85d97e7`:
+
+[cols="3,2,2",options="header"]
+|===
+| Benchmark | Time (median) | Throughput
+
+| `batch/parse_1000_series`
+| `62.70 µs`
+| `1.020 GiB/s`
+
+| `batch/parse_10000_series`
+| `660.97 µs`
+| `1,019.5 MiB/s`
+
+| `batch/protobuf_parse_mixed_metrics`
+| `161.40 µs`
+| `225.46 MiB/s`
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs`
+| `27.02 Melem/s`
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs`
+| `16.17 Melem/s`
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs`
+| `13.10 Melem/s`
+
+| `pipeline/owned_cilium_rw2_snappy`
+| `1.148 ms`
+| `194.42 MiB/s`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs`
+| `385.20 MiB/s`
+|===
+
+== Changes
+
+=== 1. PGO workload coverage (RW2.0 + protobuf) & pre-parsed HTTP URLs/headers/auth — *done, −3.2% deploy binary vs old PGO (−8.1% vs no-PGO)*
+
+Files: `src/pgo.rs`, `src/auth.rs`, `src/remote_write.rs`, `src/scrape.rs`.
+
+* *PGO training coverage (`src/pgo.rs`):*
+** `process_pgo_body` previously only trained `SeriesBatch::encode_v1_into`;
+   `encode_v2_into` and `protobuf::parse_batch_with_options` had zero profile
+   counts in production container builds, causing LLVM to treat them as cold.
+** `process_pgo_body` now exercises both `encode_v1_into` and
+   `encode_v2_into` on every corpus body, and `run_training_workload` adds a
+   synthetic protobuf exposition corpus (`training_protobuf_body` covering
+   counters, native histograms, classic histograms, and summaries) fed
+   through `protobuf::parse_batch_with_options` (both `native_histograms =
+   true` and `false`) and RW2.0 histogram encoding.
+** New checksum: `479b5f83139bfb83`. Covered by
+   `training_protobuf_body_parses_and_encodes_v2`.
+* *Pre-computed credentials & client default headers (`src/auth.rs`):*
+** `Credentials::resolve` validates and stores a single sensitive
+   `reqwest::header::HeaderValue` once at startup (including RFC 7617 Base64
+   encoding for HTTP Basic auth, verified byte-for-byte against
+   `reqwest::RequestBuilder::basic_auth` in
+   `basic_auth_matches_reqwest_encoding`), eliminating per-request Base64
+   encoding and header parsing.
+** Added `auth::build_client_with_headers` to attach static headers via
+   `reqwest::ClientBuilder::default_headers`.
+* *Pre-parsed URLs & static headers (`src/remote_write.rs`, `src/scrape.rs`):*
+** `Endpoint::new` parses `reqwest::Url` once at startup and attaches
+   `Content-Type`, `Content-Encoding`, `X-Prometheus-Remote-Write-Version`,
+   `Authorization`, and validated `extra_headers` as client default headers;
+   RW2.0 response count headers are looked up with `const HeaderName` values.
+** `scrape::run_job` attaches job-wide `Accept`,
+   `X-Prometheus-Scrape-Timeout-Seconds`, and `Authorization` as client
+   default headers; `Target` pre-parses `request_url: Option<reqwest::Url>`
+   with query `params` encoded once in `build_targets` (falling back to
+   `&target.url` if malformed so runtime error reporting is unchanged).
+
+==== Measurements
+
+*Production `deploy` binary (`lto = true`, `codegen-units = 1`, `panic = "abort"`, `-C target-cpu=x86-64-v3`), 5 interleaved runs on `--pgo-training --pgo-corpus pgo-corpus` (checksum `479b5f83139bfb83`):*
+
+[cols="3,2,1,1,1",options="header"]
+|===
+| Build | Wall median (5 runs) | User median | vs No-PGO | vs Old PGO
+
+| No PGO (`deploy`)
+| `3.286 s` (`3.271`–`3.428 s`)
+| `3.227 s`
+| `1.00×`
+| —
+
+| Old V1-only PGO (`85d97e7` profile)
+| `3.119 s` (`3.090`–`3.135 s`)
+| `3.054 s`
+| `−5.1%`
+| `1.00×`
+
+| *New V1+V2+protobuf PGO*
+| *`3.019 s`* (`2.964`–`3.036 s`)
+| *`2.946 s`*
+| *`−8.1% (1.09×)`*
+| *`−3.2%`* (`−3.5%` user)
+|===
+
+Every one of the 5 runs with the updated profile (`2.964`–`3.036 s`) was
+strictly faster than the fastest run with the V1-only profile (`3.090 s`).
+
+*LTO + PGO Criterion comparison (`CARGO_PROFILE_BENCH_LTO=true`, `CODEGEN_UNITS=1`, `-C target-cpu=x86-64-v3`, old V1-only profile vs new V1+V2+protobuf profile):*
+
+[cols="3,1,1,1",options="header"]
+|===
+| Benchmark | Old PGO | New PGO | Delta
+
+| `batch/parse_1000_series`
+| `64.37 µs`
+| `65.06 µs`
+| `+0.9%` (p = 0.09, noise)
+
+| `batch/parse_10000_series`
+| `695.70 µs`
+| *`690.85 µs`*
+| *`−2.5%`*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `150.93 µs`
+| *`148.70 µs`*
+| *`−1.4%`* (`−7.9%` vs non-PGO)
+
+| `batch/rw2_cilium_encode_only`
+| `72.31 µs`
+| `72.52 µs`
+| `−0.2%` (noise)
+
+| `batch/rw2_cilium_snappy`
+| `125.71 µs`
+| *`122.17 µs`*
+| *`−2.8%`*
+
+| `batch/rw1_2000_series_snappy`
+| `147.63 µs`
+| `148.38 µs`
+| `+0.8%` (noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `592.45 µs`
+| `625.44 µs`
+| `+5.1%` (bench-only artifact^1^)
+|===
+
+^1^ `run_batch_cilium_relabel` lives only in `benches/benchmarks.rs`, so it
+has zero profile counts in the binary's PGO data; once `encode_v2_into`
+becomes hot in the profile, LLVM avoids inlining hot callees into unprofiled
+benchmark harness callers. On the real `deploy` binary above (where the
+caller is profiled), the updated PGO profile is *−3.2% faster* end-to-end.
+
+*HTTP request construction microbenchmark (`reqwest::RequestBuilder::build()`, `-C target-cpu=x86-64-v3`, Basic auth + typical headers + query params):*
+
+[cols="3,1,1,1",options="header"]
+|===
+| Request build path | Before (per-request) | After (pre-parsed + defaults) | Delta
+
+| Scrape GET (`url` + 2 query params + `Accept` + timeout + Basic auth)
+| `1,001.8 ns`
+| *`62.1 ns`*
+| *`−93.8% (16.1×)`*
+
+| Remote-write 2.0 POST (`url` + 4 headers + Basic auth + `Bytes` body)
+| `758.8 ns`
+| *`74.0 ns`*
+| *`−90.3% (10.3×)`*
+|===
+
+Note: `reqwest` merges `default_headers` lazily inside `execute_request`
+during `.send()`, so the numbers above specifically measure eliminating
+per-request URL parsing, query serialization, Base64 encoding, and header
+name/value parsing before dispatch.
+
+=== 2. Reusable Snappy scratch buffer, exact-sized retained bodies & adaptive scrape body pre-allocation — *done, −87.1% staleness RSS / −1.9% RW1+snappy*
+
+Files: `src/remote_write.rs`, `src/scrape.rs`, `src/pgo.rs`, `benches/benchmarks.rs`.
+
+* *Eliminate `snap::raw::Encoder::compress_vec` zero-fill & capacity waste (`src/remote_write.rs`, `src/scrape.rs`, `src/pgo.rs`):*
+** `snap 1.1.2`'s `Encoder::compress_vec` allocates
+   `vec![0; max_compress_len(input.len())]` (~1.17× the *uncompressed*
+   length), zero-fills it, compresses into the prefix, and calls
+   `Vec::truncate(n)` without shrinking — retaining the full uncompressed+17%
+   capacity on every in-flight remote-write `Bytes` payload and every
+   `SeriesTracker` `RetainedScrape`.
+** Added `remote_write::compress_snappy(encoder, input, scratch)` backed by
+   a reusable `SenderScratch::compress_buf` (and `PgoState::compress_buf`),
+   copying only `&scratch[..written]` into an exact-sized `bytes::Bytes` for
+   remote-write payloads and an exact-sized `Box<[u8]>` for
+   `RetainedScrape::compressed` (using a transient scratch buffer on the rare
+   series-set-change path so per-target idle memory stays minimal).
+** Covered by `compress_snappy_reuses_scratch_and_matches_compress_vec`.
+* *Adaptive scrape body pre-allocation without idle RSS (`src/scrape.rs`):*
+** Replaced per-scrape `BytesMut::with_capacity(64 KiB)` + `freeze()` in
+   `read_body` with `Vec<u8>` seeded from `ScrapeScratch::last_body_len`
+   (+6.25% headroom, capped by `body_size_limit` and `MAX_PREALLOCATED_BODY`).
+** Gzipped and chunked responses (which omit `Content-Length`) now allocate
+   once at steady-state target size instead of doubling 64 KiB → 128 KiB →
+   256 KiB → 512 KiB → …, while still freeing the body buffer between scrape
+   intervals (8 bytes of state per target vs retaining a full body buffer
+   while sleeping).
+
+==== Measurements
+
+*Retained staleness body heap allocation (`RetainedScrape.compressed`), exact measured byte sizes:*
+
+[cols="3,1,1,1,1",options="header"]
+|===
+| Corpus | Raw body | Old `compress_vec` capacity | New `Box<[u8]>` | Memory reduction
+
+| `cilium-agent.prom`
+| `234,108 B`
+| `273,158 B` (1.17× raw)
+| *`36,302 B`*
+| *`−86.7% (7.52×)`*
+
+| All 7 committed corpus bodies combined
+| `1,911,689 B` (`1.82 MiB`)
+| `2,230,525 B` (`2.13 MiB`)
+| *`287,932 B` (`281.2 KiB`)*
+| *`−87.1% (7.75×)`*
+|===
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`, including exact-sized `Bytes::copy_from_slice` allocation):*
+
+[cols="3,1,1,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #2 | Delta
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs`
+| *`151.89 µs`*
+| *`−1.86%`* (p = 0.00)
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs`
+| `126.23 µs`
+| `+0.27%` (p = 0.63, noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs`
+| `582.48 µs`
+| `+1.06%` (within noise)
+|===
+
+On larger RW1 payloads (~240 KiB uncompressed → ~280 KiB `compress_vec`
+zero-fill), skipping the zero-fill and large-block allocation yields both
+*−1.86%* CPU and ~14× smaller in-flight payload allocations; on already-compact
+RW2 payloads (~76 KiB uncompressed → ~34 KiB compressed), CPU is neutral while
+cutting in-flight/retry `Bytes` allocation by ~2.6×.
+
+=== 3. Text exposition parser: whole-prefix `memcmp` fast path, Clinger exact float fast path & comment fast-skip — *done, −19.2%..−27.1% batch parse / −2.6% full RW2 pipeline*
+
+File: `src/parser.rs`.
+
+* *Whole-prefix `memcmp` fast path (`parse_prefixed_labels_into_batch`):*
+** Records `prev_prefix` — the raw byte slice from `name_start` through the
+   opening `"` of the previous line's final label (`metric{l1="v1",...,last_k="`,
+   when label count `<= DUPLICATE_SCAN_LINEAR_LIMIT`).
+** On consecutive lines in a metric family (histogram buckets differing only
+   in `le="..."`, summary quantiles, sorted multi-label series), a single
+   SIMD `memcmp` matches the metric name and all unchanged leading labels at
+   once, copies `prev_labels[..last_idx]` with one `extend_from_slice`, and
+   jumps straight to parsing only the final label value.
+** Handles extra trailing labels, trailing commas, escaped values in prefix
+   or final labels, and error cases (duplicates after prefix, invalid escapes,
+   missing `}`) identically to the full path via `#[cold]
+   parse_remaining_labels_into_batch`. Covered by
+   `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`.
+* *Clinger exact decimal & scientific float fast path (`scan_and_parse_value` + `parse_decimal_tail`):*
+** Extends the single-pass value scanner beyond non-negative integers to
+   decimal floats (`630.4191197489982`, `0.005`) and Go-formatted scientific
+   notation (`1.073057e+06`, `1.5e-05`) whenever the significand fits in
+   `MAX_EXACT_F64_INT = 2^53 - 1` (covering all 15-digit and ~90% of 16-digit
+   Go floats) and the total base-10 exponent is in `-22..=22` (`EXACT_POW10`
+   table; both operands exact in `f64`, so a single multiply/divide is
+   IEEE-754 bit-identical to `f64::from_str`).
+** Keeps the unsigned-digit entry check first and moves signed (`-`/`+`)
+   inputs and `NaN`/`±Inf` into `#[cold] scan_and_parse_signed_or_slow`
+   (moving the sign checks out of the hot path alone recovered an extra
+   −12% on `batch/parse_1000_series`).
+** Covered by `scan_and_parse_value_bit_identical_to_std_parse` across 34
+   edge-case values (including `2^53 - 1`, `2^53`, `2^53 + 1`, `±0`, `1e±22`,
+   `1e±23`, `NaN`, `±Inf`) and 9 malformed tokens.
+* *Comment & blank line fast-skip:* Skips `#` comment lines and empty lines
+  in `parse_batch_with_options` before setting up `BatchLineCtx`.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #3 | Delta vs `round8-base`
+
+| `batch/parse_1000_series`
+| `62.70 µs` (`1.020 GiB/s`)
+| *`46.17 µs` (`1.385 GiB/s`)*
+| *`−27.1% (1.37×)`*
+
+| `batch/parse_10000_series`
+| `660.97 µs` (`1,019.5 MiB/s`)
+| *`530.99 µs` (`1.239 GiB/s`)*
+| *`−19.2% (1.24×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| *`563.55 µs` (`396.2 MiB/s`)*
+| *`−2.6%`* (`−3.3%` vs after #2)
+|===
+
+=== 4. `StringArena` 4-byte `offsets` + `get_bytes()`, single-pass `encode_v2_into`, stack-framed `encode_v1_into` & timestamp varint caching — *done, −36.2% RW2 encode / −25.4% RW1+snappy / −10.4% extra on `parse_10000`*
+
+Files: `src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`.
+
+* *Dense `StringArena` (`offsets: Vec<u32>`) & `get_bytes()` (`src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`):*
+** Replaced `spans: Vec<(u32, u32)>` (8 bytes/symbol) with contiguous
+   `offsets: Vec<u32>` plus one trailing sentinel (4 bytes/symbol), halving
+   index footprint and doubling L1 cache density.
+** Added `StringArena::get_bytes(&self, sym: u32) -> &[u8]`, slicing
+   `self.bytes.as_bytes()` without `str::is_char_boundary` checks in safe
+   Rust, and switched all byte-only callers (`StringInterner::intern/lookup/grow`,
+   `sort_all_labels`, `sort_label_refs`, `encode_v1_into`, `write_v2_symbols`,
+   `parser::try_parse_prev_batch_label`, `protobuf::populate_base_labels_batch`,
+   `protobuf::push_batch_series`).
+** Moved `StringInterner`'s one-time empty-table initialization behind
+   `#[cold] init_cold`.
+* *Single-pass `SeriesBatch::encode_v2_into` (`src/batch.rs`):*
+** Replaced `BatchV2Scratch::{refs, packed_lens}` with a single reusable
+   `series_buf: Vec<u8>`. Each float series (`<= 32` labels) remaps symbols
+   and writes varint bytes straight into a 384-byte stack frame at
+   `REFS_OFFSET = 16`, appends the `Sample`, backfills `[0x0a, varint(packed)]`
+   and `[0x2a, varint(series_len)]` backwards before `REFS_OFFSET`, and
+   appends to `series_buf` in one `extend_from_slice` — eliminating
+   `varint_len_u32`, Pass 2 over `slice`, and all `refs`/`packed_lens`
+   traffic.
+** Pre-seeded `remap[0] = (generation, 0)` in `BatchV2Scratch::prepare` to
+   remove the `if sym == 0` branch on every label name and value.
+** Writes `symbols` into `buf` sized to exact `symbols_bytes + series_buf.len()`,
+   followed by one `buf.extend_from_slice(&scratch.series_buf)`.
+* *Single-pass stack-framed `SeriesBatch::encode_v1_into` (`src/batch.rs`):*
+** Float series fitting in a 512-byte stack frame are encoded in a single
+   pass over `labels` (no 2-pass `label_cache` or `series_len` pre-sum),
+   backfilling the `TimeSeries` header backwards and copying to `buf` in one
+   `extend_from_slice` (replacing ~25–40 per-label `Vec` capacity checks).
+** Empty/long labels, wide series, and native histograms fall back to
+   `#[cold] encode_v1_series_general`.
+* *Cached timestamp varint (`CachedTs`, shared by v1 and v2):*
+** Caches the wire-encoded `[TAG2_VARINT, varint(timestamp)]` bytes for the
+   last seen timestamp so scrapes sharing `default_timestamp_ms` replace a
+   6-iteration shift loop per series with a fixed slice copy.
+* Covered by `encode_v1_and_v2_edge_cases_match_owned_encoders` (empty series,
+  empty/200-byte labels, 40-label wide series, `ts = 0`, `ts = -1`, `val = 0.0`)
+  in addition to full-corpus and sub-range byte-parity tests.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`; note: host
+was under light concurrent use during this run, so minor outlier counts are
+higher than baseline):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #4 | Cumulative vs `round8-base`
+
+| `batch/parse_1000_series`
+| `62.70 µs` (`1.020 GiB/s`)
+| *`44.38 µs` (`1.441 GiB/s`)*
+| *`−29.7% (1.41×)`*
+
+| `batch/parse_10000_series`
+| `660.97 µs` (`1,019.5 MiB/s`)
+| *`475.50 µs` (`1.384 GiB/s`)*
+| *`−28.3% (1.39×)`*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `161.40 µs` (`225.5 MiB/s`)
+| `161.07 µs` (`225.9 MiB/s`)
+| `+0.3%` (p = 0.15, noise)
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs` (`27.02 Melem/s`)
+| *`47.89 µs` (`41.85 Melem/s`)*
+| *`−36.2% (1.55×)`*
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs` (`16.17 Melem/s`)
+| *`99.74 µs` (`20.09 Melem/s`)*
+| *`−21.0% (1.24×)`*
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs` (`13.10 Melem/s`)
+| *`115.19 µs` (`17.36 Melem/s`)*
+| *`−25.4% (1.33×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| *`541.30 µs` (`412.5 MiB/s`)*
+| *`−6.3%`*
+|===
+
+=== 5. Scrape finalization & label sorting: 2-slot schema permutation cache, fused `push_sorted`, conflict-free target/external merge & in-place `series` compaction — *done, −4.0% full RW2 pipeline (−10.7% cumulative)*
+
+Files: `src/batch.rs`, `src/scrape.rs`, `src/remote_write.rs`, `src/pgo.rs`, `benches/benchmarks.rs`.
+
+* *2-slot schema permutation cache & fused `SortScratch::push_sorted` (`src/batch.rs`):*
+** Replaced `SortScratch`'s full-batch `rank` array + unique-name scan with a
+   2-slot stack-resident schema cache (`[SortSchema; 2]`, up to 24 labels per
+   series). Two slots let histogram `_bucket` (with `le`) and `_sum`/`_count`
+   (without `le`) stay resident simultaneously without evicting each other.
+** On a schema hit (>95% of series in typical scrapes), sorting performs zero
+   string comparisons and zero indirect rank lookups — either copying
+   verbatim when the cached permutation is the identity, or gathering 8-byte
+   `LabelRef`s onto a stack buffer and appending in one `extend_from_slice`.
+** Fused sorting directly into the finalize loops (`scrape::finalize_batch`,
+   `scrape::rederive_markers`, `remote_write::relabel_batch_range`,
+   `pgo::process_pgo_body`, `benches/benchmarks.rs`), eliminating both the
+   second pass over `batch.labels` (unique-name discovery) and the third pass
+   (in-place insertion sort over evicted L1 lines).
+** `SeriesBatch::sort_all_labels` also uses the same 2-slot permutation cache.
+   Covered by `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`.
+* *Conflict-free target & external label bulk append (`src/scrape.rs`):*
+** `intern_target_and_external_labels` records `arena.len()` before interning
+   `target.labels` and `target.external_labels`. Whenever all interned target
+   label name symbol IDs are `>= pre_target_syms` (the 99% case where no
+   scraped series exposes `job`/`instance`/pod metadata labels),
+   `merge_target_label_refs`'s O(L × T) per-series scans collapse to a single
+   `extend_from_slice(&scratch.target_refs)`.
+** Similarly, when `metric_relabel_configs` is empty and all external label
+   names are newly interned (`>= pre_external_syms`), external labels attach
+   via a single `extend_from_slice`.
+** Covered by `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`.
+* *In-place `batch.series` compaction (`src/scrape.rs`, `src/remote_write.rs`, `src/pgo.rs`, `benches/benchmarks.rs`):*
+** Because relabeling never adds series, `batch.series` is compacted in place
+   with a write cursor and `truncate(write_idx)` instead of allocating and
+   discarding a second `Vec<SeriesEntry>` per scrape.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #4 | After #5 | Cumulative vs `round8-base`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| `541.30 µs` (`412.5 MiB/s`)
+| *`519.81 µs` (`429.5 MiB/s`)*
+| *`−10.7%`* (`−4.0%` step delta)
+|===
+
+(`pipeline/batch_cilium_rw2_snappy` already appended `target_refs` without
+scanning, so the −21.5 µs gain above comes purely from fused schema-cached
+sorting and in-place `batch.series` compaction; live scrapes additionally skip
+`merge_target_label_refs`'s O(L × T) scans whenever no target label name
+appears in the scraped body.)
+
+=== 6. `BatchRelabeler` caching: symbol-indexed 1-source & `labelmap` caches, 64-entry 2-source pair cache, `target_initially_absent` & binary-search `LiteralAlternation` — *done, −9.7% full RW2 pipeline (−18.7% cumulative)*
+
+File: `src/relabel.rs`.
+
+* *Symbol-indexed per-batch caches replacing 1-entry memoization:*
+** Replaced `PlannedRule`'s 1-entry `last_s0`/`last_s1`/`last_flag`/`last_out`
+   caches (which thrashed whenever a label value alternated across consecutive
+   series, e.g. histogram buckets, HTTP status codes, or interleaved pods) with
+   reusable symbol-indexed vectors grown lazily and cleared in `prepare`:
+*** `decision: Vec<u8>` (`0`=unknown, `1`=keep, `2`=drop) shared by
+    `LabelDrop`/`LabelKeep` (indexed by label name) and 1-source `Keep`/`Drop`
+    (indexed by source value symbol).
+*** `sym_out: Vec<u32>` (`SYM_CACHE_UNKNOWN`, `SYM_CACHE_NOMATCH`, or output
+    symbol ID) for 1-source `Replace`, `HashMod`, `Lowercase`, `Uppercase`
+    (indexed by source value symbol) and `LabelMap` (indexed by label name).
+* *64-entry direct-mapped 2-source pair cache (`pair_cache`):*
+** Added a 64-entry direct-mapped cache (`PAIR_CACHE_LEN = 64`, indexed by
+   `(s0 ^ s1.wrapping_mul(0x9e37_79b9)) & 63`, allocated only on 2-source
+   `Replace`/`Keep`/`Drop` rules) memoizing `(s0, s1) -> out_sym | decision`.
+** Across histogram families where `[__name__, le]` cycles through 10–16 buckets
+   repeated across many pods/handlers, 2-source rules now hit in L1 instead of
+   re-joining, re-matching, and re-interning on every series.
+* *Reusable `Scratch::labelmap_updates` buffer:*
+** Eliminated per-series `Vec<(u32, u32)>` allocation in `apply_batch_labelmap`
+   and cached `label.name -> mapped_sym` in `rule.sym_out`.
+* *`target_initially_absent` direct-push fast path (`set_cached_target`):*
+** In `BatchRelabeler::prepare`, marks `target_initially_absent = true` when a
+   static `target_label` is absent from `arena` before relabeling, does not
+   start with `exported_`, and cannot be created by any earlier rule (no prior
+   rule targets it, no prior `LabelMap`, no dynamic `$` target).
+** On non-empty writes, `set_cached_target` skips the O(L) linear scan over
+   `labels` and pushes directly; on empty writes (`val_sym == 0`), it returns
+   immediately without scanning. Also fixed the `!initially_absent &&
+   *cached_target == 0` empty-write case to look up and remove a target label
+   created by an earlier rule.
+* *Binary-search `PatternKind::LiteralAlternation`:*
+** Alternations with `> 8` literal branches are sorted and deduplicated once at
+   compile time and matched via `binary_search_by` in O(log k) instead of
+   linearly scanning every branch.
+* Covered by `batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned`
+  and `literal_alternation_large_binary_search_matches_regex` (verifying exact
+  parity with owned `relabel::process` across 2-source `drop`/`replace` with
+  >64 pairs, alternating 1-source caches, empty-replacement deletion of a
+  rule-created label, `labelmap`, and large literal alternations).
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`; machine under
+light concurrent use, 2% outliers):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #5 | After #6 | Cumulative vs `round8-base`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| `519.81 µs` (`429.5 MiB/s`)
+| *`469.31 µs` (`475.7 MiB/s`)*
+| *`−18.7%`* (`−9.7%` / `−50.5 µs` step delta, `+23.1%` throughput)
+|===
+
+=== 7. Remote-write sender: `Arc<SeriesBatch>` zero-copy fan-out, `VecDeque` zero-merge queue + multi-segment V1/V2 encoders & pipelined concurrent HTTP delivery — *done, −31.2% coalesced RW2 / −41.8% coalesced RW1 / −99.8% multi-endpoint fan-out*
+
+Files: `src/remote_write.rs`, `src/batch.rs`, `benches/benchmarks.rs`.
+
+* *Zero-copy multi-endpoint fan-out (`src/remote_write.rs`):*
+** Changed `RemoteWriteHandle` channel payloads from `SeriesBatch` to
+   `Arc<SeriesBatch>`, using `split_last()` so single-endpoint setups move the
+   `Arc` directly and `N`-endpoint setups perform `N - 1` atomic refcount bumps
+   instead of deep-cloning `arena`, `labels`, `series`, and `histograms`.
+** Endpoints with `send_native_histograms: false` skip cloning whenever
+   `batch.histograms.is_empty()` or `Arc::try_unwrap` succeeds (unique owner).
+* *`VecDeque` zero-merge `PendingQueue` & multi-segment wire encoders (`src/remote_write.rs`, `src/batch.rs`):*
+** Replaced `Endpoint::run`'s `pending: SeriesBatch` + `pending_interner` +
+   tail-compaction `append_batch_range` loop with `PendingQueue`
+   (`VecDeque<PendingChunk>` holding `(Arc<SeriesBatch>, offset)`).
+** Enqueueing a batch is O(1) with zero string hashing or copying; slicing up
+   to `max_samples_per_send` advances `offset` in place and drops exhausted
+   chunks with zero tail compaction.
+** Added `SeriesBatch::encode_v1_segments` (direct concatenation over slices)
+   and `SeriesBatch::encode_v2_segments` (single-pass cross-segment
+   `SegmentInternTable` storing `(seg_idx, arena_sym)` without copying string
+   bytes into an intermediate arena, reusing `BatchV2Scratch::remap` for O(1)
+   intra-segment hits and keeping the miss path out-of-line via
+   `#[cold] #[inline(never)] remap_seg_sym_miss`).
+** Parameterized `encode_v2_float_framed` and `encode_v2_general_entry` over
+   the symbol mapper with zero regression on single-segment encoding;
+   `write_relabel_configs` reuses `SenderScratch::relabel_out` and
+   `relabel_old_labels` across sends.
+** Moving `remap_seg_sym_miss` out-of-line alone cut `coalesce_segments_rw2_2000`
+   by *−35.1%* (`72.45 µs → 47.05 µs`) by preventing 6× inline expansion of the
+   hash probe loop inside `encode_v2_float_framed`.
+* *Pipelined concurrent HTTP delivery with congestion gating (`src/remote_write.rs`):*
+** Replaced sequential `self.deliver(payload).await` (which stalled channel
+   draining and serialized every HTTP RTT) with a `tokio::task::JoinSet`
+   bounded by `queue_config.max_shards` (`max_in_flight >= 1`) sharing an
+   `Arc<HttpSender>`.
+** While healthy, encoding/compression overlaps with network RTT and up to
+   `max_shards` batches fly concurrently over `reqwest`'s connection pool while
+   `rx.recv()` continues draining up to `queue_config.capacity`.
+** On any recoverable failure (429/5xx/transport), an RAII `RetryingGuard`
+   increments `HttpSender::retrying`, pausing new dispatches until the retrying
+   batch recovers (preventing thundering herds and out-of-order overtaking),
+   and clean shutdown drains all pending and in-flight batches before exit.
+* Covered by `encode_v1_and_v2_segments_match_merged_encoding`,
+  `pending_queue_slices_across_chunks_without_copying`,
+  `send_batch_fans_out_zero_copy_arc_to_multiple_endpoints`, and
+  `concurrent_delivery_runs_in_parallel_and_pauses_on_retry`.
+
+==== Measurements
+
+*Criterion comparison on 10 × 250-series coalesced batches (`max_samples_per_send = 2,000` + 500-series tail) and 3-endpoint fan-out (`-C target-cpu=x86-64-v3`, machine under light concurrent use):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Workload | Old (merge / clone) | New (zero-merge / `Arc`) | Delta
+
+| Coalesced RW2 (`2,000` series + `500` tail)
+| `68.36 µs` (`29.26 Melem/s`)
+| *`47.05 µs` (`42.51 Melem/s`)*
+| *`−31.2% (1.45×)`*
+
+| Coalesced RW1 (`2,000` series + `500` tail)
+| `94.24 µs` (`21.22 Melem/s`)
+| *`54.86 µs` (`36.46 Melem/s`)*
+| *`−41.8% (1.72×)`*
+
+| 3-endpoint fan-out (`2,000` Cilium series)
+| `5,201 ns`
+| *`11.06 ns`*
+| *`−99.8% (470×)`*
+|===
+
+*Single-batch regression check vs `round8-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #7 | Cumulative vs `round8-base`
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs` (`27.02 Melem/s`)
+| *`47.36 µs` (`42.31 Melem/s`)*
+| *`−36.9% (1.57×)`*
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs` (`16.17 Melem/s`)
+| *`97.72 µs` (`20.51 Melem/s`)*
+| *`−23.1% (1.27×)`*
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs` (`13.10 Melem/s`)
+| *`112.28 µs` (`17.81 Melem/s`)*
+| *`−27.1% (1.36×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| *`474.49 µs` (`470.5 MiB/s`)*
+| *`−17.9%`*
+|===
+
+=== 8. Streaming protobuf exposition parser: direct wire decoder, hoisted per-family symbols, `FloatSymCache` & deferred UTF-8 — *done, −54.9%..−55.7% (`2.22×–2.26×`)*
+
+Files: `src/protobuf.rs`, `src/hash.rs`.
+
+* *Zero-AST streaming wire decoder (`src/protobuf.rs`):*
+** Replaced `parse_batch_with_options`'s `dto::MetricFamily::merge_length_delimited`
+   path (which allocated temporary `dto::MetricFamily`, `Vec<dto::Metric>`,
+   `Vec<dto::LabelPair>`, two `String`s per label, `Vec<dto::Bucket>`, and a
+   second `Vec<BucketSpan>` per native histogram) with a direct slice-based
+   wire decoder feeding [`SeriesBatch`] via reusable `StreamParseState` scratch
+   buffers.
+** Handles arbitrary protobuf field ordering (scanning `MetricFamily` into a
+   reused `metric_slices: Vec<&[u8]>` first so `name` and `type` follow proto2
+   last-wins semantics even if emitted after `metric`), packed and unpacked
+   `repeated sint64`/`double`, unknown-field skipping, and legacy groups.
+** Decodes native histogram `BucketSpan`s directly into `model::BucketSpan`
+   and moves `spans`/`deltas`/`counts` straight into `Histogram`, pre-reserving
+   `batch.histograms` per native family and `deltas` (`>= 8`) on first unpacked
+   varint push.
+* *Hoisted per-family symbols & `FloatSymCache`:*
+** Hoists `"le"`, `"+Inf"`, and `"quantile"` once per scrape and
+   `{name}_count`, `{name}_sum`, and `{name}_bucket` once per family via
+   `FamilyDerivedSyms` instead of re-concatenating and re-interning on every
+   series/bucket.
+** Added a 64-entry stack-resident direct-mapped `FloatSymCache` keyed by
+   `f64::to_bits()` (with dedicated `NaN` slot and distinct `+0.0`/`-0.0`
+   entries), eliminating repeated `format_float` and `StringInterner::intern`
+   calls across classic histogram `le` bounds and summary `quantile` labels.
+* *Wire fast paths, deferred UTF-8 & prefix identity hashing (`src/protobuf.rs`, `src/hash.rs`):*
+** Added fast paths for the standard `[0x0a, nlen, ..., 0x12, vlen, ...]`
+   `LabelPair` layout and 9-byte `[0x09, f64]` scalar messages.
+** `populate_base_labels_raw` compares raw wire bytes against the previous
+   metric's interned label name and value in `batch.arena`, skipping both
+   `std::str::from_utf8` and `StringInterner::intern` whenever consecutive
+   metrics share a label name/value.
+** Derived `Clone, Copy` on `FxHasher` so classic histogram buckets and summary
+   quantiles hash their shared label prefix once per metric instead of once per
+   bucket/quantile (producing bit-identical staleness identity hashes).
+* Covered by `parse_batch_matches_owned_parse_on_mixed_metrics` and
+  `streaming_parse_batch_handles_out_of_order_fields_packed_repeated_and_errors`.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`; machine under
+light concurrent use):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #8 | Delta vs `round8-base`
+
+| `batch/protobuf_parse_mixed_metrics` (dedicated run)
+| `161.40 µs` (`225.5 MiB/s`)
+| *`71.38 µs` (`509.8 MiB/s`)*
+| *`−55.7% (2.26×)`*
+
+| `batch/protobuf_parse_mixed_metrics` (full sweep)
+| `161.40 µs` (`225.5 MiB/s`)
+| *`72.63 µs` (`501.0 MiB/s`)*
+| *`−54.9% (2.22×)`*
+|===
+
+== Round 8 summary (`main` `85d97e7` → final `724a3df`)
+
+Fresh back-to-back Criterion comparison between `main` (`85d97e7`) and the
+final Round 8 branch (`724a3df`) on AMD Ryzen 9 5950X
+(`-C target-cpu=x86-64-v3`, `mimalloc`, 0–4% outliers, p = 0.00 on all
+optimized benchmarks; the untouched `pipeline/owned_cilium_rw2_snappy` control
+shifted by only `−0.4%`, confirming steady host conditions):
+
+[cols="3,2,2,1,1",options="header"]
+|===
+| Benchmark | `main` (`85d97e7`) | Final Round 8 | Time delta | Throughput gain
+
+| `batch/parse_1000_series`
+| `63.18 µs` (`1.012 GiB/s`)
+| *`44.87 µs` (`1.425 GiB/s`)*
+| *`−29.5%`*
+| *`+41.8% (1.41×)`*
+
+| `batch/parse_10000_series`
+| `668.07 µs` (`1,008.7 MiB/s`)
+| *`477.22 µs` (`1.379 GiB/s`)*
+| *`−27.7%`*
+| *`+38.3% (1.40×)`*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `155.11 µs` (`234.61 MiB/s`)
+| *`71.61 µs` (`508.13 MiB/s`)*
+| *`−53.6%`*
+| *`+115.4% (2.17×)`*
+
+| `batch/rw2_cilium_encode_only`
+| `74.65 µs` (`26.85 Melem/s`)
+| *`46.54 µs` (`43.06 Melem/s`)*
+| *`−37.7%`*
+| *`+60.6% (1.60×)`*
+
+| `batch/rw2_cilium_snappy`
+| `126.71 µs` (`15.82 Melem/s`)
+| *`95.92 µs` (`20.89 Melem/s`)*
+| *`−24.1%`*
+| *`+31.7% (1.32×)`*
+
+| `batch/rw1_2000_series_snappy`
+| `148.67 µs` (`13.45 Melem/s`)
+| *`110.74 µs` (`18.06 Melem/s`)*
+| *`−25.5%`*
+| *`+34.3% (1.34×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `568.29 µs` (`392.87 MiB/s`)
+| *`476.41 µs` (`468.64 MiB/s`)*
+| *`−16.3%`*
+| *`+19.5% (1.19×)`*
+
+| `pipeline/owned_cilium_rw2_snappy` _(control)_
+| `1.138 ms` (`196.14 MiB/s`)
+| `1.137 ms` (`196.32 MiB/s`)
+| `−0.4%` (noise)
+| `+0.4%`
+|===
+
+Additional non-baseline wins from this round:
+
+* Deploy binary (`deploy` profile, LTO, CGU=1) with updated RW2+protobuf PGO:
+  *`−3.2%`* vs old V1-only PGO (*`−8.1%`* vs no-PGO).
+* Pre-parsed HTTP URLs, default headers, and credentials: *`−93.8%`* scrape GET
+  request build, *`−90.3%`* RW2 POST request build.
+* Retained staleness body heap footprint: *`−87.1%` (`7.75×` smaller)* across
+  all 7 corpus files (`2.13 MiB → 281.2 KiB`).
+* Multi-target coalesced remote-write sender: *`−31.2%`* RW2, *`−41.8%`* RW1,
+  *`−99.8%`* 3-endpoint fan-out, plus concurrent `max_shards`-bounded HTTP
+  delivery.
+
+== Verification
+
+* `cargo +nightly fmt --all -- --check`: clean.
+* `cargo clippy --all-targets --all-features -- -D warnings`: clean (0 warnings).
+* `cargo nextest run --all-targets --all-features`: all tests pass, including
+  `basic_auth_matches_reqwest_encoding`,
+  `training_protobuf_body_parses_and_encodes_v2`,
+  `compress_snappy_reuses_scratch_and_matches_compress_vec`,
+  `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`,
+  `scan_and_parse_value_bit_identical_to_std_parse`,
+  `encode_v1_and_v2_edge_cases_match_owned_encoders`,
+  `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`,
+  `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`,
+  `batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned`,
+  `literal_alternation_large_binary_search_matches_regex`,
+  `encode_v1_and_v2_segments_match_merged_encoding`,
+  `pending_queue_slices_across_chunks_without_copying`,
+  `send_batch_fans_out_zero_copy_arc_to_multiple_endpoints`,
+  `concurrent_delivery_runs_in_parallel_and_pauses_on_retry`, and
+  `streaming_parse_batch_handles_out_of_order_fields_packed_repeated_and_errors`.

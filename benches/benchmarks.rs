@@ -39,6 +39,7 @@ use prometheus_scrape_rs::{
     },
     remote_write::{
         V2Scratch,
+        compress_snappy,
         encode_v2_into,
     },
 };
@@ -438,6 +439,7 @@ fn bench_batch_encode(c: &mut Criterion) {
     });
     group.bench_function("rw2_cilium_snappy", |b| {
         let mut proto_buf = Vec::new();
+        let mut compress_buf = Vec::new();
         let mut scratch = BatchV2Scratch::default();
         let mut encoder = snap::raw::Encoder::new();
         b.iter(|| {
@@ -447,11 +449,9 @@ fn bench_batch_encode(c: &mut Criterion) {
                 &mut proto_buf,
                 &mut scratch,
             );
-            black_box(
-                encoder
-                    .compress_vec(&proto_buf)
-                    .expect("snappy compress cannot fail"),
-            );
+            let compressed = compress_snappy(&mut encoder, &proto_buf, &mut compress_buf)
+                .expect("snappy compress cannot fail");
+            black_box(bytes::Bytes::copy_from_slice(compressed));
         });
     });
 
@@ -460,15 +460,14 @@ fn bench_batch_encode(c: &mut Criterion) {
     group.throughput(Throughput::Elements(v1_batch.len() as u64));
     group.bench_function("rw1_2000_series_snappy", |b| {
         let mut proto_buf = Vec::new();
+        let mut compress_buf = Vec::new();
         let mut encoder = snap::raw::Encoder::new();
         b.iter(|| {
             proto_buf.clear();
             black_box(&v1_batch).encode_v1_into(0..v1_batch.len(), &mut proto_buf);
-            black_box(
-                encoder
-                    .compress_vec(&proto_buf)
-                    .expect("snappy compress cannot fail"),
-            );
+            let compressed = compress_snappy(&mut encoder, &proto_buf, &mut compress_buf)
+                .expect("snappy compress cannot fail");
+            black_box(bytes::Bytes::copy_from_slice(compressed));
         });
     });
     group.finish();
@@ -520,13 +519,18 @@ fn run_batch_cilium_relabel(
         }));
     s.relabeler.prepare(configs, &batch.arena, &s.interner);
     let old_labels = std::mem::take(&mut batch.labels);
-    let old_series = std::mem::take(&mut batch.series);
     batch
         .labels
-        .reserve(old_labels.len() + old_series.len() * target_labels.len());
-    batch.series.reserve(old_series.len());
-    for entry in old_series {
+        .reserve(old_labels.len() + batch.series.len() * target_labels.len());
+    s.sort_scratch.reset();
+    let mut write_idx = 0usize;
+    let total = batch.series.len();
+    for read_idx in 0..total {
+        let entry = &batch.series[read_idx];
         let start = entry.label_start as usize;
+        let histogram_idx = entry.histogram_idx;
+        let sample = entry.sample.clone();
+        let identity_hash = entry.identity_hash;
         s.line_labels.clear();
         s.line_labels
             .extend_from_slice(&old_labels[start..start + entry.label_len as usize]);
@@ -541,16 +545,18 @@ fn run_batch_cilium_relabel(
         }
         let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(s.line_labels.len()).unwrap_or(u32::MAX);
-        batch.labels.extend_from_slice(&s.line_labels);
-        batch.series.push(SeriesEntry {
+        s.sort_scratch
+            .push_sorted(&batch.arena, &s.line_labels, &mut batch.labels);
+        batch.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
-            histogram_idx: entry.histogram_idx,
-            sample: entry.sample,
-            identity_hash: entry.identity_hash,
-        });
+            histogram_idx,
+            sample,
+            identity_hash,
+        };
+        write_idx += 1;
     }
-    batch.sort_all_labels(&mut s.sort_scratch);
+    batch.series.truncate(write_idx);
     batch
 }
 
@@ -598,6 +604,7 @@ fn bench_full_pipeline(c: &mut Criterion) {
 
     group.bench_function("batch_cilium_rw2_snappy", |b| {
         let mut proto_buf = Vec::new();
+        let mut compress_buf = Vec::new();
         let mut v2_scratch = BatchV2Scratch::default();
         let mut scratch = BenchBatchScratch::default();
         let mut encoder = snap::raw::Encoder::new();
@@ -610,11 +617,168 @@ fn bench_full_pipeline(c: &mut Criterion) {
             );
             proto_buf.clear();
             batch.encode_v2_into(0..batch.len(), &mut proto_buf, &mut v2_scratch);
-            black_box(
-                encoder
-                    .compress_vec(&proto_buf)
-                    .expect("snappy compress cannot fail"),
+            let compressed = compress_snappy(&mut encoder, &proto_buf, &mut compress_buf)
+                .expect("snappy compress cannot fail");
+            black_box(bytes::Bytes::copy_from_slice(compressed));
+        });
+    });
+
+    group.finish();
+}
+
+fn make_coalesce_batches() -> Vec<SeriesBatch> {
+    (0..10)
+        .map(|target_idx| {
+            let mut body = scrape_body(250);
+            body = body.replace("h0", &format!("t{target_idx}_h0"));
+            let mut interner = StringInterner::default();
+            let mut batch = parser::parse_batch_with_options(
+                &body,
+                1_700_000_000_000,
+                true,
+                false,
+                &mut interner,
+            )
+            .expect("parses");
+            let mut sort = SortScratch::default();
+            batch.sort_all_labels(&mut sort);
+            batch
+        })
+        .collect()
+}
+
+fn collect_segments<'a>(
+    batches: &'a [SeriesBatch],
+    limit: usize,
+    out: &mut Vec<(&'a SeriesBatch, std::ops::Range<usize>)>,
+) {
+    out.clear();
+    let mut rem = limit;
+    for batch in batches {
+        if rem == 0 {
+            break;
+        }
+        let take = batch.len().min(rem);
+        out.push((batch, 0..take));
+        rem -= take;
+    }
+}
+
+fn bench_sender_coalesce(c: &mut Criterion) {
+    // 10 target scrapes of 250 series each (= 2,500 series), flushed at
+    // max_samples_per_send = 2,000 leaving a 500-series tail remainder.
+    let small_batches = make_coalesce_batches();
+    let total_series: usize = small_batches.iter().map(SeriesBatch::len).sum();
+    let flush_count = 2_000usize.min(total_series);
+
+    let mut group = c.benchmark_group("sender");
+    group.throughput(Throughput::Elements(flush_count as u64));
+
+    group.bench_function("coalesce_merge_rw2_2000", |b| {
+        let mut pending = SeriesBatch::default();
+        let mut pending_interner = StringInterner::default();
+        let mut merge_remap = Vec::new();
+        let mut v2 = BatchV2Scratch::default();
+        let mut proto_buf = Vec::new();
+        b.iter(|| {
+            pending.clear();
+            pending_interner.clear();
+            for batch in black_box(&small_batches) {
+                pending.append_batch(batch, &mut pending_interner, &mut merge_remap);
+            }
+            proto_buf.clear();
+            pending.encode_v2_into(0..flush_count, &mut proto_buf, &mut v2);
+            let mut compacted = SeriesBatch::default();
+            pending_interner.clear();
+            compacted.append_batch_range(
+                &pending,
+                flush_count..pending.len(),
+                &mut pending_interner,
+                &mut merge_remap,
             );
+            black_box((proto_buf.len(), compacted.len()));
+        });
+    });
+
+    group.bench_function("coalesce_segments_rw2_2000", |b| {
+        let mut v2 = BatchV2Scratch::default();
+        let mut proto_buf = Vec::new();
+        let mut segs = Vec::with_capacity(10);
+        b.iter(|| {
+            collect_segments(black_box(&small_batches), flush_count, &mut segs);
+            proto_buf.clear();
+            SeriesBatch::encode_v2_segments(&segs, &mut proto_buf, &mut v2);
+            black_box(proto_buf.len());
+        });
+    });
+
+    group.bench_function("coalesce_merge_rw1_2000", |b| {
+        let mut pending = SeriesBatch::default();
+        let mut pending_interner = StringInterner::default();
+        let mut merge_remap = Vec::new();
+        let mut proto_buf = Vec::new();
+        b.iter(|| {
+            pending.clear();
+            pending_interner.clear();
+            for batch in black_box(&small_batches) {
+                pending.append_batch(batch, &mut pending_interner, &mut merge_remap);
+            }
+            proto_buf.clear();
+            pending.encode_v1_into(0..flush_count, &mut proto_buf);
+            let mut compacted = SeriesBatch::default();
+            pending_interner.clear();
+            compacted.append_batch_range(
+                &pending,
+                flush_count..pending.len(),
+                &mut pending_interner,
+                &mut merge_remap,
+            );
+            black_box((proto_buf.len(), compacted.len()));
+        });
+    });
+
+    group.bench_function("coalesce_segments_rw1_2000", |b| {
+        let mut proto_buf = Vec::new();
+        let mut segs = Vec::with_capacity(10);
+        b.iter(|| {
+            collect_segments(black_box(&small_batches), flush_count, &mut segs);
+            proto_buf.clear();
+            SeriesBatch::encode_v1_segments(&segs, &mut proto_buf);
+            black_box(proto_buf.len());
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_sender_fanout(c: &mut Criterion) {
+    // 3-endpoint fan-out of a 2,000-series batch: deep clone vs Arc::clone.
+    let body = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pgo-corpus/cilium-agent.prom"),
+    )
+    .expect("committed corpus is readable");
+    let mut interner = StringInterner::default();
+    let cilium_batch =
+        parser::parse_batch_with_options(&body, 1_700_000_000_000, true, false, &mut interner)
+            .expect("corpus parses");
+
+    let mut group = c.benchmark_group("sender");
+    group.throughput(Throughput::Elements(cilium_batch.len() as u64));
+
+    group.bench_function("fanout_3_clone", |b| {
+        b.iter(|| {
+            let b1 = black_box(&cilium_batch).clone();
+            let b2 = black_box(&cilium_batch).clone();
+            black_box((b1.len(), b2.len()));
+        });
+    });
+
+    group.bench_function("fanout_3_arc", |b| {
+        let shared = std::sync::Arc::new(cilium_batch.clone());
+        b.iter(|| {
+            let a1 = std::sync::Arc::clone(black_box(&shared));
+            let a2 = std::sync::Arc::clone(black_box(&shared));
+            black_box((a1.len(), a2.len()));
         });
     });
 
@@ -630,6 +794,8 @@ criterion_group!(
     bench_protobuf_parse,
     bench_batch_parse,
     bench_batch_encode,
-    bench_full_pipeline
+    bench_full_pipeline,
+    bench_sender_coalesce,
+    bench_sender_fanout
 );
 criterion_main!(benches);
