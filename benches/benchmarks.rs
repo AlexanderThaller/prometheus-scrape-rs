@@ -794,6 +794,50 @@ fn bench_sender_fanout(c: &mut Criterion) {
         });
     });
 
+    let mut sorted_cilium = cilium_batch;
+    let mut sort = SortScratch::default();
+    sorted_cilium.sort_all_labels(&mut sort);
+    let shared_cilium = std::sync::Arc::new(sorted_cilium);
+    let taken = vec![(
+        std::sync::Arc::clone(&shared_cilium),
+        0..shared_cilium.len(),
+    )];
+    let filter_configs: Vec<RelabelConfig> = serde_saphyr::from_str(
+        r#"
+- source_labels: [__name__]
+  regex: "go_.*"
+  action: drop
+- source_labels: [__name__]
+  regex: "cilium_.*"
+  action: keep
+"#,
+    )
+    .expect("valid yaml");
+
+    group.bench_function("write_relabel_v2_merge_baseline", |b| {
+        let mut scratch = prometheus_scrape_rs::remote_write::BenchWriteRelabelScratch::default();
+        b.iter(|| {
+            black_box(prometheus_scrape_rs::remote_write::bench_write_relabel_v2(
+                black_box(&taken),
+                &filter_configs,
+                &mut scratch,
+                true,
+            ))
+        });
+    });
+
+    group.bench_function("write_relabel_v2_zero_copy", |b| {
+        let mut scratch = prometheus_scrape_rs::remote_write::BenchWriteRelabelScratch::default();
+        b.iter(|| {
+            black_box(prometheus_scrape_rs::remote_write::bench_write_relabel_v2(
+                black_box(&taken),
+                &filter_configs,
+                &mut scratch,
+                false,
+            ))
+        });
+    });
+
     group.finish();
 }
 

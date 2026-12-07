@@ -119,6 +119,27 @@ impl StringArena {
         &self.bytes[start..end]
     }
 
+    /// Linearly search the arena for `text`, returning its symbol ID if
+    /// present. Used once per batch by read-only relabel preparation when no
+    /// [`StringInterner`] is attached to the arena.
+    #[must_use]
+    pub fn find(&self, text: &str) -> Option<u32> {
+        if text.is_empty() {
+            return Some(0);
+        }
+        let needle = text.as_bytes();
+        let needle_len = u32::try_from(needle.len()).ok()?;
+        let raw = self.bytes.as_bytes();
+        for (idx, pair) in self.offsets.windows(2).enumerate().skip(1) {
+            let start = pair[0];
+            let end = pair[1];
+            if end - start == needle_len && &raw[start as usize..end as usize] == needle {
+                return u32::try_from(idx).ok();
+            }
+        }
+        None
+    }
+
     /// Append a new non-empty string unconditionally and return its symbol ID.
     /// Callers must ensure `text` is not already present (via
     /// [`StringInterner`]).
@@ -877,6 +898,16 @@ impl SeriesBatch {
             return;
         }
         let total_series: usize = segments.iter().map(|(_, r)| r.len()).sum();
+        // Fast path when all segments slice the same underlying `SeriesBatch`
+        // (e.g. after filter-only `write_relabel_configs` splits one batch into
+        // surviving runs): use the single-arena zero-hash remap path.
+        if let Some((first_batch, _)) = segments.first()
+            && segments.iter().all(|(b, _)| std::ptr::eq(*b, *first_batch))
+        {
+            first_batch.encode_v2_same_batch_segments(segments, total_series, buf, scratch);
+            return;
+        }
+
         scratch.series_buf.clear();
         let est = total_series.saturating_mul(36);
         if scratch.series_buf.capacity() < est {
@@ -888,13 +919,19 @@ impl SeriesBatch {
 
         let mut frame = [0u8; 384];
         let mut cached_ts = CachedTs::default();
+        let mut prev_batch: Option<*const Self> = None;
+        let mut generation = 0u16;
         for (seg_idx, (batch, range)) in segments.iter().enumerate() {
             let slice = &batch.series[range.clone()];
             if slice.is_empty() {
                 continue;
             }
             let seg_idx_u32 = u32::try_from(seg_idx).unwrap_or(0);
-            let generation = scratch.bump_remap(batch.arena.len());
+            let batch_ptr = std::ptr::from_ref(*batch);
+            if prev_batch != Some(batch_ptr) {
+                generation = scratch.bump_remap(batch.arena.len());
+                prev_batch = Some(batch_ptr);
+            }
             for entry in slice {
                 let labels = batch.entry_labels(entry);
                 let sym_count = scratch.multi_symbols.len();
@@ -945,6 +982,56 @@ impl SeriesBatch {
         write_v2_segment_symbols(
             segments,
             &scratch.multi_symbols,
+            scratch.series_buf.len(),
+            buf,
+        );
+        buf.extend_from_slice(&scratch.series_buf);
+    }
+
+    fn encode_v2_same_batch_segments(
+        &self,
+        segments: &[(&Self, Range<usize>)],
+        total_series: usize,
+        buf: &mut Vec<u8>,
+        scratch: &mut BatchV2Scratch,
+    ) {
+        scratch.prepare(self.arena.len(), total_series);
+        scratch.symbol_ids.push(0);
+        let generation = scratch.generation;
+        let mut frame = [0u8; 384];
+        let mut cached_ts = CachedTs::default();
+        for (_, range) in segments {
+            for entry in &self.series[range.clone()] {
+                let labels = self.entry_labels(entry);
+                let sym_count = scratch.symbol_ids.len();
+                if entry.histogram_idx == 0 && labels.len() <= 32 {
+                    encode_v2_float_framed(
+                        labels,
+                        &entry.sample,
+                        sym_count,
+                        &mut cached_ts,
+                        &mut frame,
+                        &mut scratch.series_buf,
+                        |sym| {
+                            remap_sym(sym, &mut scratch.remap, generation, &mut scratch.symbol_ids)
+                        },
+                    );
+                } else {
+                    encode_v2_general_entry(
+                        labels,
+                        &entry.sample,
+                        self.entry_histogram(entry),
+                        &mut scratch.series_buf,
+                        |sym| {
+                            remap_sym(sym, &mut scratch.remap, generation, &mut scratch.symbol_ids)
+                        },
+                    );
+                }
+            }
+        }
+        write_v2_symbols(
+            &self.arena,
+            &scratch.symbol_ids,
             scratch.series_buf.len(),
             buf,
         );

@@ -96,4 +96,47 @@ Files: `src/config.rs`, `src/sd_k8s.rs`, `src/sd.rs`, `src/scrape.rs`,
   (`18.03 Melem/s`, ~55 ns per target group; exact before/after vs `origin/main`
   captured in the final sweep below).
 
+=== 2. Remote-write `write_relabel_configs`: zero-copy filter-only segment path & order-preserving sort skip — *done, −41.6% (1.71×) filter+RW2 encode*
+
+Files: `src/batch.rs`, `src/relabel.rs`, `src/remote_write.rs`,
+`benches/benchmarks.rs`.
+
+* *Zero-copy filter-only `write_relabel_configs` (`Keep`, `Drop`, `KeepEqual`, `DropEqual`):*
+** Previously, any remote-write endpoint with `write_relabel_configs` merged
+   every taken segment via `append_batch_range` into `relabel_out` (re-interning
+   every string, copying every `LabelRef`, and cloning every `Histogram`, even
+   for dropped series), then relabeled and re-sorted all surviving series before
+   encoding.
+** Added `StringArena::find` and `BatchRelabeler::{is_filter_only, prepare_readonly, keep_readonly}`
+   to evaluate filter-only rule chains directly on each source `SeriesBatch`'s
+   read-only `StringArena` (preserving `SourceSlot.last_pos` hints, `decision`
+   caches, `pair_cache`, and dead-rule elision).
+** `filter_taken_segments` coalesces surviving series indices into contiguous
+   `(&SeriesBatch, Range<usize>)` slices and feeds them straight to
+   `SeriesBatch::encode_v1_segments` / `encode_v2_segments` — zero string
+   copies, zero interning, zero label copies, zero sorting, and zero histogram
+   clones.
+** Added a same-batch zero-hash fast path (`encode_v2_same_batch_segments`) and
+   warm-generation `remap` reuse across adjacent slices of the same batch in
+   `SeriesBatch::encode_v2_segments`.
+* *Order-preserving sort skip on general `write_relabel_configs`:*
+** Added `BatchRelabeler::preserves_label_order` (`Keep`/`Drop`/`KeepEqual`/
+   `DropEqual`/`LabelDrop`/`LabelKeep`); when true, `relabel_taken_segments`
+   appends `relabel_labels` directly without running `SortScratch::push_sorted`.
+* Covered by `filter_only_write_relabel_matches_general_path_byte_for_byte`.
+
+==== Measurements
+
+*Criterion comparison (`-C target-cpu=x86-64-v3`), 2,004 Cilium series with `drop go_.*` + `keep cilium_.*` → RW2 encode:*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Merge + relabel + sort + encode | Zero-copy filter + encode | Speedup
+
+| `sender/write_relabel_v2`
+| `85.66 µs` (`23.39 Melem/s`)
+| *`50.02 µs` (`40.06 Melem/s`)*
+| *`−41.6%`* (`1.71×`)
+|===
+
 == Verification

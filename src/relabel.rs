@@ -491,6 +491,126 @@ impl BatchRelabeler {
         }
     }
 
+    /// Whether every rule in `configs` only keeps or drops whole series without
+    /// modifying any labels (enabling zero-copy direct segment filtering).
+    #[must_use]
+    pub fn is_filter_only(configs: &[RelabelConfig]) -> bool {
+        configs.iter().all(|c| {
+            matches!(
+                c.action,
+                Action::Keep | Action::Drop | Action::KeepEqual | Action::DropEqual
+            )
+        })
+    }
+
+    /// Whether every rule in `configs` preserves an already-sorted label order
+    /// (only dropping series or removing existing labels, never adding or
+    /// renaming labels).
+    #[must_use]
+    pub fn preserves_label_order(configs: &[RelabelConfig]) -> bool {
+        configs.iter().all(|c| {
+            matches!(
+                c.action,
+                Action::Keep
+                    | Action::Drop
+                    | Action::KeepEqual
+                    | Action::DropEqual
+                    | Action::LabelDrop
+                    | Action::LabelKeep
+            )
+        })
+    }
+
+    /// Whether the most recent `prepare` / `prepare_readonly` proved every
+    /// series in the batch is dropped.
+    #[must_use]
+    #[inline]
+    pub fn drops_all(&self) -> bool {
+        self.drops_all
+    }
+
+    /// Resolve a filter-only rule chain (`Keep`/`Drop`/`KeepEqual`/`DropEqual`)
+    /// directly against a read-only [`StringArena`] (without a
+    /// [`StringInterner`]), for zero-copy per-segment filtering in
+    /// remote-write.
+    pub fn prepare_readonly(&mut self, configs: &[RelabelConfig], arena: &StringArena) {
+        debug_assert!(Self::is_filter_only(configs));
+        self.rules.resize_with(configs.len(), PlannedRule::default);
+        self.drops_all = false;
+        for (rule, config) in self.rules.iter_mut().zip(configs) {
+            rule.sources.clear();
+            let mut all_sources_absent = !config.source_labels.is_empty();
+            for src in &config.source_labels {
+                let sym = match arena.find(src) {
+                    Some(s) => {
+                        all_sources_absent = false;
+                        s
+                    }
+                    None => SYM_ABSENT,
+                };
+                rule.sources.push(SourceSlot { sym, last_pos: 0 });
+            }
+            rule.target_kind = TargetKind::PlainValid;
+            rule.target_sym = if matches!(config.action, Action::KeepEqual | Action::DropEqual) {
+                arena.find(&config.target_label).unwrap_or(0)
+            } else {
+                0
+            };
+            rule.target_initially_absent = false;
+            rule.mode = classify_rule_mode(config, rule.target_kind, all_sources_absent);
+            if rule.mode == RuleMode::DropAll {
+                self.drops_all = true;
+            }
+            if rule.mode == RuleMode::Active && matches!(config.action, Action::Keep | Action::Drop)
+            {
+                rule.decision.clear();
+                if config.source_labels.len() == 2 {
+                    if rule.pair_cache.len() == PAIR_CACHE_LEN {
+                        rule.pair_cache.fill(PairCacheEntry::default());
+                    } else {
+                        rule.pair_cache.clear();
+                        rule.pair_cache
+                            .resize(PAIR_CACHE_LEN, PairCacheEntry::default());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluate a filter-only rule chain (prepared via
+    /// [`Self::prepare_readonly`]) directly against `labels` and `arena`
+    /// without copying or mutating them.
+    #[inline]
+    pub fn keep_readonly(
+        &mut self,
+        labels: &[LabelRef],
+        arena: &StringArena,
+        configs: &[RelabelConfig],
+    ) -> bool {
+        debug_assert_eq!(self.rules.len(), configs.len());
+        if self.drops_all {
+            return false;
+        }
+        for (rule, config) in self.rules.iter_mut().zip(configs) {
+            if rule.mode == RuleMode::Skip {
+                continue;
+            }
+            let keep = match config.action {
+                Action::Keep | Action::Drop => {
+                    apply_planned_keep_drop(labels, arena, None, rule, config, &mut self.scratch)
+                }
+                Action::KeepEqual | Action::DropEqual => {
+                    apply_planned_equal(labels, arena, None, rule, config, &mut self.scratch)
+                }
+                _ => true,
+            };
+            if !keep {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Apply `configs` (previously passed to [`Self::prepare`]) in place to
     /// `labels`. Returns `false` when the series is dropped; empty-valued
     /// labels (`value == 0`) are removed afterwards.
@@ -552,13 +672,13 @@ fn classify_rule_mode(
 fn resolve_source_val_sym(
     labels: &[LabelRef],
     arena: &StringArena,
-    interner: &StringInterner,
+    interner: Option<&StringInterner>,
     slot: &mut SourceSlot,
     name: &str,
 ) -> u32 {
     let sym = match slot.sym {
         SYM_ABSENT => return 0,
-        SYM_DYNAMIC => match interner.lookup(arena, name) {
+        SYM_DYNAMIC => match interner.and_then(|table| table.lookup(arena, name)) {
             Some(s) => {
                 slot.sym = s;
                 s
@@ -588,7 +708,7 @@ fn resolve_source_val_sym(
 fn join_planned<'a>(
     labels: &[LabelRef],
     arena: &'a StringArena,
-    interner: &StringInterner,
+    interner: Option<&StringInterner>,
     sources: &mut [SourceSlot],
     source_labels: &[String],
     separator: &str,
@@ -676,10 +796,10 @@ fn apply_planned(
     match config.action {
         Action::Replace => apply_planned_replace(labels, arena, interner, rule, config, scratch),
         Action::Keep | Action::Drop => {
-            return apply_planned_keep_drop(labels, arena, interner, rule, config, scratch);
+            return apply_planned_keep_drop(labels, arena, Some(interner), rule, config, scratch);
         }
         Action::KeepEqual | Action::DropEqual => {
-            return apply_planned_equal(labels, arena, interner, rule, config, scratch);
+            return apply_planned_equal(labels, arena, Some(interner), rule, config, scratch);
         }
         Action::LabelDrop | Action::LabelKeep => {
             let keep_on_match = matches!(config.action, Action::LabelKeep);
@@ -724,7 +844,7 @@ fn eval_decision_miss(
 fn apply_planned_keep_drop(
     labels: &[LabelRef],
     arena: &StringArena,
-    interner: &StringInterner,
+    interner: Option<&StringInterner>,
     rule: &mut PlannedRule,
     config: &RelabelConfig,
     scratch: &mut Scratch,
@@ -800,7 +920,7 @@ fn apply_planned_keep_drop(
 fn apply_planned_equal(
     labels: &[LabelRef],
     arena: &StringArena,
-    interner: &StringInterner,
+    interner: Option<&StringInterner>,
     rule: &mut PlannedRule,
     config: &RelabelConfig,
     scratch: &mut Scratch,
@@ -817,7 +937,7 @@ fn apply_planned_equal(
     let target_sym = if rule.target_sym != 0 {
         Some(rule.target_sym)
     } else {
-        let found = interner.lookup(arena, &config.target_label);
+        let found = interner.and_then(|table| table.lookup(arena, &config.target_label));
         if let Some(s) = found {
             rule.target_sym = s;
         }
@@ -849,7 +969,7 @@ fn apply_planned_transform(
         let val_sym = resolve_source_val_sym(
             labels,
             arena,
-            interner,
+            Some(interner),
             &mut rule.sources[0],
             &config.source_labels[0],
         );
@@ -881,7 +1001,7 @@ fn apply_planned_transform(
         let joined = join_planned(
             labels,
             arena,
-            interner,
+            Some(interner),
             &mut rule.sources,
             &config.source_labels,
             &config.separator,
@@ -1074,7 +1194,7 @@ fn apply_planned_replace(
         let joined = join_planned(
             labels,
             arena,
-            interner,
+            Some(interner),
             &mut rule.sources,
             &config.source_labels,
             &config.separator,
@@ -1118,7 +1238,7 @@ fn apply_planned_replace_1(
     let s0 = resolve_source_val_sym(
         labels,
         arena,
-        interner,
+        Some(interner),
         &mut rule.sources[0],
         &config.source_labels[0],
     );
@@ -1217,14 +1337,14 @@ fn apply_planned_replace_2(
     let s0 = resolve_source_val_sym(
         labels,
         arena,
-        interner,
+        Some(interner),
         &mut rule.sources[0],
         &config.source_labels[0],
     );
     let s1 = resolve_source_val_sym(
         labels,
         arena,
-        interner,
+        Some(interner),
         &mut rule.sources[1],
         &config.source_labels[1],
     );
@@ -1295,7 +1415,7 @@ fn apply_planned_replace_n(
     let _ = join_planned(
         labels,
         arena,
-        interner,
+        Some(interner),
         &mut rule.sources,
         &config.source_labels,
         &config.separator,
