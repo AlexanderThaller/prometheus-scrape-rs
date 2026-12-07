@@ -39,6 +39,7 @@ use prometheus_scrape_rs::{
     },
     remote_write::{
         V2Scratch,
+        compress_snappy,
         encode_v2_into,
     },
 };
@@ -438,6 +439,7 @@ fn bench_batch_encode(c: &mut Criterion) {
     });
     group.bench_function("rw2_cilium_snappy", |b| {
         let mut proto_buf = Vec::new();
+        let mut compress_buf = Vec::new();
         let mut scratch = BatchV2Scratch::default();
         let mut encoder = snap::raw::Encoder::new();
         b.iter(|| {
@@ -447,11 +449,9 @@ fn bench_batch_encode(c: &mut Criterion) {
                 &mut proto_buf,
                 &mut scratch,
             );
-            black_box(
-                encoder
-                    .compress_vec(&proto_buf)
-                    .expect("snappy compress cannot fail"),
-            );
+            let compressed = compress_snappy(&mut encoder, &proto_buf, &mut compress_buf)
+                .expect("snappy compress cannot fail");
+            black_box(bytes::Bytes::copy_from_slice(compressed));
         });
     });
 
@@ -460,15 +460,14 @@ fn bench_batch_encode(c: &mut Criterion) {
     group.throughput(Throughput::Elements(v1_batch.len() as u64));
     group.bench_function("rw1_2000_series_snappy", |b| {
         let mut proto_buf = Vec::new();
+        let mut compress_buf = Vec::new();
         let mut encoder = snap::raw::Encoder::new();
         b.iter(|| {
             proto_buf.clear();
             black_box(&v1_batch).encode_v1_into(0..v1_batch.len(), &mut proto_buf);
-            black_box(
-                encoder
-                    .compress_vec(&proto_buf)
-                    .expect("snappy compress cannot fail"),
-            );
+            let compressed = compress_snappy(&mut encoder, &proto_buf, &mut compress_buf)
+                .expect("snappy compress cannot fail");
+            black_box(bytes::Bytes::copy_from_slice(compressed));
         });
     });
     group.finish();
@@ -598,6 +597,7 @@ fn bench_full_pipeline(c: &mut Criterion) {
 
     group.bench_function("batch_cilium_rw2_snappy", |b| {
         let mut proto_buf = Vec::new();
+        let mut compress_buf = Vec::new();
         let mut v2_scratch = BatchV2Scratch::default();
         let mut scratch = BenchBatchScratch::default();
         let mut encoder = snap::raw::Encoder::new();
@@ -610,11 +610,9 @@ fn bench_full_pipeline(c: &mut Criterion) {
             );
             proto_buf.clear();
             batch.encode_v2_into(0..batch.len(), &mut proto_buf, &mut v2_scratch);
-            black_box(
-                encoder
-                    .compress_vec(&proto_buf)
-                    .expect("snappy compress cannot fail"),
-            );
+            let compressed = compress_snappy(&mut encoder, &proto_buf, &mut compress_buf)
+                .expect("snappy compress cannot fail");
+            black_box(bytes::Bytes::copy_from_slice(compressed));
         });
     });
 

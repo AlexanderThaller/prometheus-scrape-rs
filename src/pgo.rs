@@ -117,8 +117,12 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
         batch.sort_all_labels(&mut state.sort_scratch);
         state.proto_buf.clear();
         batch.encode_v2_into(0..batch.len(), &mut state.proto_buf, &mut state.v2_scratch);
-        let compressed = state.encoder.compress_vec(&state.proto_buf)?;
-        checksum.0.write(&compressed);
+        let compressed = crate::remote_write::compress_snappy(
+            &mut state.encoder,
+            &state.proto_buf,
+            &mut state.compress_buf,
+        )?;
+        checksum.0.write(compressed);
     }
 
     // Config parsing is startup-only but cheap to include.
@@ -138,6 +142,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
 
 struct PgoState {
     proto_buf: Vec<u8>,
+    compress_buf: Vec<u8>,
     v2_scratch: BatchV2Scratch,
     encoder: snap::raw::Encoder,
     relabeler: crate::relabel::BatchRelabeler,
@@ -151,6 +156,7 @@ impl PgoState {
     fn new(target_len: usize) -> Self {
         Self {
             proto_buf: Vec::new(),
+            compress_buf: Vec::new(),
             v2_scratch: BatchV2Scratch::default(),
             encoder: snap::raw::Encoder::new(),
             relabeler: crate::relabel::BatchRelabeler::default(),
@@ -226,13 +232,21 @@ fn process_pgo_body(
     // cold-optimized.
     state.proto_buf.clear();
     batch.encode_v1_into(0..batch.len(), &mut state.proto_buf);
-    let compressed_v1 = state.encoder.compress_vec(&state.proto_buf)?;
-    checksum.0.write(&compressed_v1);
+    let compressed_v1 = crate::remote_write::compress_snappy(
+        &mut state.encoder,
+        &state.proto_buf,
+        &mut state.compress_buf,
+    )?;
+    checksum.0.write(compressed_v1);
 
     state.proto_buf.clear();
     batch.encode_v2_into(0..batch.len(), &mut state.proto_buf, &mut state.v2_scratch);
-    let compressed_v2 = state.encoder.compress_vec(&state.proto_buf)?;
-    checksum.0.write(&compressed_v2);
+    let compressed_v2 = crate::remote_write::compress_snappy(
+        &mut state.encoder,
+        &state.proto_buf,
+        &mut state.compress_buf,
+    )?;
+    checksum.0.write(compressed_v2);
     Ok(())
 }
 

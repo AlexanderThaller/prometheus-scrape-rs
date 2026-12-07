@@ -387,8 +387,12 @@ impl Endpoint {
                 source.encode_v2_into(encode_range, &mut state.proto_buf, &mut state.v2);
             }
         }
-        let compressed: bytes::Bytes = match state.encoder.compress_vec(&state.proto_buf) {
-            Ok(compressed) => compressed.into(),
+        let compressed: bytes::Bytes = match compress_snappy(
+            &mut state.encoder,
+            &state.proto_buf,
+            &mut state.compress_buf,
+        ) {
+            Ok(compressed) => bytes::Bytes::copy_from_slice(compressed),
             Err(err) => {
                 error!(endpoint = self.name, %err, "snappy compression failed; dropping batch");
                 return None;
@@ -507,8 +511,30 @@ struct EncodedPayload {
     series_count: usize,
 }
 
+/// Snappy-compress `input` into the reusable `scratch` buffer, returning the
+/// compressed slice.
+///
+/// Unlike `snap::raw::Encoder::compress_vec`, this avoids allocating and
+/// zero-initializing `max_compress_len(input.len())` bytes (~1.17× the
+/// uncompressed size) on every call and prevents callers from retaining ~5–8×
+/// trailing capacity on the resulting payload.
+#[doc(hidden)]
+pub fn compress_snappy<'a>(
+    encoder: &mut snap::raw::Encoder,
+    input: &[u8],
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8], snap::Error> {
+    let needed = snap::raw::max_compress_len(input.len());
+    if scratch.len() < needed {
+        scratch.resize(needed, 0);
+    }
+    let written = encoder.compress(input, scratch)?;
+    Ok(&scratch[..written])
+}
+
 struct SenderScratch {
     proto_buf: Vec<u8>,
+    compress_buf: Vec<u8>,
     v2: BatchV2Scratch,
     encoder: snap::raw::Encoder,
     relabel: relabel::BatchRelabeler,
@@ -522,6 +548,7 @@ impl Default for SenderScratch {
     fn default() -> Self {
         Self {
             proto_buf: Vec::new(),
+            compress_buf: Vec::new(),
             v2: BatchV2Scratch::default(),
             encoder: snap::raw::Encoder::new(),
             relabel: relabel::BatchRelabeler::default(),
@@ -1374,6 +1401,37 @@ mod tests {
         let decoded = crate::model::tests::PbWriteRequest::decode(decompressed.as_slice())?;
         assert_eq!(decoded.timeseries[0].samples[0].timestamp, 1);
         assert_eq!(decoded.timeseries[0].labels[0].value, "up");
+        Ok(())
+    }
+
+    #[test]
+    fn compress_snappy_reuses_scratch_and_matches_compress_vec() -> anyhow::Result<()> {
+        let mut encoder = snap::raw::Encoder::new();
+        let mut ref_encoder = snap::raw::Encoder::new();
+        let mut scratch = Vec::new();
+        let corpus = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pgo-corpus/cilium-agent.prom"),
+        )?;
+        for input in [
+            b"".as_slice(),
+            b"small payload",
+            corpus.as_slice(),
+            &corpus[..4096],
+        ] {
+            let expected = ref_encoder.compress_vec(input)?;
+            let actual = compress_snappy(&mut encoder, input, &mut scratch)?;
+            assert_eq!(actual, expected.as_slice());
+        }
+        // Exact-sized Box<[u8]> / Bytes copy avoids retaining compress_vec's
+        // ~1.17x uncompressed trailing capacity.
+        let vec_cap = ref_encoder.compress_vec(&corpus)?.capacity();
+        let exact = Box::<[u8]>::from(compress_snappy(&mut encoder, &corpus, &mut scratch)?);
+        assert!(
+            exact.len() * 4 < vec_cap,
+            "expected >4x capacity reduction: exact={} vec_cap={}",
+            exact.len(),
+            vec_cap
+        );
         Ok(())
     }
 }

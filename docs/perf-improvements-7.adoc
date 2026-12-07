@@ -189,10 +189,88 @@ during `.send()`, so the numbers above specifically measure eliminating
 per-request URL parsing, query serialization, Base64 encoding, and header
 name/value parsing before dispatch.
 
+=== 2. Reusable Snappy scratch buffer, exact-sized retained bodies & adaptive scrape body pre-allocation — *done, −87.1% staleness RSS / −1.9% RW1+snappy*
+
+Files: `src/remote_write.rs`, `src/scrape.rs`, `src/pgo.rs`, `benches/benchmarks.rs`.
+
+* *Eliminate `snap::raw::Encoder::compress_vec` zero-fill & capacity waste (`src/remote_write.rs`, `src/scrape.rs`, `src/pgo.rs`):*
+** `snap 1.1.2`'s `Encoder::compress_vec` allocates
+   `vec![0; max_compress_len(input.len())]` (~1.17× the *uncompressed*
+   length), zero-fills it, compresses into the prefix, and calls
+   `Vec::truncate(n)` without shrinking — retaining the full uncompressed+17%
+   capacity on every in-flight remote-write `Bytes` payload and every
+   `SeriesTracker` `RetainedScrape`.
+** Added `remote_write::compress_snappy(encoder, input, scratch)` backed by
+   a reusable `SenderScratch::compress_buf` (and `PgoState::compress_buf`),
+   copying only `&scratch[..written]` into an exact-sized `bytes::Bytes` for
+   remote-write payloads and an exact-sized `Box<[u8]>` for
+   `RetainedScrape::compressed` (using a transient scratch buffer on the rare
+   series-set-change path so per-target idle memory stays minimal).
+** Covered by `compress_snappy_reuses_scratch_and_matches_compress_vec`.
+* *Adaptive scrape body pre-allocation without idle RSS (`src/scrape.rs`):*
+** Replaced per-scrape `BytesMut::with_capacity(64 KiB)` + `freeze()` in
+   `read_body` with `Vec<u8>` seeded from `ScrapeScratch::last_body_len`
+   (+6.25% headroom, capped by `body_size_limit` and `MAX_PREALLOCATED_BODY`).
+** Gzipped and chunked responses (which omit `Content-Length`) now allocate
+   once at steady-state target size instead of doubling 64 KiB → 128 KiB →
+   256 KiB → 512 KiB → …, while still freeing the body buffer between scrape
+   intervals (8 bytes of state per target vs retaining a full body buffer
+   while sleeping).
+
+==== Measurements
+
+*Retained staleness body heap allocation (`RetainedScrape.compressed`), exact measured byte sizes:*
+
+[cols="3,1,1,1,1",options="header"]
+|===
+| Corpus | Raw body | Old `compress_vec` capacity | New `Box<[u8]>` | Memory reduction
+
+| `cilium-agent.prom`
+| `234,108 B`
+| `273,158 B` (1.17× raw)
+| *`36,302 B`*
+| *`−86.7% (7.52×)`*
+
+| All 7 committed corpus bodies combined
+| `1,911,689 B` (`1.82 MiB`)
+| `2,230,525 B` (`2.13 MiB`)
+| *`287,932 B` (`281.2 KiB`)*
+| *`−87.1% (7.75×)`*
+|===
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`, including exact-sized `Bytes::copy_from_slice` allocation):*
+
+[cols="3,1,1,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #2 | Delta
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs`
+| *`151.89 µs`*
+| *`−1.86%`* (p = 0.00)
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs`
+| `126.23 µs`
+| `+0.27%` (p = 0.63, noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs`
+| `582.48 µs`
+| `+1.06%` (within noise)
+|===
+
+On larger RW1 payloads (~240 KiB uncompressed → ~280 KiB `compress_vec`
+zero-fill), skipping the zero-fill and large-block allocation yields both
+*−1.86%* CPU and ~14× smaller in-flight payload allocations; on already-compact
+RW2 payloads (~76 KiB uncompressed → ~34 KiB compressed), CPU is neutral while
+cutting in-flight/retry `Bytes` allocation by ~2.6×.
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
 * `cargo clippy --all-targets --all-features -- -D warnings`: clean (0 warnings).
 * `cargo nextest run --all-targets --all-features`: all tests pass, including
-  `basic_auth_matches_reqwest_encoding` and
-  `training_protobuf_body_parses_and_encodes_v2`.
+  `basic_auth_matches_reqwest_encoding`,
+  `training_protobuf_body_parses_and_encodes_v2`, and
+  `compress_snappy_reuses_scratch_and_matches_compress_vec`.

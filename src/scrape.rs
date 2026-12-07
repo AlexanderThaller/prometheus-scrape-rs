@@ -459,7 +459,7 @@ impl BodyFormat {
 /// A fetched scrape body and the format it is in.
 #[derive(Debug, Clone)]
 struct ScrapeBody {
-    bytes: bytes::Bytes,
+    bytes: Vec<u8>,
     format: BodyFormat,
 }
 
@@ -476,6 +476,10 @@ struct ScrapeScratch {
     sort: SortScratch,
     exported_buf: String,
     remap: Vec<u32>,
+    /// Decoded byte length of the previous successful scrape body; seeds
+    /// `read_body`'s initial allocation on gzipped/chunked responses (no
+    /// `Content-Length`) without retaining the body buffer while sleeping.
+    last_body_len: usize,
 }
 
 /// Parse a scrape body into a flat [`SeriesBatch`]. Shared by live scrapes
@@ -684,13 +688,12 @@ impl Default for SeriesTracker {
 }
 
 struct RetainedScrape {
-    /// Snappy-compressed exposition body. Measured ~7x smaller than the
-    /// raw text on the pgo-corpus bodies at ~2.2 GB/s compression (~23 µs
-    /// per 50 KiB scrape); decompressed only on vanish events. snappy beat
-    /// lz4 on compression speed at near-equal ratio and needs no new
-    /// dependency; zstd's better ratio (11.5x) was not worth a C dependency
-    /// in the static musl build.
-    compressed: Vec<u8>,
+    /// Snappy-compressed exposition body, exact-sized (`Box<[u8]>`) rather
+    /// than `compress_vec`'s over-allocated `Vec<u8>` (which retained ~1.17×
+    /// the uncompressed capacity). Measured ~7x smaller than the raw text on
+    /// the pgo-corpus bodies at ~2.2 GB/s compression (~23 µs per 50 KiB
+    /// scrape); decompressed only on vanish events.
+    compressed: Box<[u8]>,
     format: BodyFormat,
     start_ms: i64,
 }
@@ -756,9 +759,14 @@ impl SeriesTracker {
             None => self.retained = None,
             Some(body) => {
                 if self.retained.is_none() || !unchanged {
-                    self.retained = match self.encoder.compress_vec(&body.bytes) {
+                    let mut tmp = Vec::new();
+                    self.retained = match crate::remote_write::compress_snappy(
+                        &mut self.encoder,
+                        &body.bytes,
+                        &mut tmp,
+                    ) {
                         Ok(compressed) => Some(RetainedScrape {
-                            compressed,
+                            compressed: Box::from(compressed),
                             format: body.format,
                             start_ms,
                         }),
@@ -940,7 +948,7 @@ async fn scrape_once(
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client).await;
+    let result = fetch(target, client, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -951,39 +959,42 @@ async fn scrape_once(
     let mut batch = SeriesBatch::default();
 
     match result {
-        Ok(body) => match parse_body(
-            target,
-            &body.bytes,
-            body.format,
-            start_ms,
-            &mut scratch.interner,
-        ) {
-            Ok(mut parsed) => {
-                scraped = parsed.len();
-                crate::telemetry::METRICS
-                    .samples_scraped_total
-                    .add(scraped as u64);
-                if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
-                    scratch.interner.clear();
-                    error = Some(format!(
-                        "sample_limit exceeded ({scraped} > {}); scrape discarded",
-                        target.sample_limit
-                    ));
-                } else {
-                    up = 1.0;
-                    finalize_batch(&mut parsed, target, scratch);
-                    kept = parsed.len();
-                    batch = parsed;
-                    if target.track_staleness {
-                        retained_body = Some(body);
+        Ok(body) => {
+            scratch.last_body_len = body.bytes.len();
+            match parse_body(
+                target,
+                &body.bytes,
+                body.format,
+                start_ms,
+                &mut scratch.interner,
+            ) {
+                Ok(mut parsed) => {
+                    scraped = parsed.len();
+                    crate::telemetry::METRICS
+                        .samples_scraped_total
+                        .add(scraped as u64);
+                    if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
+                        scratch.interner.clear();
+                        error = Some(format!(
+                            "sample_limit exceeded ({scraped} > {}); scrape discarded",
+                            target.sample_limit
+                        ));
+                    } else {
+                        up = 1.0;
+                        finalize_batch(&mut parsed, target, scratch);
+                        kept = parsed.len();
+                        batch = parsed;
+                        if target.track_staleness {
+                            retained_body = Some(body);
+                        }
                     }
                 }
+                Err(message) => {
+                    scratch.interner.clear();
+                    error = Some(message);
+                }
             }
-            Err(message) => {
-                scratch.interner.clear();
-                error = Some(message);
-            }
-        },
+        }
         Err(err) => {
             scratch.interner.clear();
             error = Some(format!("{err:#}"));
@@ -1042,7 +1053,11 @@ fn append_report_series(
     }
 }
 
-async fn fetch(target: &Target, client: &reqwest::Client) -> anyhow::Result<ScrapeBody> {
+async fn fetch(
+    target: &Target,
+    client: &reqwest::Client,
+    last_body_len: usize,
+) -> anyhow::Result<ScrapeBody> {
     let builder = if let Some(url) = &target.request_url {
         client.get(url.clone())
     } else {
@@ -1063,7 +1078,7 @@ async fn fetch(target: &Target, client: &reqwest::Client) -> anyhow::Result<Scra
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     )?;
-    let bytes = read_body(&mut response, target.body_size_limit).await?;
+    let bytes = read_body(&mut response, target.body_size_limit, last_body_len).await?;
     Ok(ScrapeBody { bytes, format })
 }
 
@@ -1074,7 +1089,16 @@ async fn fetch(target: &Target, client: &reqwest::Client) -> anyhow::Result<Scra
 /// announced `Content-Length` covers neither chunked nor gzipped responses, so
 /// only a running count of the decoded bytes bounds what a hostile or broken
 /// target can make the agent allocate.
-async fn read_body(response: &mut reqwest::Response, limit: u64) -> anyhow::Result<bytes::Bytes> {
+///
+/// When `Content-Length` is absent (every gzipped/chunked response),
+/// `last_body_len` (+ 6.25% headroom) sizes the initial `Vec<u8>` to the
+/// target's steady-state body size in one allocation — avoiding 64 KiB →
+/// 128 KiB → … doubling reallocations while freeing the buffer between scrapes.
+async fn read_body(
+    response: &mut reqwest::Response,
+    limit: u64,
+    last_body_len: usize,
+) -> anyhow::Result<Vec<u8>> {
     let announced = response.content_length();
     if limit > 0
         && let Some(length) = announced
@@ -1083,21 +1107,23 @@ async fn read_body(response: &mut reqwest::Response, limit: u64) -> anyhow::Resu
         anyhow::bail!("response body is {length} bytes, over body_size_limit of {limit}");
     }
 
-    // Size to what the target announced (bounded by the limit, since the
-    // announcement is unverified); gzipped responses announce nothing, so
-    // those grow from a modest start.
+    let hint = if last_body_len > 0 {
+        (last_body_len as u64).saturating_add((last_body_len as u64) / 16)
+    } else {
+        DEFAULT_BODY_CAPACITY
+    };
     let capacity = announced
-        .unwrap_or(DEFAULT_BODY_CAPACITY)
+        .unwrap_or(hint)
         .min(if limit == 0 { u64::MAX } else { limit })
         .min(MAX_PREALLOCATED_BODY);
-    let mut body = bytes::BytesMut::with_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+    let mut body = Vec::with_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
         if limit > 0 && body.len() as u64 + chunk.len() as u64 > limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(body.freeze())
+    Ok(body)
 }
 
 /// Pre-intern `target.labels` and `target.external_labels` once per scrape into
@@ -1435,7 +1461,7 @@ mod tests {
     /// A scrape body as the tracker receives it from `fetch`.
     fn retained(body: &str) -> ScrapeBody {
         ScrapeBody {
-            bytes: bytes::Bytes::copy_from_slice(body.as_bytes()),
+            bytes: body.as_bytes().to_vec(),
             format: BodyFormat::Text,
         }
     }
@@ -1763,7 +1789,7 @@ relabel_configs:
                 .expect("Vec grows as needed");
         }
         ScrapeBody {
-            bytes: bytes.into(),
+            bytes,
             format: BodyFormat::Protobuf,
         }
     }
