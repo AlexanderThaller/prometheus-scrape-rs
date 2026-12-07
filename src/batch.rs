@@ -339,17 +339,137 @@ pub struct SeriesBatch {
     pub histograms: Vec<Histogram>,
 }
 
-/// Reusable scratch state for [`SeriesBatch::sort_all_labels`].
+/// Maximum label count per series handled by the stack-resident 2-slot
+/// schema permutation cache in [`SortScratch`].
+const SORT_FAST_MAX_LABELS: usize = 24;
+
+#[derive(Debug, Clone, Copy)]
+struct SortSchema {
+    len: u8,
+    is_identity: bool,
+    names: [u32; SORT_FAST_MAX_LABELS],
+    perm: [u8; SORT_FAST_MAX_LABELS],
+}
+
+impl Default for SortSchema {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            is_identity: true,
+            names: [0; SORT_FAST_MAX_LABELS],
+            perm: [0; SORT_FAST_MAX_LABELS],
+        }
+    }
+}
+
+/// Reusable scratch state for label sorting across a [`SeriesBatch`].
 ///
-/// Ranks every distinct label name in a batch once (`O(distinct_names log
-/// distinct_names)` string comparisons instead of `O(series * labels log
-/// labels)`), then sorts every series's 8-byte [`LabelRef`] slice by `u32`
-/// rank.
+/// Caches the sorted permutation of the last two distinct unsorted label-name
+/// schemas (so histogram `_bucket` and `_sum`/`_count` series do not evict
+/// each other). Consecutive series sharing a schema skip all string/rank
+/// comparisons and apply the cached permutation directly via a stack gather.
 #[derive(Debug, Default)]
 pub struct SortScratch {
-    /// Indexed by symbol ID; `0` = unseen, otherwise `rank`.
-    rank: Vec<u32>,
-    unique_names: Vec<u32>,
+    schemas: [SortSchema; 2],
+    next_slot: usize,
+}
+
+impl SortScratch {
+    /// Reset cached schemas before sorting a new batch (symbol IDs are
+    /// batch-local).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.schemas[0].len = 0;
+        self.schemas[1].len = 0;
+        self.next_slot = 0;
+    }
+
+    /// Append `src` into `dst` sorted by label name against `arena`, reusing a
+    /// cached permutation whenever `src`'s unsorted label-name sequence matches
+    /// one of the last two seen schemas.
+    #[inline]
+    pub fn push_sorted(&mut self, arena: &StringArena, src: &[LabelRef], dst: &mut Vec<LabelRef>) {
+        let len = src.len();
+        if len <= 1 {
+            dst.extend_from_slice(src);
+            return;
+        }
+        if len <= SORT_FAST_MAX_LABELS {
+            let slot = self.find_or_compute_schema(arena, src);
+            let schema = &self.schemas[slot];
+            if schema.is_identity {
+                dst.extend_from_slice(src);
+            } else {
+                let mut tmp = [LabelRef::default(); SORT_FAST_MAX_LABELS];
+                for (out, &idx) in tmp[..len].iter_mut().zip(&schema.perm[..len]) {
+                    *out = src[idx as usize];
+                }
+                dst.extend_from_slice(&tmp[..len]);
+            }
+        } else {
+            let start = dst.len();
+            dst.extend_from_slice(src);
+            SeriesBatch::sort_label_refs(arena, &mut dst[start..]);
+        }
+    }
+
+    #[inline]
+    fn find_or_compute_schema(&mut self, arena: &StringArena, slice: &[LabelRef]) -> usize {
+        let len = slice.len();
+        if self.schemas[0].len as usize == len
+            && schema_names_match(&self.schemas[0].names[..len], slice)
+        {
+            return 0;
+        }
+        if self.schemas[1].len as usize == len
+            && schema_names_match(&self.schemas[1].names[..len], slice)
+        {
+            return 1;
+        }
+        self.insert_schema(arena, slice)
+    }
+
+    #[cold]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "len <= SORT_FAST_MAX_LABELS (24) fits in u8"
+    )]
+    fn insert_schema(&mut self, arena: &StringArena, slice: &[LabelRef]) -> usize {
+        let len = slice.len();
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+        let schema = &mut self.schemas[slot];
+        schema.len = len as u8;
+        for (i, label) in slice.iter().enumerate() {
+            schema.names[i] = label.name;
+            schema.perm[i] = i as u8;
+        }
+        let mut moved = false;
+        for i in 1..len {
+            let key_idx = schema.perm[i];
+            let key_bytes = arena.get_bytes(slice[key_idx as usize].name);
+            if key_bytes >= arena.get_bytes(slice[schema.perm[i - 1] as usize].name) {
+                continue;
+            }
+            moved = true;
+            let mut j = i;
+            while j > 0 && arena.get_bytes(slice[schema.perm[j - 1] as usize].name) > key_bytes {
+                schema.perm[j] = schema.perm[j - 1];
+                j -= 1;
+            }
+            schema.perm[j] = key_idx;
+        }
+        schema.is_identity = !moved;
+        slot
+    }
+}
+
+#[inline]
+fn schema_names_match(cached: &[u32], slice: &[LabelRef]) -> bool {
+    cached
+        .iter()
+        .zip(slice)
+        .all(|(&name, label)| name == label.name)
 }
 
 impl SeriesBatch {
@@ -442,41 +562,14 @@ impl SeriesBatch {
         });
     }
 
-    /// Sort every series's label slice in `self` by label name, computing
-    /// lexicographic ranks once over the batch's distinct label names (~10–50
-    /// strings) so per-series sorting compares `u32` ranks with zero string
-    /// dereferences.
+    /// Sort every series's label slice in `self` by label name using
+    /// [`SortScratch`]'s 2-slot schema permutation cache.
     pub fn sort_all_labels(&mut self, scratch: &mut SortScratch) {
         if self.series.is_empty() {
             return;
         }
-        let arena_len = self.arena.len();
-        if scratch.rank.len() < arena_len {
-            scratch.rank.resize(arena_len, 0);
-        }
-        let rank = &mut scratch.rank[..arena_len];
-        rank.fill(0);
-        scratch.unique_names.clear();
-        for label in &self.labels {
-            let slot = &mut rank[label.name as usize];
-            if *slot == 0 {
-                *slot = 1;
-                scratch.unique_names.push(label.name);
-            }
-        }
-        let arena = &self.arena;
-        scratch
-            .unique_names
-            .sort_unstable_by(|a, b| arena.get_bytes(*a).cmp(arena.get_bytes(*b)));
-        for (idx, &sym) in scratch.unique_names.iter().enumerate() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "distinct label names fit in u32"
-            )]
-            {
-                rank[sym as usize] = idx as u32;
-            }
-        }
+        scratch.reset();
+        let mut tmp = [LabelRef::default(); SORT_FAST_MAX_LABELS];
         for entry in &self.series {
             let start = entry.label_start as usize;
             let len = entry.label_len as usize;
@@ -484,24 +577,17 @@ impl SeriesBatch {
                 continue;
             }
             let slice = &mut self.labels[start..start + len];
-            if len <= 24 {
-                // Insertion sort over 8-byte LabelRefs using L1-resident u32
-                // ranks: optimal for 4-16 labels and zero-move when sorted.
-                for i in 1..len {
-                    let key = slice[i];
-                    let key_rank = rank[key.name as usize];
-                    if key_rank >= rank[slice[i - 1].name as usize] {
-                        continue;
+            if len <= SORT_FAST_MAX_LABELS {
+                let slot = scratch.find_or_compute_schema(&self.arena, slice);
+                let schema = &scratch.schemas[slot];
+                if !schema.is_identity {
+                    tmp[..len].copy_from_slice(slice);
+                    for (dst, &idx) in slice.iter_mut().zip(&schema.perm[..len]) {
+                        *dst = tmp[idx as usize];
                     }
-                    let mut j = i;
-                    while j > 0 && rank[slice[j - 1].name as usize] > key_rank {
-                        slice[j] = slice[j - 1];
-                        j -= 1;
-                    }
-                    slice[j] = key;
                 }
             } else {
-                slice.sort_unstable_by_key(|l| rank[l.name as usize]);
+                Self::sort_label_refs(&self.arena, slice);
             }
         }
     }
@@ -1436,5 +1522,78 @@ mod tests {
         let mut got_v2 = Vec::new();
         batch.encode_v2_into(0..batch.len(), &mut got_v2, &mut BatchV2Scratch::default());
         assert_eq!(got_v2, want_v2);
+    }
+
+    #[test]
+    fn sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas() {
+        let mut arena = StringArena::default();
+        let mut interner = StringInterner::default();
+        let mut wide_pairs = Vec::new();
+        for i in (0..28).rev() {
+            wide_pairs.push((format!("lbl_{i:02}"), format!("val_{i}")));
+        }
+        let wide: Vec<LabelRef> = wide_pairs
+            .iter()
+            .map(|(k, v)| LabelRef {
+                name: interner.intern(&mut arena, k),
+                value: interner.intern(&mut arena, v),
+            })
+            .collect();
+        let mut mk = |pairs: &[(&str, &str)]| -> Vec<LabelRef> {
+            pairs
+                .iter()
+                .map(|(k, v)| LabelRef {
+                    name: interner.intern(&mut arena, k),
+                    value: interner.intern(&mut arena, v),
+                })
+                .collect()
+        };
+
+        // Interleave unsorted _bucket, _sum, already-sorted, _bucket again
+        // (exercises 2-slot cache hits), a 3rd schema (eviction), and >24
+        // labels.
+        let inputs = vec![
+            mk(&[
+                ("__name__", "h_bucket"),
+                ("z", "1"),
+                ("le", "0.1"),
+                ("a", "2"),
+            ]),
+            mk(&[
+                ("__name__", "h_bucket"),
+                ("z", "3"),
+                ("le", "0.5"),
+                ("a", "4"),
+            ]),
+            mk(&[("__name__", "h_sum"), ("z", "1"), ("a", "2")]),
+            mk(&[("__name__", "h_count"), ("z", "1"), ("a", "2")]),
+            mk(&[
+                ("__name__", "h_bucket"),
+                ("z", "5"),
+                ("le", "+Inf"),
+                ("a", "6"),
+            ]),
+            mk(&[("__name__", "sorted"), ("a", "1"), ("b", "2")]),
+            mk(&[("__name__", "sorted"), ("a", "3"), ("b", "4")]),
+            mk(&[("__name__", "third"), ("m", "1"), ("c", "2")]),
+            wide,
+        ];
+
+        let mut scratch = SortScratch::default();
+        let mut pushed_labels = Vec::new();
+        let mut batch = SeriesBatch {
+            arena: arena.clone(),
+            ..SeriesBatch::default()
+        };
+        for src in &inputs {
+            let start = pushed_labels.len();
+            scratch.push_sorted(&arena, src, &mut pushed_labels);
+            let mut expected = src.clone();
+            SeriesBatch::sort_label_refs(&arena, &mut expected);
+            assert_eq!(&pushed_labels[start..], expected.as_slice());
+            batch.push_series(src, Sample::default(), 0, None);
+        }
+        batch.sort_all_labels(&mut scratch);
+        assert_eq!(batch.labels, pushed_labels);
     }
 }

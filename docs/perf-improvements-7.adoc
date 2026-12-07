@@ -416,6 +416,63 @@ higher than baseline):*
 | *`−6.3%`*
 |===
 
+=== 5. Scrape finalization & label sorting: 2-slot schema permutation cache, fused `push_sorted`, conflict-free target/external merge & in-place `series` compaction — *done, −4.0% full RW2 pipeline (−10.7% cumulative)*
+
+Files: `src/batch.rs`, `src/scrape.rs`, `src/remote_write.rs`, `src/pgo.rs`, `benches/benchmarks.rs`.
+
+* *2-slot schema permutation cache & fused `SortScratch::push_sorted` (`src/batch.rs`):*
+** Replaced `SortScratch`'s full-batch `rank` array + unique-name scan with a
+   2-slot stack-resident schema cache (`[SortSchema; 2]`, up to 24 labels per
+   series). Two slots let histogram `_bucket` (with `le`) and `_sum`/`_count`
+   (without `le`) stay resident simultaneously without evicting each other.
+** On a schema hit (>95% of series in typical scrapes), sorting performs zero
+   string comparisons and zero indirect rank lookups — either copying
+   verbatim when the cached permutation is the identity, or gathering 8-byte
+   `LabelRef`s onto a stack buffer and appending in one `extend_from_slice`.
+** Fused sorting directly into the finalize loops (`scrape::finalize_batch`,
+   `scrape::rederive_markers`, `remote_write::relabel_batch_range`,
+   `pgo::process_pgo_body`, `benches/benchmarks.rs`), eliminating both the
+   second pass over `batch.labels` (unique-name discovery) and the third pass
+   (in-place insertion sort over evicted L1 lines).
+** `SeriesBatch::sort_all_labels` also uses the same 2-slot permutation cache.
+   Covered by `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`.
+* *Conflict-free target & external label bulk append (`src/scrape.rs`):*
+** `intern_target_and_external_labels` records `arena.len()` before interning
+   `target.labels` and `target.external_labels`. Whenever all interned target
+   label name symbol IDs are `>= pre_target_syms` (the 99% case where no
+   scraped series exposes `job`/`instance`/pod metadata labels),
+   `merge_target_label_refs`'s O(L × T) per-series scans collapse to a single
+   `extend_from_slice(&scratch.target_refs)`.
+** Similarly, when `metric_relabel_configs` is empty and all external label
+   names are newly interned (`>= pre_external_syms`), external labels attach
+   via a single `extend_from_slice`.
+** Covered by `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`.
+* *In-place `batch.series` compaction (`src/scrape.rs`, `src/remote_write.rs`, `src/pgo.rs`, `benches/benchmarks.rs`):*
+** Because relabeling never adds series, `batch.series` is compacted in place
+   with a write cursor and `truncate(write_idx)` instead of allocating and
+   discarding a second `Vec<SeriesEntry>` per scrape.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #4 | After #5 | Cumulative vs `round8-base`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| `541.30 µs` (`412.5 MiB/s`)
+| *`519.81 µs` (`429.5 MiB/s`)*
+| *`−10.7%`* (`−4.0%` step delta)
+|===
+
+(`pipeline/batch_cilium_rw2_snappy` already appended `target_refs` without
+scanning, so the −21.5 µs gain above comes purely from fused schema-cached
+sorting and in-place `batch.series` compaction; live scrapes additionally skip
+`merge_target_label_refs`'s O(L × T) scans whenever no target label name
+appears in the scraped body.)
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
@@ -425,5 +482,7 @@ higher than baseline):*
   `training_protobuf_body_parses_and_encodes_v2`,
   `compress_snappy_reuses_scratch_and_matches_compress_vec`,
   `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`,
-  `scan_and_parse_value_bit_identical_to_std_parse`, and
-  `encode_v1_and_v2_edge_cases_match_owned_encoders`.
+  `scan_and_parse_value_bit_identical_to_std_parse`,
+  `encode_v1_and_v2_edge_cases_match_owned_encoders`,
+  `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`, and
+  `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`.

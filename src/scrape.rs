@@ -854,7 +854,8 @@ impl SeriesTracker {
                 return SeriesBatch::default();
             }
         };
-        intern_target_and_external_labels(target, &mut parsed.arena, scratch);
+        let (target_conflict_free, external_conflict_free) =
+            intern_target_and_external_labels(target, &mut parsed.arena, scratch);
         if !target.metric_relabel_configs.is_empty() {
             scratch.relabel.prepare(
                 &target.metric_relabel_configs,
@@ -866,6 +867,7 @@ impl SeriesTracker {
         let old_series = std::mem::take(&mut parsed.series);
         parsed.histograms.clear();
         parsed.series.reserve(vanished.len());
+        scratch.sort.reset();
 
         let mut consumed = vec![false; vanished.len()];
         for entry in old_series {
@@ -883,21 +885,33 @@ impl SeriesTracker {
             }
             let start = entry.label_start as usize;
             let raw = &old_labels[start..start + entry.label_len as usize];
-            if !finalize_one_series_labels(raw, target, &mut parsed.arena, scratch) {
+            if !finalize_one_series_labels(
+                raw,
+                target,
+                target_conflict_free,
+                external_conflict_free,
+                &mut parsed.arena,
+                scratch,
+            ) {
                 continue;
             }
             consumed[index] = true;
-            parsed.push_series(
-                &scratch.line_labels,
-                Sample {
+            let label_start = u32::try_from(parsed.labels.len()).unwrap_or(u32::MAX);
+            let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
+            scratch
+                .sort
+                .push_sorted(&parsed.arena, &scratch.line_labels, &mut parsed.labels);
+            parsed.series.push(SeriesEntry {
+                label_start,
+                label_len,
+                histogram_idx: 0,
+                sample: Sample {
                     value: crate::model::stale_nan(),
                     timestamp,
                 },
-                0,
-                None,
-            );
+                identity_hash: 0,
+            });
         }
-        parsed.sort_all_labels(&mut scratch.sort);
         parsed
     }
 
@@ -1129,34 +1143,56 @@ async fn read_body(
 /// Pre-intern `target.labels` and `target.external_labels` once per scrape into
 /// `arena` via `scratch.interner`, so per-series merging and external-label
 /// attachment reduce to `u32` symbol comparisons.
+///
+/// Returns `(target_conflict_free, external_conflict_free)`:
+/// * `target_conflict_free` is `true` when none of `target.labels`'s names
+///   existed in `arena` before interning (proving no scraped series in the
+///   batch can conflict with any target label, so merging is a bulk slice
+///   append with zero linear scans).
+/// * `external_conflict_free` is `true` when `metric_relabel_configs` is empty
+///   and none of `target.external_labels`'s names existed in `arena` before
+///   interning (so external labels also bulk-append with zero scans).
 fn intern_target_and_external_labels(
     target: &Target,
     arena: &mut StringArena,
     scratch: &mut ScrapeScratch,
-) {
+) -> (bool, bool) {
+    let pre_target_syms = arena.len();
+    let mut target_conflict_free = true;
     scratch.target_refs.clear();
-    scratch
-        .target_refs
-        .extend(target.labels.iter().map(|label| LabelRef {
-            name: scratch.interner.intern(arena, &label.name),
-            value: scratch.interner.intern(arena, &label.value),
-        }));
+    for label in &target.labels {
+        let name = scratch.interner.intern(arena, &label.name);
+        if (name as usize) < pre_target_syms {
+            target_conflict_free = false;
+        }
+        let value = scratch.interner.intern(arena, &label.value);
+        scratch.target_refs.push(LabelRef { name, value });
+    }
+
+    let pre_external_syms = arena.len();
+    let mut external_conflict_free = target.metric_relabel_configs.is_empty();
     scratch.external_refs.clear();
-    scratch
-        .external_refs
-        .extend(target.external_labels.iter().map(|label| LabelRef {
-            name: scratch.interner.intern(arena, &label.name),
-            value: scratch.interner.intern(arena, &label.value),
-        }));
+    for label in target.external_labels.iter() {
+        let name = scratch.interner.intern(arena, &label.name);
+        if (name as usize) < pre_external_syms {
+            external_conflict_free = false;
+        }
+        let value = scratch.interner.intern(arena, &label.value);
+        scratch.external_refs.push(LabelRef { name, value });
+    }
+    (target_conflict_free, external_conflict_free)
 }
 
 /// Finalize every series in `batch` in place: merge target labels, apply
-/// metric relabeling, attach external labels, and sort label sets.
+/// metric relabeling, attach external labels, and emit sorted label sets in a
+/// single pass (compacting `batch.series` in place and fusing sorting via
+/// [`SortScratch::push_sorted`]).
 ///
 /// Requires `scratch.interner` to be synchronized with `batch.arena` (as left
 /// by [`parse_body`]); leaves it synchronized on return.
 fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut ScrapeScratch) {
-    intern_target_and_external_labels(target, &mut batch.arena, scratch);
+    let (target_conflict_free, external_conflict_free) =
+        intern_target_and_external_labels(target, &mut batch.arena, scratch);
     if !target.metric_relabel_configs.is_empty() {
         scratch.relabel.prepare(
             &target.metric_relabel_configs,
@@ -1165,36 +1201,50 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         );
     }
     let old_labels = std::mem::take(&mut batch.labels);
-    let old_series = std::mem::take(&mut batch.series);
     let extra_per_series = target.labels.len() + target.external_labels.len();
     batch
         .labels
-        .reserve(old_labels.len() + old_series.len() * extra_per_series);
-    batch.series.reserve(old_series.len() + 5);
+        .reserve(old_labels.len() + batch.series.len() * extra_per_series);
+    scratch.sort.reset();
 
-    for entry in old_series {
+    let mut write_idx = 0usize;
+    let total = batch.series.len();
+    for read_idx in 0..total {
+        let entry = &batch.series[read_idx];
         let start = entry.label_start as usize;
         let raw = &old_labels[start..start + entry.label_len as usize];
-        if !finalize_one_series_labels(raw, target, &mut batch.arena, scratch) {
+        let histogram_idx = entry.histogram_idx;
+        let sample = entry.sample.clone();
+        let identity_hash = entry.identity_hash;
+        if !finalize_one_series_labels(
+            raw,
+            target,
+            target_conflict_free,
+            external_conflict_free,
+            &mut batch.arena,
+            scratch,
+        ) {
             continue;
         }
         let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
-        batch.labels.extend_from_slice(&scratch.line_labels);
-        batch.series.push(SeriesEntry {
+        scratch
+            .sort
+            .push_sorted(&batch.arena, &scratch.line_labels, &mut batch.labels);
+        batch.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
-            histogram_idx: entry.histogram_idx,
-            sample: entry.sample,
-            identity_hash: entry.identity_hash,
-        });
+            histogram_idx,
+            sample,
+            identity_hash,
+        };
+        write_idx += 1;
     }
-    batch.sort_all_labels(&mut scratch.sort);
+    batch.series.truncate(write_idx);
 }
 
 /// The deterministic per-series pipeline: merge target labels, apply metric
-/// relabeling, attach external labels. Sorting runs once across the whole batch
-/// via [`SeriesBatch::sort_all_labels`].
+/// relabeling, attach external labels.
 ///
 /// The staleness identity is *not* derived here: the parser hashes the raw
 /// exposition bytes while the line is in cache (re-hashing the finalized
@@ -1206,6 +1256,8 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
 fn finalize_one_series_labels(
     raw: &[LabelRef],
     target: &Target,
+    target_conflict_free: bool,
+    external_conflict_free: bool,
     arena: &mut StringArena,
     scratch: &mut ScrapeScratch,
 ) -> bool {
@@ -1214,15 +1266,19 @@ fn finalize_one_series_labels(
         .line_labels
         .reserve(raw.len() + target.labels.len() + target.external_labels.len());
     scratch.line_labels.extend_from_slice(raw);
-    merge_target_label_refs(
-        &mut scratch.line_labels,
-        &scratch.target_refs,
-        &target.labels,
-        target.honor_labels,
-        arena,
-        &mut scratch.interner,
-        &mut scratch.exported_buf,
-    );
+    if target_conflict_free {
+        scratch.line_labels.extend_from_slice(&scratch.target_refs);
+    } else {
+        merge_target_label_refs(
+            &mut scratch.line_labels,
+            &scratch.target_refs,
+            &target.labels,
+            target.honor_labels,
+            arena,
+            &mut scratch.interner,
+            &mut scratch.exported_buf,
+        );
+    }
     if target.metric_relabel_configs.is_empty() {
         scratch.line_labels.retain(|label| label.value != 0);
     } else if !scratch.relabel.process(
@@ -1233,13 +1289,19 @@ fn finalize_one_series_labels(
     ) {
         return false;
     }
-    let pre_external_len = scratch.line_labels.len();
-    for &external in &scratch.external_refs {
-        if !scratch.line_labels[..pre_external_len]
-            .iter()
-            .any(|label| label.name == external.name)
-        {
-            scratch.line_labels.push(external);
+    if external_conflict_free {
+        scratch
+            .line_labels
+            .extend_from_slice(&scratch.external_refs);
+    } else {
+        let pre_external_len = scratch.line_labels.len();
+        for &external in &scratch.external_refs {
+            if !scratch.line_labels[..pre_external_len]
+                .iter()
+                .any(|label| label.name == external.name)
+            {
+                scratch.line_labels.push(external);
+            }
         }
     }
     true
@@ -1420,6 +1482,26 @@ mod tests {
         assert_eq!(get_label(&merged, "job"), "node");
         assert_eq!(get_label(&merged, "exported_job"), "custom");
         assert_eq!(get_label(&merged, "instance"), "a:9100");
+    }
+
+    #[test]
+    fn finalize_batch_handles_both_conflict_free_and_conflicting_scrapes() {
+        let target = test_target();
+        let clean = simulate_scrape(&target, "m{z=\"1\",a=\"2\"} 1\n", 1_000).to_timeseries();
+        assert_eq!(clean.len(), 1);
+        assert!(clean[0].labels.windows(2).all(|w| w[0].name < w[1].name));
+        assert_eq!(get_label(&clean[0].labels, "job"), "test");
+        assert_eq!(get_label(&clean[0].labels, "origin"), "tracker-test");
+
+        // Scraped label `job` conflicts with target label `job` -> triggers
+        // slow path.
+        let conflict =
+            simulate_scrape(&target, "m{job=\"scraped\",z=\"1\"} 1\n", 1_000).to_timeseries();
+        assert_eq!(conflict.len(), 1);
+        assert!(conflict[0].labels.windows(2).all(|w| w[0].name < w[1].name));
+        assert_eq!(get_label(&conflict[0].labels, "job"), "test");
+        assert_eq!(get_label(&conflict[0].labels, "exported_job"), "scraped");
+        assert_eq!(get_label(&conflict[0].labels, "origin"), "tracker-test");
     }
 
     #[test]

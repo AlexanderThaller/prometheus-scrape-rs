@@ -578,11 +578,16 @@ fn relabel_batch_range(
         .relabel
         .prepare(configs, &out.arena, &state.relabel_interner);
     let old_labels = std::mem::take(&mut out.labels);
-    let old_series = std::mem::take(&mut out.series);
     out.labels.reserve(old_labels.len());
-    out.series.reserve(old_series.len());
-    for entry in old_series {
+    state.sort.reset();
+    let mut write_idx = 0usize;
+    let total = out.series.len();
+    for read_idx in 0..total {
+        let entry = &out.series[read_idx];
         let start = entry.label_start as usize;
+        let histogram_idx = entry.histogram_idx;
+        let sample = entry.sample.clone();
+        let identity_hash = entry.identity_hash;
         state.relabel_labels.clear();
         state
             .relabel_labels
@@ -597,16 +602,19 @@ fn relabel_batch_range(
         }
         let label_start = u32::try_from(out.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(state.relabel_labels.len()).unwrap_or(u32::MAX);
-        out.labels.extend_from_slice(&state.relabel_labels);
-        out.series.push(SeriesEntry {
+        state
+            .sort
+            .push_sorted(&out.arena, &state.relabel_labels, &mut out.labels);
+        out.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
-            histogram_idx: entry.histogram_idx,
-            sample: entry.sample,
-            identity_hash: entry.identity_hash,
-        });
+            histogram_idx,
+            sample,
+            identity_hash,
+        };
+        write_idx += 1;
     }
-    out.sort_all_labels(&mut state.sort);
+    out.series.truncate(write_idx);
     out
 }
 

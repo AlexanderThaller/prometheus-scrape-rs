@@ -519,13 +519,18 @@ fn run_batch_cilium_relabel(
         }));
     s.relabeler.prepare(configs, &batch.arena, &s.interner);
     let old_labels = std::mem::take(&mut batch.labels);
-    let old_series = std::mem::take(&mut batch.series);
     batch
         .labels
-        .reserve(old_labels.len() + old_series.len() * target_labels.len());
-    batch.series.reserve(old_series.len());
-    for entry in old_series {
+        .reserve(old_labels.len() + batch.series.len() * target_labels.len());
+    s.sort_scratch.reset();
+    let mut write_idx = 0usize;
+    let total = batch.series.len();
+    for read_idx in 0..total {
+        let entry = &batch.series[read_idx];
         let start = entry.label_start as usize;
+        let histogram_idx = entry.histogram_idx;
+        let sample = entry.sample.clone();
+        let identity_hash = entry.identity_hash;
         s.line_labels.clear();
         s.line_labels
             .extend_from_slice(&old_labels[start..start + entry.label_len as usize]);
@@ -540,16 +545,18 @@ fn run_batch_cilium_relabel(
         }
         let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(s.line_labels.len()).unwrap_or(u32::MAX);
-        batch.labels.extend_from_slice(&s.line_labels);
-        batch.series.push(SeriesEntry {
+        s.sort_scratch
+            .push_sorted(&batch.arena, &s.line_labels, &mut batch.labels);
+        batch.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
-            histogram_idx: entry.histogram_idx,
-            sample: entry.sample,
-            identity_hash: entry.identity_hash,
-        });
+            histogram_idx,
+            sample,
+            identity_hash,
+        };
+        write_idx += 1;
     }
-    batch.sort_all_labels(&mut s.sort_scratch);
+    batch.series.truncate(write_idx);
     batch
 }
 
