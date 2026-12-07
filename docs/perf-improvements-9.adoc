@@ -159,4 +159,44 @@ File: `src/scrape.rs`.
 * Covered by `body_buffer_pool_reuses_caps_count_and_drops_oversized` and all
   e2e scrape tests.
 
+=== 4. Protobuf exposition parser: raw-wire `LabelPair` prefix `memcmp`, `SymHashCache` & wire fast paths — *done, −18.9% (`+23.3%` throughput)*
+
+Files: `src/hash.rs`, `src/protobuf.rs`.
+
+* *Raw-wire `LabelPair` prefix `memcmp`:*
+** Tracks the raw byte prefix of contiguous leading `tag 1` (`0x0a`) `LabelPair`
+   fields before the last label on each `Metric` inside a `MetricFamily`. When
+   the next metric matches `prev_wire_prefix` in one SIMD `memcmp`,
+   `decode_metric_wire` jumps straight past all leading `LabelPair`s and
+   `populate_base_labels_raw` copies their `LabelRef`s in a single
+   `extend_from_slice` (skipping tag/length decoding, UTF-8 checks, and
+   `arena.get_bytes` comparisons).
+* *Per-symbol `SymHashCache` + `FxHasher::write_prehashed`:*
+** Computes `hash_bytes(arena.get_bytes(sym))` once per distinct symbol in the
+   batch and feeds cached `(hash, len)` pairs via `FxHasher::write_prehashed`,
+   producing 100% bit-identical staleness `identity_hash`es with ~12× fewer
+   `hash_bytes` calls across recurring label names, values, and histogram
+   bounds.
+* *Wire fast paths & batch pre-reservation:*
+** Added fast paths for the standard 4-byte `BucketSpan` layout and standard
+   classic `Bucket` (`[0x08, varint, 0x11, f64]`), pre-reserved `spans` (`4`)
+   on first push, and pre-reserved `batch.series`/`batch.labels` once per
+   classic histogram and summary.
+* Verified bit-identical output (including `identity_hash`) against owned
+  `protobuf::parse` across all protobuf tests.
+
+==== Measurements
+
+*Criterion comparison vs `round10-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round10-base` | After #4 | Delta
+
+| `batch/protobuf_parse_mixed_metrics`
+| `69.73 µs` (`521.9 MiB/s`)
+| *`57.13 µs` (`637.0 MiB/s`)*
+| *`−18.9%`* (`+23.3%` thrpt)
+|===
+
 == Verification

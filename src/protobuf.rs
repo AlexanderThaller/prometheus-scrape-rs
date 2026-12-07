@@ -354,6 +354,51 @@ impl RawHistogram {
     }
 }
 
+/// Per-scrape cache of `(hash_bytes(arena.get_bytes(sym)), len)` indexed by
+/// `sym`, avoiding repeated `hash_bytes` calls on recurring label names/values
+/// when computing staleness identity hashes.
+#[derive(Default)]
+struct SymHashCache {
+    entries: Vec<(u64, u32)>,
+}
+
+impl SymHashCache {
+    #[inline]
+    fn write_sym(
+        &mut self,
+        arena: &crate::batch::StringArena,
+        sym: u32,
+        hasher: &mut crate::hash::FxHasher,
+    ) {
+        let idx = sym as usize;
+        if let Some(&(h, len)) = self.entries.get(idx)
+            && len != u32::MAX
+        {
+            hasher.write_prehashed(h, len as usize);
+            return;
+        }
+        self.write_sym_miss(arena, sym, idx, hasher);
+    }
+
+    #[cold]
+    fn write_sym_miss(
+        &mut self,
+        arena: &crate::batch::StringArena,
+        sym: u32,
+        idx: usize,
+        hasher: &mut crate::hash::FxHasher,
+    ) {
+        if idx >= self.entries.len() {
+            self.entries.resize(arena.len().max(idx + 1), (0, u32::MAX));
+        }
+        let bytes = arena.get_bytes(sym);
+        let h = crate::hash::hash_bytes(bytes);
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX - 1);
+        self.entries[idx] = (h, len);
+        hasher.write_prehashed(h, bytes.len());
+    }
+}
+
 /// Reusable scratch state for streaming protobuf-to-[`SeriesBatch`] parsing,
 /// avoiding intermediate `dto::MetricFamily` / `String` / `Vec` AST
 /// allocations.
@@ -363,6 +408,7 @@ struct StreamParseState<'a> {
     inf_val_sym: Option<u32>,
     quantile_name_sym: Option<u32>,
     float_cache: FloatSymCache,
+    sym_hashes: SymHashCache,
     metric_slices: Vec<&'a [u8]>,
     raw_labels: Vec<(&'a [u8], &'a [u8])>,
     base: Vec<LabelRef>,
@@ -380,6 +426,7 @@ impl StreamParseState<'_> {
             inf_val_sym: None,
             quantile_name_sym: None,
             float_cache: FloatSymCache::default(),
+            sym_hashes: SymHashCache::default(),
             metric_slices: Vec::with_capacity(64),
             raw_labels: Vec::with_capacity(16),
             base: Vec::with_capacity(32),
@@ -643,6 +690,14 @@ fn decode_summary(mut buf: &[u8], out: &mut RawSummary) -> Result<(), String> {
 
 #[inline]
 fn decode_bucket_span(mut buf: &[u8]) -> Result<BucketSpan, String> {
+    // Fast path for the common 4-byte wire layout:
+    // `[0x08, sint32(<128), 0x10, uint32(<128)]`.
+    if buf.len() == 4 && buf[0] == 0x08 && buf[1] < 0x80 && buf[2] == 0x10 && buf[3] < 0x80 {
+        return Ok(BucketSpan {
+            offset: decode_sint32(u64::from(buf[1])),
+            length: u32::from(buf[3]),
+        });
+    }
     let mut offset = 0i32;
     let mut length = 0u32;
     while !buf.is_empty() {
@@ -670,6 +725,21 @@ fn decode_bucket_span(mut buf: &[u8]) -> Result<BucketSpan, String> {
 
 #[inline]
 fn decode_classic_bucket(mut buf: &[u8]) -> Result<RawBucket, String> {
+    // Fast path for the standard wire layout:
+    // `[0x08, varint(cumulative_count), 0x11, f64(upper_bound)]`.
+    if buf.len() >= 11 && buf[0] == 0x08 {
+        let mut cursor = &buf[1..];
+        let count = read_varint(&mut cursor)?;
+        if cursor.len() == 9 && cursor[0] == 0x11 {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&cursor[1..9]);
+            return Ok(RawBucket {
+                cumulative_count: count,
+                cumulative_count_float: 0.0,
+                upper_bound: f64::from_le_bytes(arr),
+            });
+        }
+    }
     let mut cumulative_count = 0u64;
     let mut cumulative_count_float = 0.0;
     let mut upper_bound = 0.0;
@@ -782,6 +852,9 @@ fn decode_histogram(mut buf: &[u8], out: &mut RawHistogram) -> Result<(), String
             }
             9 => {
                 expect_wire_type(wire, 2)?;
+                if out.negative_spans.is_empty() {
+                    out.negative_spans.reserve(4);
+                }
                 out.negative_spans
                     .push(decode_bucket_span(read_bytes(&mut buf)?)?);
             }
@@ -789,6 +862,9 @@ fn decode_histogram(mut buf: &[u8], out: &mut RawHistogram) -> Result<(), String
             11 => decode_repeated_f64(wire, &mut buf, &mut out.negative_counts)?,
             12 => {
                 expect_wire_type(wire, 2)?;
+                if out.positive_spans.is_empty() {
+                    out.positive_spans.reserve(4);
+                }
                 out.positive_spans
                     .push(decode_bucket_span(read_bytes(&mut buf)?)?);
             }
@@ -912,13 +988,21 @@ pub fn parse_batch_with_labels(
     Ok(batch)
 }
 
+/// Decode one `Metric` wire message starting after `skip_prefix_bytes` (an
+/// already-matched leading sequence of `LabelPair` wire fields).
+///
+/// Returns `(scalar_val, timestamp_ms, prefix_end)` where `prefix_end` is the
+/// byte offset into `slice` right before the *last* contiguous leading
+/// `LabelPair` (0 when fewer than 2 leading label pairs exist or when label
+/// fields are non-contiguous).
 fn decode_metric_wire<'a>(
-    mut buf: &'a [u8],
+    slice: &'a [u8],
+    skip_prefix_bytes: usize,
     kind: dto::MetricType,
     raw_labels: &mut Vec<(&'a [u8], &'a [u8])>,
     summary: &mut RawSummary,
     histogram: &mut RawHistogram,
-) -> Result<(f64, Option<i64>), String> {
+) -> Result<(f64, Option<i64>, usize), String> {
     use dto::MetricType;
 
     raw_labels.clear();
@@ -929,7 +1013,23 @@ fn decode_metric_wire<'a>(
     } else if matches!(kind, MetricType::Histogram | MetricType::GaugeHistogram) {
         histogram.clear();
     }
+    let mut buf = &slice[skip_prefix_bytes..];
+    let mut labels_contiguous = true;
+    let mut prev_label_end = skip_prefix_bytes;
+    let mut last_label_end = skip_prefix_bytes;
+
     while !buf.is_empty() {
+        let field_start = slice.len() - buf.len();
+        if buf[0] == 0x0a {
+            buf = &buf[1..];
+            raw_labels.push(decode_label_pair(read_bytes(&mut buf)?)?);
+            if labels_contiguous {
+                prev_label_end = field_start;
+                last_label_end = slice.len() - buf.len();
+            }
+            continue;
+        }
+        labels_contiguous = false;
         let (tag, wire) = read_key(&mut buf)?;
         match (tag, kind) {
             (1, _) => {
@@ -961,7 +1061,12 @@ fn decode_metric_wire<'a>(
             _ => skip_wire_field(wire, tag, &mut buf)?,
         }
     }
-    Ok((scalar_val, timestamp_ms))
+    let prefix_end = if last_label_end > prev_label_end {
+        prev_label_end
+    } else {
+        0
+    };
+    Ok((scalar_val, timestamp_ms, prefix_end))
 }
 
 #[derive(Default)]
@@ -1036,6 +1141,7 @@ fn emit_histogram_streaming(
             timestamp,
             Some(converted),
             compute_identity_hash,
+            &mut state.sym_hashes,
         );
     }
     if emit_classic {
@@ -1084,13 +1190,24 @@ fn convert_family_streaming(
     let name_sym = interner.intern(&mut batch.arena, name);
     let mut syms = FamilyDerivedSyms::default();
     let mut prev_label_start: Option<usize> = None;
+    let mut prev_wire_prefix: &[u8] = &[];
+    let mut prev_prefix_labels: usize = 0;
     let metric_count = state.metric_slices.len();
     let mut reserved_histograms = false;
 
     for metric_idx in 0..metric_count {
         let slice = state.metric_slices[metric_idx];
-        let (scalar_val, timestamp_ms) = decode_metric_wire(
+        let (matched_prefix_labels, skip_bytes) = if !prev_wire_prefix.is_empty()
+            && slice.len() >= prev_wire_prefix.len()
+            && &slice[..prev_wire_prefix.len()] == prev_wire_prefix
+        {
+            (prev_prefix_labels, prev_wire_prefix.len())
+        } else {
+            (0, 0)
+        };
+        let (scalar_val, timestamp_ms, next_prefix_end) = decode_metric_wire(
             slice,
+            skip_bytes,
             kind,
             &mut state.raw_labels,
             &mut state.summary,
@@ -1100,6 +1217,7 @@ fn convert_family_streaming(
         populate_base_labels_raw(
             state.metric_name_sym,
             name_sym,
+            matched_prefix_labels,
             &state.raw_labels,
             prev_label_start,
             batch,
@@ -1112,16 +1230,15 @@ fn convert_family_streaming(
         };
         let emitted_start = batch.len();
         match kind {
-            MetricType::Counter | MetricType::Gauge | MetricType::Untyped => {
-                push_batch_series(
-                    batch,
-                    &state.base,
-                    scalar_val,
-                    timestamp,
-                    None,
-                    compute_identity_hash,
-                );
-            }
+            MetricType::Counter | MetricType::Gauge | MetricType::Untyped => push_batch_series(
+                batch,
+                &state.base,
+                scalar_val,
+                timestamp,
+                None,
+                compute_identity_hash,
+                &mut state.sym_hashes,
+            ),
             MetricType::Summary => {
                 let c_sym = syms.count(name, batch, interner, state);
                 let s_sym = syms.sum(name, batch, interner, state);
@@ -1155,20 +1272,31 @@ fn convert_family_streaming(
             }
         }
         prev_label_start = Some(emitted_start);
+        (prev_wire_prefix, prev_prefix_labels) = if next_prefix_end > 0 && state.base.len() >= 3 {
+            (&slice[..next_prefix_end], state.base.len() - 2)
+        } else {
+            (&[][..], 0)
+        };
     }
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal streaming label builder sharing previous-metric prefix state"
+)]
 fn populate_base_labels_raw(
     metric_name_sym: u32,
     name_sym: u32,
+    matched_prefix_labels: usize,
     pairs: &[(&[u8], &[u8])],
     prev_entry_idx: Option<usize>,
     batch: &mut SeriesBatch,
     interner: &mut StringInterner,
     out: &mut Vec<LabelRef>,
 ) -> Result<(), String> {
-    if pairs.len() + 1 > MAX_LABELS_PER_SERIES {
+    let total_labels = 1 + matched_prefix_labels + pairs.len();
+    if total_labels > MAX_LABELS_PER_SERIES {
         return Err(format!(
             "series has more than {MAX_LABELS_PER_SERIES} labels"
         ));
@@ -1178,19 +1306,26 @@ fn populate_base_labels_raw(
         name: metric_name_sym,
         value: name_sym,
     });
-    let prev_range = prev_entry_idx.and_then(|idx| {
+    let prev_range = prev_entry_idx.map(|idx| {
         let entry = &batch.series[idx];
-        if entry.label_len as usize == pairs.len() + 1 {
-            let start = entry.label_start as usize;
-            Some(start..start + entry.label_len as usize)
-        } else {
-            None
-        }
+        let start = entry.label_start as usize;
+        start..start + entry.label_len as usize
     });
-    let mut matched_prev = prev_range.is_some();
+    if matched_prefix_labels > 0
+        && let Some(ref range) = prev_range
+    {
+        out.extend_from_slice(
+            &batch.labels[range.start + 1..range.start + 1 + matched_prefix_labels],
+        );
+    }
+
+    let mut matched_prev = prev_range
+        .as_ref()
+        .is_some_and(|range| range.len() == total_labels);
     for (idx, &(label_name_bytes, label_value_bytes)) in pairs.iter().enumerate() {
+        let pos = 1 + matched_prefix_labels + idx;
         if matched_prev && let Some(ref range) = prev_range {
-            let prev = batch.labels[range.start + idx + 1];
+            let prev = batch.labels[range.start + pos];
             if batch.arena.get_bytes(prev.name) == label_name_bytes {
                 let val_sym = if batch.arena.get_bytes(prev.value) == label_value_bytes {
                     prev.value
@@ -1248,11 +1383,15 @@ fn populate_base_labels_raw(
 }
 
 #[inline]
-fn hash_labels_prefix(batch: &SeriesBatch, labels: &[LabelRef]) -> crate::hash::FxHasher {
+fn hash_labels_prefix(
+    arena: &crate::batch::StringArena,
+    labels: &[LabelRef],
+    sym_hashes: &mut SymHashCache,
+) -> crate::hash::FxHasher {
     let mut hasher = crate::hash::FxHasher::default();
     for label in labels {
-        hasher.write(batch.arena.get_bytes(label.name));
-        hasher.write(batch.arena.get_bytes(label.value));
+        sym_hashes.write_sym(arena, label.name, &mut hasher);
+        sym_hashes.write_sym(arena, label.value, &mut hasher);
     }
     hasher
 }
@@ -1264,9 +1403,10 @@ fn push_batch_series(
     timestamp: i64,
     histogram: Option<Histogram>,
     compute_identity_hash: bool,
+    sym_hashes: &mut SymHashCache,
 ) {
     let identity_hash = if compute_identity_hash {
-        let mut hasher = hash_labels_prefix(batch, labels);
+        let mut hasher = hash_labels_prefix(&batch.arena, labels, sym_hashes);
         hasher.write_u8(u8::from(histogram.is_some()));
         hasher.finish()
     } else {
@@ -1301,6 +1441,12 @@ fn emit_summary_streaming(
         sym
     };
 
+    let q_len = state.summary.quantiles.len();
+    batch.series.reserve(q_len + 2);
+    batch
+        .labels
+        .reserve((q_len + 2).saturating_mul(state.base.len() + 1));
+
     state.derived.clear();
     state.derived.extend_from_slice(&state.base);
     state.derived[0].value = count_sym;
@@ -1311,6 +1457,7 @@ fn emit_summary_streaming(
         timestamp,
         None,
         compute_identity_hash,
+        &mut state.sym_hashes,
     );
     state.derived[0].value = sum_sym;
     push_batch_series(
@@ -1320,15 +1467,16 @@ fn emit_summary_streaming(
         timestamp,
         None,
         compute_identity_hash,
+        &mut state.sym_hashes,
     );
 
-    if state.summary.quantiles.is_empty() {
+    if q_len == 0 {
         return Ok(());
     }
     state.derived[0].value = state.base[0].value;
     let prefix_hash = if compute_identity_hash {
-        let mut h = hash_labels_prefix(batch, &state.derived);
-        h.write(batch.arena.get_bytes(q_name_sym));
+        let mut h = hash_labels_prefix(&batch.arena, &state.derived, &mut state.sym_hashes);
+        state.sym_hashes.write_sym(&batch.arena, q_name_sym, &mut h);
         Some(h)
     } else {
         None
@@ -1338,13 +1486,13 @@ fn emit_summary_streaming(
         name: q_name_sym,
         value: 0,
     });
-    for i in 0..state.summary.quantiles.len() {
+    for i in 0..q_len {
         let (quantile, value) = state.summary.quantiles[i];
         let q_val_sym = state.float_cache.intern(quantile, batch, interner);
         state.derived[last_idx].value = q_val_sym;
         let identity_hash = match prefix_hash {
             Some(mut h) => {
-                h.write(batch.arena.get_bytes(q_val_sym));
+                state.sym_hashes.write_sym(&batch.arena, q_val_sym, &mut h);
                 h.write_u8(0);
                 h.finish()
             }
@@ -1358,6 +1506,23 @@ fn emit_summary_streaming(
         );
     }
     Ok(())
+}
+
+#[inline]
+fn finish_derived_hash(
+    prefix_hash: Option<crate::hash::FxHasher>,
+    arena: &crate::batch::StringArena,
+    val_sym: u32,
+    sym_hashes: &mut SymHashCache,
+) -> u64 {
+    match prefix_hash {
+        Some(mut h) => {
+            sym_hashes.write_sym(arena, val_sym, &mut h);
+            h.write_u8(0);
+            h.finish()
+        }
+        None => 0,
+    }
 }
 
 #[expect(
@@ -1382,6 +1547,12 @@ fn emit_classic_histogram_streaming(
         to_f64(state.histogram.sample_count)
     };
 
+    let bucket_len = state.histogram.buckets.len();
+    batch.series.reserve(bucket_len + 3);
+    batch
+        .labels
+        .reserve((bucket_len + 3).saturating_mul(state.base.len() + 1));
+
     state.derived.clear();
     state.derived.extend_from_slice(&state.base);
     state.derived[0].value = count_sym;
@@ -1392,6 +1563,7 @@ fn emit_classic_histogram_streaming(
         timestamp,
         None,
         compute_identity_hash,
+        &mut state.sym_hashes,
     );
     state.derived[0].value = sum_sym;
     push_batch_series(
@@ -1401,6 +1573,7 @@ fn emit_classic_histogram_streaming(
         timestamp,
         None,
         compute_identity_hash,
+        &mut state.sym_hashes,
     );
 
     if state.base.iter().any(|l| l.name == le_name_sym) {
@@ -1408,20 +1581,19 @@ fn emit_classic_histogram_streaming(
     }
 
     state.derived[0].value = bucket_sym;
-    let prefix_hash = if compute_identity_hash {
-        let mut h = hash_labels_prefix(batch, &state.derived);
-        h.write(batch.arena.get_bytes(le_name_sym));
-        Some(h)
-    } else {
-        None
-    };
+    let prefix_hash = compute_identity_hash.then(|| {
+        let mut h = hash_labels_prefix(&batch.arena, &state.derived, &mut state.sym_hashes);
+        state
+            .sym_hashes
+            .write_sym(&batch.arena, le_name_sym, &mut h);
+        h
+    });
     let last_idx = state.derived.len();
     state.derived.push(LabelRef {
         name: le_name_sym,
         value: 0,
     });
 
-    let bucket_len = state.histogram.buckets.len();
     for i in 0..bucket_len {
         let bucket = &state.histogram.buckets[i];
         let value = if bucket.cumulative_count_float > 0.0 {
@@ -1429,17 +1601,12 @@ fn emit_classic_histogram_streaming(
         } else {
             to_f64(bucket.cumulative_count)
         };
-        let ub = bucket.upper_bound;
-        let le_val_sym = state.float_cache.intern(ub, batch, interner);
+        let le_val_sym = state
+            .float_cache
+            .intern(bucket.upper_bound, batch, interner);
         state.derived[last_idx].value = le_val_sym;
-        let identity_hash = match prefix_hash {
-            Some(mut h) => {
-                h.write(batch.arena.get_bytes(le_val_sym));
-                h.write_u8(0);
-                h.finish()
-            }
-            None => 0,
-        };
+        let identity_hash =
+            finish_derived_hash(prefix_hash, &batch.arena, le_val_sym, &mut state.sym_hashes);
         batch.push_series(
             &state.derived,
             Sample { value, timestamp },
@@ -1455,14 +1622,12 @@ fn emit_classic_histogram_streaming(
         .is_some_and(|bucket| bucket.upper_bound == f64::INFINITY);
     if !explicit_inf {
         state.derived[last_idx].value = inf_val_sym;
-        let identity_hash = match prefix_hash {
-            Some(mut h) => {
-                h.write(batch.arena.get_bytes(inf_val_sym));
-                h.write_u8(0);
-                h.finish()
-            }
-            None => 0,
-        };
+        let identity_hash = finish_derived_hash(
+            prefix_hash,
+            &batch.arena,
+            inf_val_sym,
+            &mut state.sym_hashes,
+        );
         batch.push_series(
             &state.derived,
             Sample {
