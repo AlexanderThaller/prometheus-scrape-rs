@@ -44,6 +44,11 @@ rust_binary(
     aliases = aliases(),
     edition = edition(),
     lint_config = lint_config(),
+    # benches/benchmarks.rs reads env!("CARGO_MANIFEST_DIR") to locate
+    # pgo-corpus. Bazel only builds this binary (never runs it), so pin it to a
+    # relative path to keep the absolute execroot out of the output
+    # (process_wrapper rejects that). `cargo bench` still sets the real dir.
+    rustc_env = {"CARGO_MANIFEST_DIR": "."},
     deps = all_crate_deps(
         normal = True,
         normal_dev = True,
