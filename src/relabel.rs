@@ -152,8 +152,12 @@ fn classify(pattern: &str) -> PatternKind {
         .and_then(|s| s.strip_suffix(')'))
         .unwrap_or(pattern);
     if alt_body.contains('|') {
-        let branches: Vec<String> = alt_body.split('|').map(str::to_owned).collect();
+        let mut branches: Vec<String> = alt_body.split('|').map(str::to_owned).collect();
         if branches.len() >= 2 && branches.iter().all(|b| !b.contains(REGEX_META)) {
+            if branches.len() > 8 {
+                branches.sort_unstable();
+                branches.dedup();
+            }
             return PatternKind::LiteralAlternation(branches);
         }
     }
@@ -197,7 +201,11 @@ impl AnchoredRegex {
                 })
             }
             PatternKind::LiteralAlternation(branches) => {
-                branches.iter().any(|branch| branch == value)
+                if branches.len() > 8 {
+                    branches.binary_search_by(|b| b.as_str().cmp(value)).is_ok()
+                } else {
+                    branches.iter().any(|branch| branch == value)
+                }
             }
             PatternKind::General => self.regex.is_match(value),
         }
@@ -269,11 +277,35 @@ pub struct Scratch {
     val: CompactString,
     target: String,
     replacement: String,
+    labelmap_updates: Vec<(u32, u32)>,
 }
 
 const SYM_DYNAMIC: u32 = 0;
 const SYM_ABSENT: u32 = u32::MAX;
 const CACHE_EMPTY: u32 = u32::MAX;
+const SYM_CACHE_UNKNOWN: u32 = u32::MAX;
+const SYM_CACHE_NOMATCH: u32 = u32::MAX - 1;
+const PAIR_CACHE_LEN: usize = 64;
+const PAIR_CACHE_MASK: usize = PAIR_CACHE_LEN - 1;
+
+#[derive(Debug, Clone, Copy)]
+struct PairCacheEntry {
+    s0: u32,
+    s1: u32,
+    /// `SYM_CACHE_UNKNOWN` = empty, `SYM_CACHE_NOMATCH` = no match, else
+    /// cached output symbol ID.
+    out: u32,
+}
+
+impl Default for PairCacheEntry {
+    fn default() -> Self {
+        Self {
+            s0: CACHE_EMPTY,
+            s1: CACHE_EMPTY,
+            out: SYM_CACHE_UNKNOWN,
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum TargetKind {
@@ -301,26 +333,37 @@ struct PlannedRule {
     source_syms: Vec<u32>,
     /// Pre-resolved static `target_label` symbol ID (`0` if not yet interned).
     target_sym: u32,
+    /// `true` when `target_label` did not exist in `arena` at `prepare` time
+    /// and no earlier rule can create it, so `set_cached_target` can push
+    /// directly without scanning `labels`.
+    target_initially_absent: bool,
     target_kind: TargetKind,
     repl_kind: ReplKind,
-    /// 1-entry memoization cache for 1-source and 2-source rules.
-    last_s0: u32,
-    last_s1: u32,
-    last_flag: bool,
-    last_out: u32,
-    /// Per-label-name match cache for `LabelDrop`/`LabelKeep` (`0`=unknown,
-    /// `1`=keep, `2`=drop).
-    name_decision: Vec<u8>,
+    /// Per-symbol boolean match cache (`0`=unknown, `1`=keep, `2`=drop) for
+    /// `LabelDrop`/`LabelKeep` (indexed by label name) and 1-source
+    /// `Keep`/`Drop` (indexed by source value).
+    decision: Vec<u8>,
+    /// Per-symbol output cache (`SYM_CACHE_UNKNOWN`, `SYM_CACHE_NOMATCH`, or
+    /// output symbol ID) for 1-source `Replace`/`HashMod`/`Lowercase`/
+    /// `Uppercase` (indexed by source value) and `LabelMap` (indexed by label
+    /// name).
+    sym_out: Vec<u32>,
+    /// 64-entry direct-mapped cache for 2-source `Replace`/`Keep`/`Drop` rules
+    /// (e.g. `[__name__, le]`), allocated only on rules that use it.
+    pair_cache: Vec<PairCacheEntry>,
 }
 
 /// Pre-resolved, per-batch relabeling plan operating in place on interned
 /// [`LabelRef`] slices.
 ///
 /// Resolving static label names once per batch eliminates per-series
-/// `StringInterner` hash lookups; 1-entry rule memoization skips repeated
-/// regex matching and string interning across series sharing metric names or
-/// target labels (`instance -> host`, `drop` on `__name__`); per-name bitsets
-/// reduce `labeldrop`/`labelkeep` to a single byte load per label.
+/// `StringInterner` hash lookups; symbol-indexed caches eliminate repeated
+/// regex matching and interning across repeating/alternating values (1-source
+/// `keep`/`drop`/`replace`/transforms, `labeldrop`/`labelkeep`, `labelmap`);
+/// a 64-entry direct-mapped pair cache memoizes 2-source `replace` rules
+/// (such as `[__name__, le]` across histogram families); and
+/// `target_initially_absent` skips linear target scans when creating new
+/// labels.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct BatchRelabeler {
@@ -367,6 +410,13 @@ impl BatchRelabeler {
             } else {
                 0
             };
+            rule.target_initially_absent = target_plain
+                && rule.target_sym == 0
+                && !may_create_dynamic
+                && !config.target_label.starts_with("exported_")
+                && !configs[..idx]
+                    .iter()
+                    .any(|prev| prev.target_label == config.target_label);
             rule.repl_kind = if config.replacement == "$1" || config.replacement == "${1}" {
                 ReplKind::Group1
             } else if !config.replacement.contains('$') {
@@ -374,12 +424,34 @@ impl BatchRelabeler {
             } else {
                 ReplKind::Dynamic
             };
-            rule.last_s0 = CACHE_EMPTY;
-            rule.last_s1 = CACHE_EMPTY;
-            rule.last_flag = false;
-            rule.last_out = 0;
-            if matches!(config.action, Action::LabelDrop | Action::LabelKeep) {
-                rule.name_decision.clear();
+            if matches!(
+                config.action,
+                Action::LabelDrop | Action::LabelKeep | Action::Keep | Action::Drop
+            ) {
+                rule.decision.clear();
+            }
+            if matches!(
+                config.action,
+                Action::Replace
+                    | Action::HashMod
+                    | Action::Lowercase
+                    | Action::Uppercase
+                    | Action::LabelMap
+            ) {
+                rule.sym_out.clear();
+            }
+            if ((matches!(config.action, Action::Replace)
+                && rule.target_kind == TargetKind::PlainValid)
+                || matches!(config.action, Action::Keep | Action::Drop))
+                && config.source_labels.len() == 2
+            {
+                if rule.pair_cache.len() == PAIR_CACHE_LEN {
+                    rule.pair_cache.fill(PairCacheEntry::default());
+                } else {
+                    rule.pair_cache.clear();
+                    rule.pair_cache
+                        .resize(PAIR_CACHE_LEN, PairCacheEntry::default());
+                }
             }
             if matches!(config.action, Action::LabelMap) || !target_plain {
                 may_create_dynamic = true;
@@ -470,13 +542,24 @@ fn set_cached_target(
     arena: &mut StringArena,
     interner: &mut StringInterner,
     cached_target: &mut u32,
+    initially_absent: bool,
     target_name: &str,
     val_sym: u32,
 ) {
     if val_sym == 0 {
-        if *cached_target != 0 {
-            let target_sym = *cached_target;
-            labels.retain(|label| label.name != target_sym);
+        if !initially_absent {
+            let target_sym = if *cached_target != 0 {
+                Some(*cached_target)
+            } else {
+                let found = interner.lookup(arena, target_name);
+                if let Some(sym) = found {
+                    *cached_target = sym;
+                }
+                found
+            };
+            if let Some(target_sym) = target_sym {
+                labels.retain(|label| label.name != target_sym);
+            }
         }
         return;
     }
@@ -487,6 +570,13 @@ fn set_cached_target(
         *cached_target = sym;
         sym
     };
+    if initially_absent {
+        labels.push(LabelRef {
+            name: target_sym,
+            value: val_sym,
+        });
+        return;
+    }
     if let Some(existing) = labels.iter_mut().find(|label| label.name == target_sym) {
         existing.value = val_sym;
     } else {
@@ -515,7 +605,7 @@ fn apply_planned(
         }
         Action::LabelDrop | Action::LabelKeep => {
             let keep_on_match = matches!(config.action, Action::LabelKeep);
-            let decision = &mut rule.name_decision;
+            let decision = &mut rule.decision;
             labels.retain(|label| {
                 let idx = label.name as usize;
                 if idx >= decision.len() {
@@ -530,7 +620,7 @@ fn apply_planned(
                 keep
             });
         }
-        Action::LabelMap => apply_batch_labelmap(labels, arena, interner, config),
+        Action::LabelMap => apply_batch_labelmap(labels, arena, interner, rule, config, scratch),
         Action::HashMod | Action::Lowercase | Action::Uppercase => {
             apply_planned_transform(labels, arena, interner, rule, config, scratch);
         }
@@ -556,12 +646,48 @@ fn apply_planned_keep_drop(
             &mut rule.source_syms[0],
             &config.source_labels[0],
         );
-        if val_sym == rule.last_s0 {
-            return rule.last_flag;
+        let idx = val_sym as usize;
+        if idx >= rule.decision.len() {
+            rule.decision.resize(arena.len().max(idx + 1), 0);
+        }
+        let cached = rule.decision[idx];
+        if cached != 0 {
+            return cached == 1;
         }
         let keep = config.regex.matches(arena.get(val_sym)) == keep_on_match;
-        rule.last_s0 = val_sym;
-        rule.last_flag = keep;
+        rule.decision[idx] = if keep { 1 } else { 2 };
+        return keep;
+    }
+    if config.source_labels.len() == 2 {
+        let s0 = resolve_source_val_sym(
+            labels,
+            arena,
+            interner,
+            &mut rule.source_syms[0],
+            &config.source_labels[0],
+        );
+        let s1 = resolve_source_val_sym(
+            labels,
+            arena,
+            interner,
+            &mut rule.source_syms[1],
+            &config.source_labels[1],
+        );
+        let slot = ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK;
+        let entry = rule.pair_cache[slot];
+        if entry.s0 == s0 && entry.s1 == s1 && entry.out != SYM_CACHE_UNKNOWN {
+            return entry.out == 1;
+        }
+        scratch.val.clear();
+        scratch.val.push_str(arena.get(s0));
+        scratch.val.push_str(&config.separator);
+        scratch.val.push_str(arena.get(s1));
+        let keep = config.regex.matches(&scratch.val) == keep_on_match;
+        rule.pair_cache[slot] = PairCacheEntry {
+            s0,
+            s1,
+            out: if keep { 1 } else { 2 },
+        };
         return keep;
     }
     let joined = join_planned(
@@ -632,25 +758,25 @@ fn apply_planned_transform(
             &mut rule.source_syms[0],
             &config.source_labels[0],
         );
-        if val_sym == rule.last_s0 {
-            set_cached_target(
-                labels,
-                arena,
-                interner,
-                &mut rule.target_sym,
-                &config.target_label,
-                rule.last_out,
-            );
-            return;
+        let idx = val_sym as usize;
+        if idx >= rule.sym_out.len() {
+            rule.sym_out
+                .resize(arena.len().max(idx + 1), SYM_CACHE_UNKNOWN);
         }
-        let out_sym = eval_transform(arena, interner, config, val_sym);
-        rule.last_s0 = val_sym;
-        rule.last_out = out_sym;
+        let cached = rule.sym_out[idx];
+        let out_sym = if cached == SYM_CACHE_UNKNOWN {
+            let computed = eval_transform(arena, interner, config, val_sym);
+            rule.sym_out[idx] = computed;
+            computed
+        } else {
+            cached
+        };
         set_cached_target(
             labels,
             arena,
             interner,
             &mut rule.target_sym,
+            rule.target_initially_absent,
             &config.target_label,
             out_sym,
         );
@@ -684,6 +810,7 @@ fn apply_planned_transform(
         arena,
         interner,
         &mut rule.target_sym,
+        rule.target_initially_absent,
         &config.target_label,
         out_sym,
     );
@@ -878,6 +1005,7 @@ fn apply_planned_replace(
             arena,
             interner,
             &mut target_sym,
+            false,
             &scratch.target,
             out_sym,
         );
@@ -899,36 +1027,33 @@ fn apply_planned_replace_1(
         &mut rule.source_syms[0],
         &config.source_labels[0],
     );
-    if s0 == rule.last_s0 {
-        if rule.last_flag {
-            set_cached_target(
-                labels,
-                arena,
-                interner,
-                &mut rule.target_sym,
-                &config.target_label,
-                rule.last_out,
-            );
+    let idx = s0 as usize;
+    if idx >= rule.sym_out.len() {
+        rule.sym_out
+            .resize(arena.len().max(idx + 1), SYM_CACHE_UNKNOWN);
+    }
+    let cached = rule.sym_out[idx];
+    let out_sym = if cached != SYM_CACHE_UNKNOWN {
+        if cached == SYM_CACHE_NOMATCH {
+            return;
         }
+        cached
+    } else if let Some(out) = eval_plain_replace_sym(s0, arena, interner, rule, config, scratch) {
+        rule.sym_out[idx] = out;
+        out
+    } else {
+        rule.sym_out[idx] = SYM_CACHE_NOMATCH;
         return;
-    }
-    let matched = eval_plain_replace_sym(s0, arena, interner, rule, config, scratch);
-    rule.last_s0 = s0;
-    match matched {
-        Some(out_sym) => {
-            rule.last_flag = true;
-            rule.last_out = out_sym;
-            set_cached_target(
-                labels,
-                arena,
-                interner,
-                &mut rule.target_sym,
-                &config.target_label,
-                out_sym,
-            );
-        }
-        None => rule.last_flag = false,
-    }
+    };
+    set_cached_target(
+        labels,
+        arena,
+        interner,
+        &mut rule.target_sym,
+        rule.target_initially_absent,
+        &config.target_label,
+        out_sym,
+    );
 }
 
 fn eval_plain_replace_sym(
@@ -992,15 +1117,18 @@ fn apply_planned_replace_2(
         &mut rule.source_syms[1],
         &config.source_labels[1],
     );
-    if s0 == rule.last_s0 && s1 == rule.last_s1 {
-        if rule.last_flag {
+    let slot = ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK;
+    let entry = rule.pair_cache[slot];
+    if entry.s0 == s0 && entry.s1 == s1 && entry.out != SYM_CACHE_UNKNOWN {
+        if entry.out != SYM_CACHE_NOMATCH {
             set_cached_target(
                 labels,
                 arena,
                 interner,
                 &mut rule.target_sym,
+                rule.target_initially_absent,
                 &config.target_label,
-                rule.last_out,
+                entry.out,
             );
         }
         return;
@@ -1018,22 +1146,30 @@ fn apply_planned_replace_2(
         config,
         &mut scratch.replacement,
     );
-    rule.last_s0 = s0;
-    rule.last_s1 = s1;
     match matched {
         Some(out_sym) => {
-            rule.last_flag = true;
-            rule.last_out = out_sym;
+            rule.pair_cache[slot] = PairCacheEntry {
+                s0,
+                s1,
+                out: out_sym,
+            };
             set_cached_target(
                 labels,
                 arena,
                 interner,
                 &mut rule.target_sym,
+                rule.target_initially_absent,
                 &config.target_label,
                 out_sym,
             );
         }
-        None => rule.last_flag = false,
+        None => {
+            rule.pair_cache[slot] = PairCacheEntry {
+                s0,
+                s1,
+                out: SYM_CACHE_NOMATCH,
+            };
+        }
     }
 }
 
@@ -1073,6 +1209,7 @@ fn apply_planned_replace_n(
             arena,
             interner,
             &mut rule.target_sym,
+            rule.target_initially_absent,
             &config.target_label,
             out_sym,
         );
@@ -1083,39 +1220,56 @@ fn apply_batch_labelmap(
     labels: &mut Vec<LabelRef>,
     arena: &mut StringArena,
     interner: &mut StringInterner,
+    rule: &mut PlannedRule,
     config: &RelabelConfig,
+    scratch: &mut Scratch,
 ) {
-    let mut updates: Vec<(CompactString, u32)> = Vec::new();
-    if let PatternKind::PrefixCapture(prefix) = &config.regex.kind
-        && let Some(repl_prefix) = config
+    scratch.labelmap_updates.clear();
+    let prefix_fast = match &config.regex.kind {
+        PatternKind::PrefixCapture(prefix) => config
             .replacement
             .strip_suffix("$1")
             .or_else(|| config.replacement.strip_suffix("${1}"))
-        && !repl_prefix.contains('$')
-    {
-        for label in labels.iter() {
-            if let Some(rest) = arena.get(label.name).strip_prefix(prefix.as_str())
-                && !has_newline(rest)
-            {
-                let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
-                name.push_str(repl_prefix);
-                name.push_str(rest);
-                updates.push((name, label.value));
-            }
+            .filter(|repl_prefix| !repl_prefix.contains('$'))
+            .map(|repl_prefix| (prefix.as_str(), repl_prefix)),
+        _ => None,
+    };
+    for label in labels.iter() {
+        let idx = label.name as usize;
+        if idx >= rule.sym_out.len() {
+            rule.sym_out
+                .resize(arena.len().max(idx + 1), SYM_CACHE_UNKNOWN);
         }
-    } else {
-        let re = &config.regex.regex;
-        let mut name = String::new();
-        for label in labels.iter() {
-            if let Some(caps) = re.captures(arena.get(label.name)) {
-                name.clear();
-                caps.expand(&config.replacement, &mut name);
-                updates.push((CompactString::from(name.as_str()), label.value));
-            }
+        let cached = rule.sym_out[idx];
+        let mapped = if cached == SYM_CACHE_UNKNOWN {
+            let computed = if let Some((prefix, repl_prefix)) = prefix_fast {
+                if let Some(rest) = arena.get(label.name).strip_prefix(prefix)
+                    && !has_newline(rest)
+                {
+                    scratch.target.clear();
+                    scratch.target.push_str(repl_prefix);
+                    scratch.target.push_str(rest);
+                    interner.intern(arena, &scratch.target)
+                } else {
+                    SYM_CACHE_NOMATCH
+                }
+            } else if let Some(caps) = config.regex.regex.captures(arena.get(label.name)) {
+                scratch.target.clear();
+                caps.expand(&config.replacement, &mut scratch.target);
+                interner.intern(arena, &scratch.target)
+            } else {
+                SYM_CACHE_NOMATCH
+            };
+            rule.sym_out[idx] = computed;
+            computed
+        } else {
+            cached
+        };
+        if mapped != SYM_CACHE_NOMATCH {
+            scratch.labelmap_updates.push((mapped, label.value));
         }
     }
-    for (name, val_sym) in updates {
-        let name_sym = interner.intern(arena, &name);
+    for &(name_sym, val_sym) in &scratch.labelmap_updates {
         if let Some(existing) = labels.iter_mut().find(|label| label.name == name_sym) {
             existing.value = val_sym;
         } else {
@@ -2124,7 +2278,7 @@ mod tests {
                 ("y", "9"),
             ]),
         ];
-        // Include repeated series to exercise 1-entry rule memoization hits.
+        // Include repeated series to exercise symbol-indexed and pair caches.
         let cases_repeated: Vec<Vec<Label>> =
             cases.iter().cloned().chain(cases.iter().cloned()).collect();
         let batch_results = run_batch_relabel_cases(&cases_repeated, &configs);
@@ -2135,6 +2289,89 @@ mod tests {
                 (Some(w), Some(g)) => assert_labels_eq(g, w),
                 (w, g) => panic!("mismatch: want {w:?}, got {g:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned() {
+        let yaml = r#"
+- source_labels: [__name__, le]
+  separator: "@"
+  regex: "hist_b@(?:0\\.5|1)"
+  action: drop
+- source_labels: [__name__, le]
+  separator: "@"
+  target_label: bucket_key
+  action: replace
+- source_labels: [env]
+  regex: "(prod|staging|dev|qa|perf|canary|sandbox|edge|local|test)"
+  action: keep
+- source_labels: [host]
+  regex: "([^:]+):.*"
+  target_label: short_host
+  replacement: "$1"
+  action: replace
+- source_labels: [drop_short]
+  regex: "yes"
+  target_label: short_host
+  replacement: ""
+  action: replace
+- regex: "__meta_k8s_(.*)"
+  replacement: "k8s_$1"
+  action: labelmap
+"#;
+        let configs: Vec<RelabelConfig> = serde_saphyr::from_str(yaml).expect("valid yaml");
+        // Generate >64 distinct (metric, le) pairs, repeated twice in
+        // interleaved order so both direct-mapped pair cache hits and slot
+        // evictions occur.
+        let metrics = ["hist_a", "hist_b", "hist_c", "hist_d", "hist_e"];
+        let buckets = [
+            "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf",
+            "20", "30", "60",
+        ];
+        let envs = ["prod", "staging", "dev", "unknown", "local", "test"];
+        let hosts = ["node-1:9100", "node-2:9100", "bare-host"];
+        let mut cases = Vec::new();
+        for pass in 0..2 {
+            for (mi, metric) in metrics.iter().enumerate() {
+                for (bi, le) in buckets.iter().enumerate() {
+                    let idx = mi * buckets.len() + bi + pass;
+                    cases.push(labels(&[
+                        ("__name__", metric),
+                        ("le", le),
+                        ("env", envs[idx % envs.len()]),
+                        ("host", hosts[idx % hosts.len()]),
+                        ("drop_short", if idx % 7 == 0 { "yes" } else { "no" }),
+                        ("__meta_k8s_pod", "pod-1"),
+                        ("__meta_k8s_ns", "default"),
+                    ]));
+                }
+            }
+        }
+        let batch_results = run_batch_relabel_cases(&cases, &configs);
+        for (input, batch) in cases.into_iter().zip(batch_results) {
+            let owned = process(input, &configs);
+            match (owned, batch) {
+                (None, None) => {}
+                (Some(w), Some(g)) => assert_labels_eq(g, w),
+                (w, g) => panic!("mismatch: want {w:?}, got {g:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn literal_alternation_large_binary_search_matches_regex() {
+        let pattern = "m01|m02|m03|m04|m05|m06|m07|m08|m09|m10|m11|m12|m05|alpha|beta|gamma|delta";
+        let re = AnchoredRegex::new(pattern).expect("valid pattern");
+        assert!(matches!(re.kind, super::PatternKind::LiteralAlternation(_)));
+        for candidate in [
+            "m01", "m05", "m12", "alpha", "delta", "m00", "m13", "alph", "delta2", "",
+        ] {
+            assert_eq!(
+                re.matches(candidate),
+                re.regex.is_match(candidate),
+                "candidate={candidate}"
+            );
         }
     }
 }

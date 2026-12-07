@@ -473,6 +473,67 @@ sorting and in-place `batch.series` compaction; live scrapes additionally skip
 `merge_target_label_refs`'s O(L × T) scans whenever no target label name
 appears in the scraped body.)
 
+=== 6. `BatchRelabeler` caching: symbol-indexed 1-source & `labelmap` caches, 64-entry 2-source pair cache, `target_initially_absent` & binary-search `LiteralAlternation` — *done, −9.7% full RW2 pipeline (−18.7% cumulative)*
+
+File: `src/relabel.rs`.
+
+* *Symbol-indexed per-batch caches replacing 1-entry memoization:*
+** Replaced `PlannedRule`'s 1-entry `last_s0`/`last_s1`/`last_flag`/`last_out`
+   caches (which thrashed whenever a label value alternated across consecutive
+   series, e.g. histogram buckets, HTTP status codes, or interleaved pods) with
+   reusable symbol-indexed vectors grown lazily and cleared in `prepare`:
+*** `decision: Vec<u8>` (`0`=unknown, `1`=keep, `2`=drop) shared by
+    `LabelDrop`/`LabelKeep` (indexed by label name) and 1-source `Keep`/`Drop`
+    (indexed by source value symbol).
+*** `sym_out: Vec<u32>` (`SYM_CACHE_UNKNOWN`, `SYM_CACHE_NOMATCH`, or output
+    symbol ID) for 1-source `Replace`, `HashMod`, `Lowercase`, `Uppercase`
+    (indexed by source value symbol) and `LabelMap` (indexed by label name).
+* *64-entry direct-mapped 2-source pair cache (`pair_cache`):*
+** Added a 64-entry direct-mapped cache (`PAIR_CACHE_LEN = 64`, indexed by
+   `(s0 ^ s1.wrapping_mul(0x9e37_79b9)) & 63`, allocated only on 2-source
+   `Replace`/`Keep`/`Drop` rules) memoizing `(s0, s1) -> out_sym | decision`.
+** Across histogram families where `[__name__, le]` cycles through 10–16 buckets
+   repeated across many pods/handlers, 2-source rules now hit in L1 instead of
+   re-joining, re-matching, and re-interning on every series.
+* *Reusable `Scratch::labelmap_updates` buffer:*
+** Eliminated per-series `Vec<(u32, u32)>` allocation in `apply_batch_labelmap`
+   and cached `label.name -> mapped_sym` in `rule.sym_out`.
+* *`target_initially_absent` direct-push fast path (`set_cached_target`):*
+** In `BatchRelabeler::prepare`, marks `target_initially_absent = true` when a
+   static `target_label` is absent from `arena` before relabeling, does not
+   start with `exported_`, and cannot be created by any earlier rule (no prior
+   rule targets it, no prior `LabelMap`, no dynamic `$` target).
+** On non-empty writes, `set_cached_target` skips the O(L) linear scan over
+   `labels` and pushes directly; on empty writes (`val_sym == 0`), it returns
+   immediately without scanning. Also fixed the `!initially_absent &&
+   *cached_target == 0` empty-write case to look up and remove a target label
+   created by an earlier rule.
+* *Binary-search `PatternKind::LiteralAlternation`:*
+** Alternations with `> 8` literal branches are sorted and deduplicated once at
+   compile time and matched via `binary_search_by` in O(log k) instead of
+   linearly scanning every branch.
+* Covered by `batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned`
+  and `literal_alternation_large_binary_search_matches_regex` (verifying exact
+  parity with owned `relabel::process` across 2-source `drop`/`replace` with
+  >64 pairs, alternating 1-source caches, empty-replacement deletion of a
+  rule-created label, `labelmap`, and large literal alternations).
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`; machine under
+light concurrent use, 2% outliers):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #5 | After #6 | Cumulative vs `round8-base`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| `519.81 µs` (`429.5 MiB/s`)
+| *`469.31 µs` (`475.7 MiB/s`)*
+| *`−18.7%`* (`−9.7%` / `−50.5 µs` step delta, `+23.1%` throughput)
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
@@ -484,5 +545,7 @@ appears in the scraped body.)
   `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`,
   `scan_and_parse_value_bit_identical_to_std_parse`,
   `encode_v1_and_v2_edge_cases_match_owned_encoders`,
-  `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`, and
-  `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`.
+  `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`,
+  `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`,
+  `batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned`, and
+  `literal_alternation_large_binary_search_matches_regex`.
