@@ -199,4 +199,41 @@ Files: `src/hash.rs`, `src/protobuf.rs`.
 | *`−18.9%`* (`+23.3%` thrpt)
 |===
 
+=== 5. RW1.0 encoded label prefix cache (`try_encode_v1_float_framed`) — *done, −29.0% (`+40.8%` throughput)*
+
+File: `src/batch.rs`.
+
+* *In-place wire-prefix reuse across consecutive RW1.0 float series:*
+** In RW1.0 (`prometheus.WriteRequest`), every `TimeSeries` repeats full UTF-8
+   label names and values on the wire. Consecutive series inside a scrape batch
+   are grouped by metric family and typically share all leading labels
+   (`__name__`, `job`, `instance`, `namespace`, `pod`, …), differing only in
+   the last one or two labels.
+** `SeriesBatch::encode_v1_into` now retains `prev_labels: &[LabelRef]` and
+   `prev_offsets: [u16; 32]` alongside the 512-byte stack `frame`.
+** `try_encode_v1_float_framed` compares `prev_labels[i] == labels[i]` (pure
+   integer `u32` symbol-ID equality — zero `arena.get_bytes` calls), jumps
+   directly to `pos = prev_offsets[common - 1]` inside `frame`, encodes only
+   the differing tail labels plus the sample, and prepends the `TimeSeries`
+   header backwards at `frame[HDR_OFFSET - 2..HDR_OFFSET]` (or `- 3`).
+** On any fallback to `encode_v1_series_general` (long/empty label, >480-byte
+   series, or native histogram), `prev_labels` is reset to `&[]` so the next
+   framed series cleanly rebuilds `frame` from `HDR_OFFSET`.
+* Covered by `encode_v1_prefix_cache_matches_owned_across_edge_cases` and all
+  existing RW1.0 parity tests.
+
+==== Measurements
+
+*Criterion comparison vs `round10-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round10-base` | After #5 | Delta
+
+| `batch/rw1_2000_series_snappy`
+| `111.53 µs` (`17.93 Melem/s`)
+| *`78.69 µs` (`25.42 Melem/s`)*
+| *`−29.0%`* (`+40.8%` thrpt)
+|===
+
 == Verification
