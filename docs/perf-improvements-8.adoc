@@ -1,0 +1,99 @@
+= Performance improvements, round 9
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the ninth optimization round (2026-12-07), built on top
+of round 8 (`565c8ed`, see `perf-improvements-7.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, zero new crate
+dependencies (leaving `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock`
+untouched), and byte-identical wire and parser outputs.
+
+== Baseline (`round9-base`, commit `565c8ed`)
+
+Measured on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`), `mimalloc`,
+Criterion baseline saved as `round9-base` at `565c8ed`:
+
+[cols="3,2,2",options="header"]
+|===
+| Benchmark | Time (median) | Throughput
+
+| `batch/parse_1000_series`
+| `44.12 µs`
+| `1.449 GiB/s`
+
+| `batch/parse_10000_series`
+| `474.49 µs`
+| `1.387 GiB/s`
+
+| `batch/protobuf_parse_mixed_metrics`
+| `67.76 µs`
+| `537.03 MiB/s`
+
+| `batch/rw2_cilium_encode_only`
+| `46.00 µs`
+| `43.57 Melem/s`
+
+| `batch/rw2_cilium_snappy`
+| `96.11 µs`
+| `20.85 Melem/s`
+
+| `batch/rw1_2000_series_snappy`
+| `110.84 µs`
+| `18.04 Melem/s`
+
+| `pipeline/owned_cilium_rw2_snappy`
+| `1.146 ms`
+| `194.81 MiB/s`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs`
+| `467.29 MiB/s`
+|===
+
+== Changes
+
+=== 1. `BatchRelabeler`: per-source `last_pos` hint, dead-rule elision & out-of-line cache miss paths — *done, −4.86% full RW2 pipeline*
+
+File: `src/relabel.rs`.
+
+* *Per-source `last_pos` O(1) index hint (`SourceSlot`):*
+** Replaced `PlannedRule::source_syms: Vec<u32>` with `sources: Vec<SourceSlot>`
+   (`{ sym: u32, last_pos: u8 }`). `resolve_source_val_sym` checks
+   `labels.get(last_pos)` first before falling back to a linear scan and
+   updating `last_pos`, turning >95% of source-label lookups across consecutive
+   same-schema series from O(L) scans into a single indexed `u32` compare.
+* *Per-batch dead-rule elision (`RuleMode::{Active, Skip, DropAll}`):*
+** In `BatchRelabeler::prepare`, marks rules as `RuleMode::Skip` when their
+   outcome is constant no-op for the batch (e.g. `PlainInvalid` target, or
+   1-source `Replace`/`Keep`/`Drop` whose source label is `SYM_ABSENT` and
+   regex match on `""` is a no-op), and marks `drops_all = true` when a
+   1-source `SYM_ABSENT` `Keep`/`Drop` drops `""` (short-circuiting
+   `BatchRelabeler::process` in O(1)).
+* *Out-of-line `#[cold] #[inline(never)]` cache miss handlers:*
+** Split `eval_decision_miss` (for `LabelDrop`/`LabelKeep` and 1-source
+   `Keep`/`Drop`) and `eval_replace_1_miss` (for 1-source `Replace`) out of
+   the hot cache-hit paths so cache hits compile down to minimal branch-light
+   loads.
+* Covered by `batch_relabel_dead_rule_elision_and_pos_hints_match_owned`.
+
+==== Measurements
+
+*Criterion comparison vs `round9-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round9-base` | After #1 | Delta vs `round9-base`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs` (`467.3 MiB/s`)
+| *`454.61 µs` (`491.1 MiB/s`)*
+| *`−4.86%`* (`−23.2 µs`, `+5.1%` throughput)
+|===
+
+== Verification
+
+* `cargo +nightly fmt --all -- --check`: clean.
+* `cargo clippy --all-targets --all-features -- -D warnings` (nightly and Rust `1.100.1`): clean (0 warnings).
+* `cargo nextest run --all-targets --all-features`: all tests pass, including
+  `batch_relabel_dead_rule_elision_and_pos_hints_match_owned`.

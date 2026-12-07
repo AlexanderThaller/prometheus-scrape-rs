@@ -323,20 +323,39 @@ enum ReplKind {
     Dynamic,
 }
 
-#[derive(Debug, Default)]
-struct PlannedRule {
-    /// Pre-resolved `source_labels` symbol IDs for the current batch:
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RuleMode {
+    #[default]
+    Active,
+    /// Rule is proven to be a no-op for every series in the current batch.
+    Skip,
+    /// Rule is proven to drop every series in the current batch.
+    DropAll,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SourceSlot {
+    /// Pre-resolved `source_labels` symbol ID for the current batch:
     /// - `SYM_ABSENT`: not present in `arena` and no earlier rule creates it.
     /// - `SYM_DYNAMIC`: may be created by an earlier rule; look up on demand
     ///   and cache.
     /// - `1..`: permanent symbol ID in `arena`.
-    source_syms: Vec<u32>,
+    sym: u32,
+    /// Last index in `labels` where `sym` was found, turning repeated lookups
+    /// across same-schema series into an O(1) indexed check.
+    last_pos: u8,
+}
+
+#[derive(Debug, Default)]
+struct PlannedRule {
+    sources: Vec<SourceSlot>,
     /// Pre-resolved static `target_label` symbol ID (`0` if not yet interned).
     target_sym: u32,
     /// `true` when `target_label` did not exist in `arena` at `prepare` time
     /// and no earlier rule can create it, so `set_cached_target` can push
     /// directly without scanning `labels`.
     target_initially_absent: bool,
+    mode: RuleMode,
     target_kind: TargetKind,
     repl_kind: ReplKind,
     /// Per-symbol boolean match cache (`0`=unknown, `1`=keep, `2`=drop) for
@@ -357,17 +376,18 @@ struct PlannedRule {
 /// [`LabelRef`] slices.
 ///
 /// Resolving static label names once per batch eliminates per-series
-/// `StringInterner` hash lookups; symbol-indexed caches eliminate repeated
-/// regex matching and interning across repeating/alternating values (1-source
-/// `keep`/`drop`/`replace`/transforms, `labeldrop`/`labelkeep`, `labelmap`);
-/// a 64-entry direct-mapped pair cache memoizes 2-source `replace` rules
-/// (such as `[__name__, le]` across histogram families); and
-/// `target_initially_absent` skips linear target scans when creating new
-/// labels.
+/// `StringInterner` hash lookups; per-source `last_pos` hints make repeated
+/// label lookups O(1); dead-rule elision skips constant no-op rules and
+/// short-circuits constant drop-all batches; symbol-indexed caches eliminate
+/// repeated regex matching and interning across repeating/alternating values;
+/// a 64-entry direct-mapped pair cache memoizes 2-source
+/// `replace`/`keep`/`drop` rules; and `target_initially_absent` skips linear
+/// target scans when creating new labels.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct BatchRelabeler {
     rules: Vec<PlannedRule>,
+    drops_all: bool,
     scratch: Scratch,
 }
 
@@ -381,11 +401,14 @@ impl BatchRelabeler {
         interner: &StringInterner,
     ) {
         self.rules.resize_with(configs.len(), PlannedRule::default);
+        self.drops_all = false;
         let mut may_create_dynamic = false;
         for (idx, (rule, config)) in self.rules.iter_mut().zip(configs).enumerate() {
-            rule.source_syms.clear();
+            rule.sources.clear();
+            let mut all_sources_absent = !config.source_labels.is_empty();
             for src in &config.source_labels {
                 let sym = if let Some(s) = interner.lookup(arena, src) {
+                    all_sources_absent = false;
                     s
                 } else if !may_create_dynamic
                     && !src.starts_with("exported_")
@@ -393,9 +416,10 @@ impl BatchRelabeler {
                 {
                     SYM_ABSENT
                 } else {
+                    all_sources_absent = false;
                     SYM_DYNAMIC
                 };
-                rule.source_syms.push(sym);
+                rule.sources.push(SourceSlot { sym, last_pos: 0 });
             }
             let target_plain = !config.target_label.contains('$');
             rule.target_kind = if !target_plain {
@@ -424,36 +448,44 @@ impl BatchRelabeler {
             } else {
                 ReplKind::Dynamic
             };
-            if matches!(
-                config.action,
-                Action::LabelDrop | Action::LabelKeep | Action::Keep | Action::Drop
-            ) {
-                rule.decision.clear();
+            rule.mode = classify_rule_mode(config, rule.target_kind, all_sources_absent);
+            if rule.mode == RuleMode::DropAll {
+                self.drops_all = true;
             }
-            if matches!(
-                config.action,
-                Action::Replace
-                    | Action::HashMod
-                    | Action::Lowercase
-                    | Action::Uppercase
-                    | Action::LabelMap
-            ) {
-                rule.sym_out.clear();
-            }
-            if ((matches!(config.action, Action::Replace)
-                && rule.target_kind == TargetKind::PlainValid)
-                || matches!(config.action, Action::Keep | Action::Drop))
-                && config.source_labels.len() == 2
-            {
-                if rule.pair_cache.len() == PAIR_CACHE_LEN {
-                    rule.pair_cache.fill(PairCacheEntry::default());
-                } else {
-                    rule.pair_cache.clear();
-                    rule.pair_cache
-                        .resize(PAIR_CACHE_LEN, PairCacheEntry::default());
+            if rule.mode == RuleMode::Active {
+                if matches!(
+                    config.action,
+                    Action::LabelDrop | Action::LabelKeep | Action::Keep | Action::Drop
+                ) {
+                    rule.decision.clear();
+                }
+                if matches!(
+                    config.action,
+                    Action::Replace
+                        | Action::HashMod
+                        | Action::Lowercase
+                        | Action::Uppercase
+                        | Action::LabelMap
+                ) {
+                    rule.sym_out.clear();
+                }
+                if ((matches!(config.action, Action::Replace)
+                    && rule.target_kind == TargetKind::PlainValid)
+                    || matches!(config.action, Action::Keep | Action::Drop))
+                    && config.source_labels.len() == 2
+                {
+                    if rule.pair_cache.len() == PAIR_CACHE_LEN {
+                        rule.pair_cache.fill(PairCacheEntry::default());
+                    } else {
+                        rule.pair_cache.clear();
+                        rule.pair_cache
+                            .resize(PAIR_CACHE_LEN, PairCacheEntry::default());
+                    }
                 }
             }
-            if matches!(config.action, Action::LabelMap) || !target_plain {
+            if rule.mode == RuleMode::Active
+                && (matches!(config.action, Action::LabelMap) || !target_plain)
+            {
                 may_create_dynamic = true;
             }
         }
@@ -470,7 +502,13 @@ impl BatchRelabeler {
         configs: &[RelabelConfig],
     ) -> bool {
         debug_assert_eq!(self.rules.len(), configs.len());
+        if self.drops_all {
+            return false;
+        }
         for (rule, config) in self.rules.iter_mut().zip(configs) {
+            if rule.mode == RuleMode::Skip {
+                continue;
+            }
             if !apply_planned(labels, arena, interner, rule, config, &mut self.scratch) {
                 return false;
             }
@@ -480,29 +518,70 @@ impl BatchRelabeler {
     }
 }
 
+/// Detect rules whose outcome is constant across every series in the batch
+/// because all referenced `source_labels` are absent from `arena` and no
+/// earlier rule can create them.
+fn classify_rule_mode(
+    config: &RelabelConfig,
+    target_kind: TargetKind,
+    all_sources_absent: bool,
+) -> RuleMode {
+    match config.action {
+        Action::Replace => {
+            if target_kind == TargetKind::PlainInvalid {
+                return RuleMode::Skip;
+            }
+            if all_sources_absent && config.source_labels.len() == 1 && !config.regex.matches("") {
+                return RuleMode::Skip;
+            }
+        }
+        Action::Keep | Action::Drop if all_sources_absent && config.source_labels.len() == 1 => {
+            let keep = config.regex.matches("") == matches!(config.action, Action::Keep);
+            return if keep {
+                RuleMode::Skip
+            } else {
+                RuleMode::DropAll
+            };
+        }
+        _ => {}
+    }
+    RuleMode::Active
+}
+
 #[inline]
 fn resolve_source_val_sym(
     labels: &[LabelRef],
     arena: &StringArena,
     interner: &StringInterner,
-    cached_sym: &mut u32,
+    slot: &mut SourceSlot,
     name: &str,
 ) -> u32 {
-    let sym = match *cached_sym {
+    let sym = match slot.sym {
         SYM_ABSENT => return 0,
         SYM_DYNAMIC => match interner.lookup(arena, name) {
             Some(s) => {
-                *cached_sym = s;
+                slot.sym = s;
                 s
             }
             None => return 0,
         },
         s => s,
     };
-    labels
-        .iter()
-        .find(|label| label.name == sym)
-        .map_or(0, |label| label.value)
+    let pos = slot.last_pos as usize;
+    if let Some(label) = labels.get(pos)
+        && label.name == sym
+    {
+        return label.value;
+    }
+    for (i, label) in labels.iter().enumerate() {
+        if label.name == sym {
+            if let Ok(pos_u8) = u8::try_from(i) {
+                slot.last_pos = pos_u8;
+            }
+            return label.value;
+        }
+    }
+    0
 }
 
 #[inline]
@@ -510,7 +589,7 @@ fn join_planned<'a>(
     labels: &[LabelRef],
     arena: &'a StringArena,
     interner: &StringInterner,
-    source_syms: &mut [u32],
+    sources: &mut [SourceSlot],
     source_labels: &[String],
     separator: &str,
     buf: &'a mut CompactString,
@@ -518,17 +597,16 @@ fn join_planned<'a>(
     match source_labels {
         [] => "",
         [single] => {
-            let val_sym =
-                resolve_source_val_sym(labels, arena, interner, &mut source_syms[0], single);
+            let val_sym = resolve_source_val_sym(labels, arena, interner, &mut sources[0], single);
             arena.get(val_sym)
         }
         many => {
             buf.clear();
-            for (i, (sym, name)) in source_syms.iter_mut().zip(many).enumerate() {
+            for (i, (slot, name)) in sources.iter_mut().zip(many).enumerate() {
                 if i > 0 {
                     buf.push_str(separator);
                 }
-                let val_sym = resolve_source_val_sym(labels, arena, interner, sym, name);
+                let val_sym = resolve_source_val_sym(labels, arena, interner, slot, name);
                 buf.push_str(arena.get(val_sym));
             }
             buf.as_str()
@@ -608,16 +686,12 @@ fn apply_planned(
             let decision = &mut rule.decision;
             labels.retain(|label| {
                 let idx = label.name as usize;
-                if idx >= decision.len() {
-                    decision.resize(arena.len().max(idx + 1), 0);
-                }
-                let cached = decision[idx];
-                if cached != 0 {
+                if let Some(&cached) = decision.get(idx)
+                    && cached != 0
+                {
                     return cached == 1;
                 }
-                let keep = config.regex.matches(arena.get(label.name)) == keep_on_match;
-                decision[idx] = if keep { 1 } else { 2 };
-                keep
+                eval_decision_miss(decision, idx, label.name, arena, config, keep_on_match)
             });
         }
         Action::LabelMap => apply_batch_labelmap(labels, arena, interner, rule, config, scratch),
@@ -626,6 +700,24 @@ fn apply_planned(
         }
     }
     true
+}
+
+#[cold]
+#[inline(never)]
+fn eval_decision_miss(
+    decision: &mut Vec<u8>,
+    idx: usize,
+    sym: u32,
+    arena: &StringArena,
+    config: &RelabelConfig,
+    keep_on_match: bool,
+) -> bool {
+    if idx >= decision.len() {
+        decision.resize(arena.len().max(idx + 1), 0);
+    }
+    let keep = config.regex.matches(arena.get(sym)) == keep_on_match;
+    decision[idx] = if keep { 1 } else { 2 };
+    keep
 }
 
 #[inline]
@@ -643,34 +735,37 @@ fn apply_planned_keep_drop(
             labels,
             arena,
             interner,
-            &mut rule.source_syms[0],
+            &mut rule.sources[0],
             &config.source_labels[0],
         );
         let idx = val_sym as usize;
-        if idx >= rule.decision.len() {
-            rule.decision.resize(arena.len().max(idx + 1), 0);
-        }
-        let cached = rule.decision[idx];
-        if cached != 0 {
+        if let Some(&cached) = rule.decision.get(idx)
+            && cached != 0
+        {
             return cached == 1;
         }
-        let keep = config.regex.matches(arena.get(val_sym)) == keep_on_match;
-        rule.decision[idx] = if keep { 1 } else { 2 };
-        return keep;
+        return eval_decision_miss(
+            &mut rule.decision,
+            idx,
+            val_sym,
+            arena,
+            config,
+            keep_on_match,
+        );
     }
     if config.source_labels.len() == 2 {
         let s0 = resolve_source_val_sym(
             labels,
             arena,
             interner,
-            &mut rule.source_syms[0],
+            &mut rule.sources[0],
             &config.source_labels[0],
         );
         let s1 = resolve_source_val_sym(
             labels,
             arena,
             interner,
-            &mut rule.source_syms[1],
+            &mut rule.sources[1],
             &config.source_labels[1],
         );
         let slot = ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK;
@@ -694,7 +789,7 @@ fn apply_planned_keep_drop(
         labels,
         arena,
         interner,
-        &mut rule.source_syms,
+        &mut rule.sources,
         &config.source_labels,
         &config.separator,
         &mut scratch.val,
@@ -714,7 +809,7 @@ fn apply_planned_equal(
         labels,
         arena,
         interner,
-        &mut rule.source_syms,
+        &mut rule.sources,
         &config.source_labels,
         &config.separator,
         &mut scratch.val,
@@ -755,7 +850,7 @@ fn apply_planned_transform(
             labels,
             arena,
             interner,
-            &mut rule.source_syms[0],
+            &mut rule.sources[0],
             &config.source_labels[0],
         );
         let idx = val_sym as usize;
@@ -787,7 +882,7 @@ fn apply_planned_transform(
             labels,
             arena,
             interner,
-            &mut rule.source_syms,
+            &mut rule.sources,
             &config.source_labels,
             &config.separator,
             &mut scratch.val,
@@ -980,7 +1075,7 @@ fn apply_planned_replace(
             labels,
             arena,
             interner,
-            &mut rule.source_syms,
+            &mut rule.sources,
             &config.source_labels,
             &config.separator,
             &mut scratch.val,
@@ -1024,26 +1119,21 @@ fn apply_planned_replace_1(
         labels,
         arena,
         interner,
-        &mut rule.source_syms[0],
+        &mut rule.sources[0],
         &config.source_labels[0],
     );
     let idx = s0 as usize;
-    if idx >= rule.sym_out.len() {
-        rule.sym_out
-            .resize(arena.len().max(idx + 1), SYM_CACHE_UNKNOWN);
-    }
-    let cached = rule.sym_out[idx];
-    let out_sym = if cached != SYM_CACHE_UNKNOWN {
-        if cached == SYM_CACHE_NOMATCH {
+    let cached = rule.sym_out.get(idx).copied().unwrap_or(SYM_CACHE_UNKNOWN);
+    let out_sym = if cached == SYM_CACHE_UNKNOWN {
+        let computed = eval_replace_1_miss(s0, idx, arena, interner, rule, config, scratch);
+        if computed == SYM_CACHE_NOMATCH {
             return;
         }
-        cached
-    } else if let Some(out) = eval_plain_replace_sym(s0, arena, interner, rule, config, scratch) {
-        rule.sym_out[idx] = out;
-        out
-    } else {
-        rule.sym_out[idx] = SYM_CACHE_NOMATCH;
+        computed
+    } else if cached == SYM_CACHE_NOMATCH {
         return;
+    } else {
+        cached
     };
     set_cached_target(
         labels,
@@ -1054,6 +1144,27 @@ fn apply_planned_replace_1(
         &config.target_label,
         out_sym,
     );
+}
+
+#[cold]
+#[inline(never)]
+fn eval_replace_1_miss(
+    s0: u32,
+    idx: usize,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    rule: &mut PlannedRule,
+    config: &RelabelConfig,
+    scratch: &mut Scratch,
+) -> u32 {
+    if idx >= rule.sym_out.len() {
+        rule.sym_out
+            .resize(arena.len().max(idx + 1), SYM_CACHE_UNKNOWN);
+    }
+    let out = eval_plain_replace_sym(s0, arena, interner, rule, config, scratch)
+        .unwrap_or(SYM_CACHE_NOMATCH);
+    rule.sym_out[idx] = out;
+    out
 }
 
 fn eval_plain_replace_sym(
@@ -1107,14 +1218,14 @@ fn apply_planned_replace_2(
         labels,
         arena,
         interner,
-        &mut rule.source_syms[0],
+        &mut rule.sources[0],
         &config.source_labels[0],
     );
     let s1 = resolve_source_val_sym(
         labels,
         arena,
         interner,
-        &mut rule.source_syms[1],
+        &mut rule.sources[1],
         &config.source_labels[1],
     );
     let slot = ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK;
@@ -1185,7 +1296,7 @@ fn apply_planned_replace_n(
         labels,
         arena,
         interner,
-        &mut rule.source_syms,
+        &mut rule.sources,
         &config.source_labels,
         &config.separator,
         &mut scratch.val,
@@ -2376,5 +2487,60 @@ mod tests {
                 "candidate={candidate}"
             );
         }
+    }
+
+    #[test]
+    fn batch_relabel_dead_rule_elision_and_pos_hints_match_owned() {
+        // Dead no-op rules (absent source labels on drop/replace, invalid
+        // target) mixed with live rules where source label positions shift
+        // across series.
+        let yaml = r#"
+- source_labels: [never_present]
+  regex: "foo.*"
+  action: drop
+- source_labels: [never_present]
+  regex: ".+"
+  target_label: ignored_out
+  replacement: "x"
+  action: replace
+- source_labels: [env]
+  regex: "prod"
+  target_label: "1invalid"
+  replacement: "x"
+  action: replace
+- source_labels: [env]
+  regex: "prod"
+  target_label: tier
+  replacement: "p1"
+  action: replace
+"#;
+        let configs: Vec<RelabelConfig> = serde_saphyr::from_str(yaml).expect("valid yaml");
+        let cases = vec![
+            labels(&[("__name__", "m1"), ("env", "prod"), ("a", "1")]),
+            labels(&[("__name__", "m2"), ("a", "1"), ("b", "2"), ("env", "prod")]),
+            labels(&[("__name__", "m3"), ("env", "dev")]),
+            labels(&[("__name__", "m4"), ("z", "9"), ("env", "prod")]),
+        ];
+        let batch_results = run_batch_relabel_cases(&cases, &configs);
+        for (input, batch) in cases.iter().cloned().zip(batch_results) {
+            let owned = process(input, &configs);
+            match (owned, batch) {
+                (None, None) => {}
+                (Some(w), Some(g)) => assert_labels_eq(g, w),
+                (w, g) => panic!("mismatch: want {w:?}, got {g:?}"),
+            }
+        }
+
+        // Absent source on `keep` with non-empty regex drops the entire batch.
+        let drop_all_cfg: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r#"
+- source_labels: [never_present]
+  regex: ".+"
+  action: keep
+"#,
+        )
+        .expect("valid yaml");
+        let drop_results = run_batch_relabel_cases(&cases, &drop_all_cfg);
+        assert!(drop_results.iter().all(Option::is_none));
     }
 }
