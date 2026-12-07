@@ -498,8 +498,10 @@ struct BenchBatchScratch {
     interner: StringInterner,
     relabeler: relabel::BatchRelabeler,
     sort_scratch: SortScratch,
+    raw_labels: Vec<LabelRef>,
     line_labels: Vec<LabelRef>,
     target_refs: Vec<LabelRef>,
+    last_final_labels: usize,
 }
 
 fn run_batch_cilium_relabel(
@@ -508,9 +510,16 @@ fn run_batch_cilium_relabel(
     configs: &[RelabelConfig],
     s: &mut BenchBatchScratch,
 ) -> SeriesBatch {
-    let mut batch =
-        parser::parse_batch_with_options(body, 1_700_000_000_000, true, true, &mut s.interner)
-            .expect("parses");
+    let raw_labels = std::mem::take(&mut s.raw_labels);
+    let mut batch = parser::parse_batch_with_labels(
+        body,
+        1_700_000_000_000,
+        true,
+        true,
+        &mut s.interner,
+        raw_labels,
+    )
+    .expect("parses");
     s.target_refs.clear();
     s.target_refs
         .extend(target_labels.iter().map(|label| LabelRef {
@@ -518,10 +527,10 @@ fn run_batch_cilium_relabel(
             value: s.interner.intern(&mut batch.arena, &label.value),
         }));
     s.relabeler.prepare(configs, &batch.arena, &s.interner);
-    let old_labels = std::mem::take(&mut batch.labels);
-    batch
-        .labels
-        .reserve(old_labels.len() + batch.series.len() * target_labels.len());
+    let mut old_labels = std::mem::take(&mut batch.labels);
+    batch.labels.reserve(
+        (old_labels.len() + batch.series.len() * target_labels.len()).max(s.last_final_labels),
+    );
     s.sort_scratch.reset();
     let mut write_idx = 0usize;
     let total = batch.series.len();
@@ -557,6 +566,9 @@ fn run_batch_cilium_relabel(
         write_idx += 1;
     }
     batch.series.truncate(write_idx);
+    s.last_final_labels = batch.labels.len();
+    old_labels.clear();
+    s.raw_labels = old_labels;
     batch
 }
 
@@ -785,6 +797,357 @@ fn bench_sender_fanout(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_staleness(c: &mut Criterion) {
+    let mut group = c.benchmark_group("staleness");
+    let ts = 1_700_000_000_000i64;
+    for series in [2_000usize, 10_000] {
+        let body = scrape_body(series);
+        let mut interner = StringInterner::default();
+        let batch = parser::parse_batch_with_options(&body, ts, true, true, &mut interner)
+            .expect("corpus parses");
+        group.throughput(Throughput::Elements(batch.len() as u64));
+
+        group.bench_function(format!("sort_dedup_baseline_{series}"), |b| {
+            let mut prev: Vec<u64> = batch
+                .series
+                .iter()
+                .filter(|e| e.sample.timestamp == ts)
+                .map(|e| e.identity_hash)
+                .collect();
+            prev.sort_unstable();
+            prev.dedup();
+            let mut scratch = Vec::with_capacity(batch.len());
+            b.iter(|| {
+                scratch.clear();
+                scratch.extend(
+                    black_box(&batch)
+                        .series
+                        .iter()
+                        .filter(|e| e.sample.timestamp == ts)
+                        .map(|e| e.identity_hash),
+                );
+                scratch.sort_unstable();
+                scratch.dedup();
+                black_box(prev == scratch)
+            });
+        });
+
+        group.bench_function(format!("advance_steady_{series}"), |b| {
+            let mut tracker = prometheus_scrape_rs::scrape::BenchSeriesTracker::new(&batch, ts);
+            b.iter(|| black_box(tracker.advance_steady(black_box(&batch), ts)));
+        });
+    }
+    group.finish();
+}
+
+fn bench_client_pool(c: &mut Criterion) {
+    use std::time::Duration;
+
+    use prometheus_scrape_rs::{
+        auth::{
+            ClientPool,
+            build_scrape_client,
+        },
+        config::TlsConfig,
+    };
+
+    // 50 scrape jobs: 48 with default TLS + 2 with insecure_skip_verify,
+    // matching a typical prometheus-operator cluster.
+    let jobs: Vec<TlsConfig> = (0..50)
+        .map(|i| TlsConfig {
+            insecure_skip_verify: i >= 48,
+            ..TlsConfig::default()
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("client_pool");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(jobs.len() as u64));
+
+    group.bench_function("build_50_jobs_unpooled", |b| {
+        b.iter(|| {
+            let clients: Vec<_> = black_box(&jobs)
+                .iter()
+                .map(|tls| {
+                    prometheus_scrape_rs::auth::build_client(Duration::from_secs(10), tls)
+                        .expect("builds")
+                })
+                .collect();
+            black_box(clients.len())
+        });
+    });
+
+    group.bench_function("build_50_jobs_pooled", |b| {
+        b.iter(|| {
+            let mut pool = ClientPool::default();
+            let clients: Vec<_> = black_box(&jobs)
+                .iter()
+                .map(|tls| pool.get_or_build(tls).expect("builds"))
+                .collect();
+            black_box((clients.len(), pool.len()))
+        });
+    });
+
+    // Ensure `build_scrape_client` stays directly benchmarked/reachable too.
+    let _ = build_scrape_client(&TlsConfig::default());
+    group.finish();
+}
+
+type K8sFixtures = (
+    Vec<std::sync::Arc<k8s_openapi::api::core::v1::Node>>,
+    Vec<std::sync::Arc<k8s_openapi::api::core::v1::Service>>,
+    Vec<std::sync::Arc<k8s_openapi::api::core::v1::Pod>>,
+    Vec<std::sync::Arc<k8s_openapi::api::discovery::v1::EndpointSlice>>,
+);
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "synthetic Kubernetes cluster fixture for benchmark"
+)]
+fn k8s_bench_fixtures() -> K8sFixtures {
+    use std::{
+        collections::BTreeMap,
+        sync::Arc,
+    };
+
+    use k8s_openapi::{
+        api::{
+            core::v1::{
+                Container,
+                ContainerPort,
+                Node,
+                ObjectReference,
+                Pod,
+                PodCondition,
+                PodSpec,
+                PodStatus,
+                Service,
+            },
+            discovery::v1::{
+                Endpoint,
+                EndpointConditions,
+                EndpointPort,
+                EndpointSlice,
+            },
+        },
+        apimachinery::pkg::apis::meta::v1::ObjectMeta,
+    };
+
+    let nodes: Vec<Arc<Node>> = (0..10)
+        .map(|i| {
+            Arc::new(Node {
+                metadata: ObjectMeta {
+                    name: Some(format!("node-{i}")),
+                    labels: Some(BTreeMap::from([
+                        (
+                            "topology.kubernetes.io/zone".to_owned(),
+                            format!("eu-{}", i % 3),
+                        ),
+                        ("kubernetes.io/hostname".to_owned(), format!("node-{i}")),
+                    ])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        })
+        .collect();
+
+    let services: Vec<Arc<Service>> = (0..50)
+        .map(|s| {
+            Arc::new(Service {
+                metadata: ObjectMeta {
+                    name: Some(format!("svc-{s}")),
+                    namespace: Some(format!("ns-{}", s % 5)),
+                    labels: Some(BTreeMap::from([
+                        ("app.kubernetes.io/name".to_owned(), format!("app-{s}")),
+                        ("team".to_owned(), "platform".to_owned()),
+                    ])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        })
+        .collect();
+
+    let pods: Vec<Arc<Pod>> = (0..200)
+        .map(|p| {
+            let ns = format!("ns-{}", (p / 4) % 5);
+            Arc::new(Pod {
+                metadata: ObjectMeta {
+                    name: Some(format!("pod-{p}")),
+                    namespace: Some(ns),
+                    uid: Some(format!("uid-{p}")),
+                    labels: Some(BTreeMap::from([
+                        (
+                            "app.kubernetes.io/name".to_owned(),
+                            format!("app-{}", p / 4),
+                        ),
+                        ("tier".to_owned(), "backend".to_owned()),
+                    ])),
+                    annotations: Some(BTreeMap::from([(
+                        "prometheus.io/scrape".to_owned(),
+                        "true".to_owned(),
+                    )])),
+                    ..Default::default()
+                },
+                spec: Some(PodSpec {
+                    node_name: Some(format!("node-{}", p % 10)),
+                    containers: vec![Container {
+                        name: "app".to_owned(),
+                        image: Some("ghcr.io/example/app:v1.2.3".to_owned()),
+                        ports: Some(vec![
+                            ContainerPort {
+                                name: Some("http".to_owned()),
+                                container_port: 8080,
+                                protocol: Some("TCP".to_owned()),
+                                ..Default::default()
+                            },
+                            ContainerPort {
+                                name: Some("metrics".to_owned()),
+                                container_port: 9090,
+                                protocol: Some("TCP".to_owned()),
+                                ..Default::default()
+                            },
+                        ]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                status: Some(PodStatus {
+                    pod_ip: Some(format!("10.244.{}.{}", p / 256, p % 256)),
+                    host_ip: Some(format!("192.168.1.{}", p % 10 + 1)),
+                    phase: Some("Running".to_owned()),
+                    conditions: Some(vec![PodCondition {
+                        type_: "Ready".to_owned(),
+                        status: "True".to_owned(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+            })
+        })
+        .collect();
+
+    let slices: Vec<Arc<EndpointSlice>> = (0..50)
+        .map(|s| {
+            let ns = format!("ns-{}", s % 5);
+            let endpoints = (0..4)
+                .map(|j| {
+                    let p = s * 4 + j;
+                    Endpoint {
+                        addresses: vec![format!("10.244.{}.{}", p / 256, p % 256)],
+                        conditions: Some(EndpointConditions {
+                            ready: Some(true),
+                            serving: Some(true),
+                            terminating: Some(false),
+                        }),
+                        hostname: Some(format!("pod-{p}")),
+                        node_name: Some(format!("node-{}", p % 10)),
+                        zone: Some(format!("eu-{}", (p % 10) % 3)),
+                        target_ref: Some(ObjectReference {
+                            kind: Some("Pod".to_owned()),
+                            namespace: Some(ns.clone()),
+                            name: Some(format!("pod-{p}")),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            Arc::new(EndpointSlice {
+                metadata: ObjectMeta {
+                    name: Some(format!("svc-{s}-abcde")),
+                    namespace: Some(ns),
+                    labels: Some(BTreeMap::from([(
+                        "kubernetes.io/service-name".to_owned(),
+                        format!("svc-{s}"),
+                    )])),
+                    ..Default::default()
+                },
+                address_type: "IPv4".to_owned(),
+                endpoints: Some(endpoints),
+                ports: Some(vec![EndpointPort {
+                    name: Some("http".to_owned()),
+                    port: Some(8080),
+                    protocol: Some("TCP".to_owned()),
+                    ..Default::default()
+                }]),
+            })
+        })
+        .collect();
+    (nodes, services, pods, slices)
+}
+
+fn bench_sd_k8s(c: &mut Criterion) {
+    use std::{
+        collections::HashMap,
+        sync::Arc,
+    };
+
+    use k8s_openapi::api::core::v1::{
+        Node,
+        Pod,
+        Service,
+    };
+
+    let (nodes, services, pods, slices) = k8s_bench_fixtures();
+    let mut group = c.benchmark_group("sd_k8s");
+    group.throughput(Throughput::Elements(pods.len() as u64));
+
+    group.bench_function("endpointslice_build_200_pods", |b| {
+        b.iter(|| {
+            let mut nodes_map: HashMap<&str, &Arc<Node>> = HashMap::with_capacity(nodes.len());
+            for n in black_box(&nodes) {
+                if let Some(name) = n.metadata.name.as_deref() {
+                    nodes_map.insert(name, n);
+                }
+            }
+            let mut svc_map: HashMap<(&str, &str), &Arc<Service>> =
+                HashMap::with_capacity(services.len());
+            for s in black_box(&services) {
+                if let (Some(ns), Some(name)) =
+                    (s.metadata.namespace.as_deref(), s.metadata.name.as_deref())
+                {
+                    svc_map.insert((ns, name), s);
+                }
+            }
+            let mut pod_map: HashMap<(&str, &str), &Arc<Pod>> = HashMap::with_capacity(pods.len());
+            for p in black_box(&pods) {
+                if let (Some(ns), Some(name)) =
+                    (p.metadata.namespace.as_deref(), p.metadata.name.as_deref())
+                {
+                    pod_map.insert((ns, name), p);
+                }
+            }
+            black_box(
+                prometheus_scrape_rs::sd_k8s::targets::endpointslice_target_groups(
+                    black_box(&slices),
+                    &svc_map,
+                    &pod_map,
+                    Some(&nodes_map),
+                ),
+            )
+        });
+    });
+
+    group.bench_function("pod_build_200_pods", |b| {
+        b.iter(|| {
+            let mut nodes_map: HashMap<&str, &Arc<Node>> = HashMap::with_capacity(nodes.len());
+            for n in black_box(&nodes) {
+                if let Some(name) = n.metadata.name.as_deref() {
+                    nodes_map.insert(name, n);
+                }
+            }
+            black_box(prometheus_scrape_rs::sd_k8s::targets::pod_target_groups(
+                black_box(&pods),
+                Some(&nodes_map),
+            ))
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parser,
@@ -796,6 +1159,9 @@ criterion_group!(
     bench_batch_encode,
     bench_full_pipeline,
     bench_sender_coalesce,
-    bench_sender_fanout
+    bench_sender_fanout,
+    bench_staleness,
+    bench_client_pool,
+    bench_sd_k8s
 );
 criterion_main!(benches);

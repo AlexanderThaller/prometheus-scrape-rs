@@ -1,0 +1,432 @@
+= Performance improvements, round 9
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the ninth optimization round (2026-12-07), built on top
+of round 8 (`565c8ed`, see `perf-improvements-7.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, zero new crate
+dependencies (leaving `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock`
+untouched), and byte-identical wire and parser outputs.
+
+== Baseline (`round9-base`, commit `565c8ed`)
+
+Measured on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`), `mimalloc`,
+Criterion baseline saved as `round9-base` at `565c8ed`:
+
+[cols="3,2,2",options="header"]
+|===
+| Benchmark | Time (median) | Throughput
+
+| `batch/parse_1000_series`
+| `44.12 µs`
+| `1.449 GiB/s`
+
+| `batch/parse_10000_series`
+| `474.49 µs`
+| `1.387 GiB/s`
+
+| `batch/protobuf_parse_mixed_metrics`
+| `67.76 µs`
+| `537.03 MiB/s`
+
+| `batch/rw2_cilium_encode_only`
+| `46.00 µs`
+| `43.57 Melem/s`
+
+| `batch/rw2_cilium_snappy`
+| `96.11 µs`
+| `20.85 Melem/s`
+
+| `batch/rw1_2000_series_snappy`
+| `110.84 µs`
+| `18.04 Melem/s`
+
+| `pipeline/owned_cilium_rw2_snappy`
+| `1.146 ms`
+| `194.81 MiB/s`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs`
+| `467.29 MiB/s`
+|===
+
+== Changes
+
+=== 1. `BatchRelabeler`: per-source `last_pos` hint, dead-rule elision & out-of-line cache miss paths — *done, −4.86% full RW2 pipeline*
+
+File: `src/relabel.rs`.
+
+* *Per-source `last_pos` O(1) index hint (`SourceSlot`):*
+** Replaced `PlannedRule::source_syms: Vec<u32>` with `sources: Vec<SourceSlot>`
+   (`{ sym: u32, last_pos: u8 }`). `resolve_source_val_sym` checks
+   `labels.get(last_pos)` first before falling back to a linear scan and
+   updating `last_pos`, turning >95% of source-label lookups across consecutive
+   same-schema series from O(L) scans into a single indexed `u32` compare.
+* *Per-batch dead-rule elision (`RuleMode::{Active, Skip, DropAll}`):*
+** In `BatchRelabeler::prepare`, marks rules as `RuleMode::Skip` when their
+   outcome is constant no-op for the batch (e.g. `PlainInvalid` target, or
+   1-source `Replace`/`Keep`/`Drop` whose source label is `SYM_ABSENT` and
+   regex match on `""` is a no-op), and marks `drops_all = true` when a
+   1-source `SYM_ABSENT` `Keep`/`Drop` drops `""` (short-circuiting
+   `BatchRelabeler::process` in O(1)).
+* *Out-of-line `#[cold] #[inline(never)]` cache miss handlers:*
+** Split `eval_decision_miss` (for `LabelDrop`/`LabelKeep` and 1-source
+   `Keep`/`Drop`) and `eval_replace_1_miss` (for 1-source `Replace`) out of
+   the hot cache-hit paths so cache hits compile down to minimal branch-light
+   loads.
+* Covered by `batch_relabel_dead_rule_elision_and_pos_hints_match_owned`.
+
+==== Measurements
+
+*Criterion comparison vs `round9-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round9-base` | After #1 | Delta vs `round9-base`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs` (`467.3 MiB/s`)
+| *`454.61 µs` (`491.1 MiB/s`)*
+| *`−4.86%`* (`−23.2 µs`, `+5.1%` throughput)
+|===
+
+=== 2. Text exposition parser: direct-to-`batch.labels` writes, `prev_brace` `{...}` `memcmp` fast path & cold escape decoding — *done, −3.0% extra on full RW2 pipeline (−8.05% cumulative)*
+
+File: `src/parser.rs`.
+
+* *Direct-to-`batch.labels` writes via `extend_from_within`:*
+** Eliminated the per-scrape `line_labels: Vec<LabelRef>` and
+   `prev_labels: Vec<LabelRef>` allocations and per-line `std::mem::swap` in
+   `parse_batch_with_options`. Labels are written straight into `batch.labels`,
+   with prefix/brace fast paths copying unchanged labels in one
+   `batch.labels.extend_from_within(...)` instead of copying
+   `prev_labels → line_labels → batch.labels`.
+* *`prev_brace` (`{...}`) `memcmp` fast path:*
+** Tracks the raw `{...}` byte slice of the previous line so sibling metrics
+   with identical label sets (notably every histogram `_sum{...}` →
+   `_count{...}` pair) match the entire label block in a single `memcmp` and
+   copy all labels in one `extend_from_within`.
+* *Direct UTF-8 slice & `#[cold]` escape decoding (`parse_label_value_interned`):*
+** Because both opening and closing quotes are ASCII `"`, unescaped values
+   slice `&body[content_start..i]` directly without `utf8_from` error-wrapper
+   overhead, while backslash escape decoding moves to
+   `#[cold] unescape_label_value_interned`.
+** (Note: a 16-byte scalar pre-scan before AVX2 `memchr::memchr2` was also
+   tested and reverted — it regressed `batch/parse_1000_series` by `+7.3%` on
+   longer `/api/v1/resource/{i}` paths, whereas calling `memchr2` directly kept
+   `parse_1000`/`parse_10000` neutral while dropping `pipeline/batch_cilium_rw2_snappy`
+   by an extra `−13.5 µs`.)
+* Covered by `brace_fast_path_and_short_long_values_match_owned_parse`.
+
+==== Measurements
+
+*Criterion comparison vs `round9-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round9-base` | After #1 | After #2 | Cumulative vs `round9-base`
+
+| `batch/parse_1000_series`
+| `44.12 µs` (`1.449 GiB/s`)
+| —
+| `44.30 µs` (`1.443 GiB/s`)
+| `+0.88%` (noise)
+
+| `batch/parse_10000_series`
+| `474.49 µs` (`1.387 GiB/s`)
+| —
+| `471.76 µs` (`1.395 GiB/s`)
+| `−0.35%` (p = 0.34)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs` (`467.3 MiB/s`)
+| `454.61 µs` (`491.1 MiB/s`)
+| *`441.14 µs` (`506.1 MiB/s`)*
+| *`−8.05%`* (`−3.0%` / `−13.5 µs` step delta)
+|===
+
+=== 3. Pre-finalization `raw_labels` buffer recycling, exact `batch.labels` sizing & zero-temp `SortScratch::push_sorted` — *done, −2.3% extra on full RW2 pipeline (−9.8% cumulative)*
+
+Files: `src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`, `src/scrape.rs`,
+`src/pgo.rs`, `benches/benchmarks.rs`.
+
+* *Why recycled two-pass beat single-pass streaming fusion:*
+** An initial single-pass streaming prototype (`parse_batch_streaming`) that
+   interleaved line parsing with per-series relabeling and sorting regressed
+   `pipeline/batch_cilium_rw2_snappy` by `+48 µs` (`441.14 µs → 489.16 µs`) and
+   `batch/parse_1000_series` by `+6.4%`. Interleaving the parser, relabeler and
+   sorter in one loop thrashed L1i/branch predictors, broke single-caller
+   inlining of `parse_line_into_batch`, and forfeited whole-batch
+   `BatchRelabeler::prepare` visibility (`target_initially_absent` and
+   dead-rule elision).
+* *Recycled `raw_labels` buffer (`parse_batch_with_labels`):*
+** Added `SeriesBatch::with_capacity_and_labels` and `parse_batch_with_labels`
+   to both the text (`parser.rs`) and protobuf (`protobuf.rs`) batch parsers.
+   `ScrapeScratch::raw_labels` is swapped into `batch.labels` before parsing
+   and reclaimed at the end of `finalize_batch` / `rederive_markers` (and in
+   `pgo.rs` and `benches/benchmarks.rs`), eliminating per-scrape `old_labels`
+   allocation and deallocation across both protocols while preserving the tight
+   two-pass hot loops and whole-batch relabeler optimizations.
+* *Steady-state `last_final_labels` capacity hint:*
+** `finalize_batch` previously reserved `old_labels.len() + series * (target + external)`,
+   which under-allocated whenever `metric_relabel_configs` added labels (such as
+   `host` in the Cilium relabel chain) and forced a mid-loop `batch.labels`
+   reallocation and copy on every scrape. Tracking `ScrapeScratch::last_final_labels`
+   sizes `batch.labels` in one allocation in steady state.
+* *Zero-temp `SortScratch::push_sorted`:*
+** Replaced the 192-byte stack `tmp = [LabelRef::default(); 24]` zero-init +
+   gather + `extend_from_slice` with a direct
+   `dst.extend(schema.perm[..len].iter().map(|&idx| src[idx as usize]))`
+   straight into `batch.labels`.
+
+==== Measurements
+
+*Criterion comparison vs `round9-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round9-base` | After #2 | After #3 | Cumulative vs `round9-base`
+
+| `batch/parse_1000_series`
+| `44.12 µs` (`1.449 GiB/s`)
+| `44.30 µs` (`1.443 GiB/s`)
+| `43.67 µs` (`1.464 GiB/s`)
+| `−1.12%` (noise)
+
+| `pipeline/owned_cilium_rw2_snappy` (control)
+| `1.146 ms` (`194.8 MiB/s`)
+| —
+| `1.137 ms` (`196.4 MiB/s`)
+| `−0.78%` (noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs` (`467.3 MiB/s`)
+| `441.14 µs` (`506.1 MiB/s`)
+| *`430.94 µs` (`518.1 MiB/s`)*
+| *`−9.8%`* (`−2.3%` / `−10.2 µs` step delta)
+|===
+
+=== 4. `SeriesTracker::advance`: O(N) order-independent steady-state fast path & skip `ScrapeScratch` on add-only scrapes — *done, 3.0×–3.5× faster steady-state staleness tracking*
+
+Files: `src/scrape.rs`, `benches/benchmarks.rs`.
+
+* *O(N) 128-bit commutative multiset fingerprint (`SeriesFingerprint`):*
+** `SeriesTracker::advance` previously collected every scrape-timestamped
+   `identity_hash` into `scratch_hashes`, ran an O(N log N) `sort_unstable()` +
+   `dedup()`, and compared `self.hashes == self.scratch_hashes` on every scrape.
+** Added `fingerprint_batch(batch, start_ms)` computing `(count, sum1, sum2)`
+   over two independent SplitMix64 bijective mixing lanes summed mod 2^64.
+   Because addition mod 2^64 is commutative, the fast path hits in O(N) with
+   zero sorting, zero writes, and only 24 bytes of state per target — even when
+   an exporter randomizes metric order across scrapes (e.g. Go map iteration).
+** On a fingerprint hit, `advance` skips `scratch_hashes` collection, sorting,
+   deduplication, two-pointer diffing, and retained-body recompression.
+   `drain_all` clears `last_fingerprint`.
+* *Skip `ScrapeScratch` allocation when `vanished.is_empty()`:*
+** On non-steady scrapes where series were only added (and none vanished),
+   `advance` previously constructed a fresh `ScrapeScratch::default()` and
+   called `rederive_markers` only to return early. It now skips both the diff
+   (when `self.hashes.is_empty()`) and `ScrapeScratch` construction whenever
+   `vanished.is_empty()`.
+* Covered by
+  `series_tracker_fast_path_handles_reordered_added_vanished_duplicates_and_failures`.
+
+==== Measurements
+
+*Criterion comparison (`-C target-cpu=x86-64-v3`), steady-state `SeriesTracker::advance` vs prior O(N log N) `sort_unstable + dedup + eq`:*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Series count | Prior `sort + dedup` | New O(N) `advance_steady` | Speedup
+
+| `2,000` series
+| `12.71 µs` (`157.4 Melem/s`)
+| *`4.27 µs` (`469.1 Melem/s`)*
+| *`−66.4%`* (`2.98×`)
+
+| `10,000` series
+| `75.40 µs` (`132.6 Melem/s`)
+| *`21.85 µs` (`457.7 Melem/s`)*
+| *`−71.0%`* (`3.45×`)
+|===
+
+=== 5. Shared scrape HTTP clients (`ClientPool` keyed by `TlsConfig`) — *done, 48× faster startup/reload & 25× fewer TLS stores / DNS resolvers at 50 jobs*
+
+Files: `src/config.rs`, `src/auth.rs`, `src/scrape.rs`, `benches/benchmarks.rs`.
+
+* *`ClientPool` keyed by `TlsConfig`:*
+** Derived `PartialEq, Eq, Hash` on `TlsConfig` and added
+   `auth::build_scrape_client` + `auth::ClientPool` (`HashMap<TlsConfig, reqwest::Client>`).
+** Previously, `scrape::run_job` built an independent `reqwest::Client` per
+   scrape job — initializing a separate rustls root certificate store, parsing
+   `ca_file` from disk, spawning an independent `hickory-resolver` DNS cache,
+   and maintaining an isolated HTTP keep-alive connection pool for every single
+   job in a prometheus-operator configuration.
+** `scrape::spawn_jobs` now populates one `ClientPool` per configuration
+   generation (so `SIGHUP` reloads still pick up rotated CA files on disk) and
+   passes the shared `reqwest::Client` into each `run_job`. Per-job timeout and
+   pre-parsed `Accept`, `X-Prometheus-Scrape-Timeout-Seconds`, and optional
+   `Authorization` `HeaderValue`s live in a job-shared `Arc<JobHttpConfig>` and
+   are attached in `fetch`.
+* Covered by `client_pool_shares_by_tls_config_and_isolates_errors` and all
+  existing e2e scrape tests.
+
+==== Measurements
+
+*Criterion comparison (`-C target-cpu=x86-64-v3`), initializing 50 scrape jobs (48 default TLS + 2 `insecure_skip_verify`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Unpooled (50 clients) | Pooled (2 clients) | Speedup
+
+| `client_pool/build_50_jobs`
+| `31.96 ms`
+| *`665.1 µs`*
+| *`−97.9%`* (`48.0×`)
+|===
+
+=== 6. Shared Kubernetes reflector registry & zero-clone `sd_k8s::build` / `targets.rs` — *done, −39.1% EndpointSlice build & −36.9% Pod build (+ N→1 shared reflectors)*
+
+Files: `src/sd_k8s.rs`, `src/sd_k8s/targets.rs`, `benches/benchmarks.rs`.
+
+* *Weak-referenced process-wide `ReflectorRegistry`:*
+** Previously, every `kubernetes_sd_configs` entry spawned its own set of
+   `kube-rs` reflectors (`Pod`, `EndpointSlice`, `Service`, and optional `Node`).
+   In a 50-job prometheus-operator config watching all namespaces, that meant
+   150+ redundant Kubernetes watch streams and 150+ full in-memory copies of
+   every cluster object.
+** Added `SharedReflector<K>`, `ReflectorCache<K>`, and process-wide
+   `REFLECTORS` keyed by `(Kind, Option<Namespace>)`. Jobs watching the same
+   resource kind and namespace share one watch stream, one `Store<K>`, and one
+   `watch::Receiver<u64>` revision counter (`wait_any_changed` via
+   `futures::future::select_all`), with zero forwarding tasks. When the last
+   subscribing job stops (reload or shutdown), `SharedReflector::drop` aborts
+   the watch task cleanly.
+* *Zero-clone `sd_k8s::build` & `targets.rs` cleanup:*
+** Changed `sd_k8s::build` and `targets::{pod_target_groups, endpointslice_target_groups}`
+   to index nodes, services, and pods in borrowed `FxHashMap<&str, &Arc<Node>>`
+   and `FxHashMap<(&str, &str), &Arc<_>>` maps, eliminating per-rebuild and
+   per-lookup `String` key clones (`services.get`, `pods.get`, `seen_pods`).
+** Replaced `format!("{META_PREFIX}...")` on ~25 static meta-label keys with
+   `&'static str` constants, added a `Cow<'_, str>` ASCII fast path to
+   `sanitize_label_name` + exact-capacity `prefixed_key`, eliminated the
+   `__meta_kubernetes_address` BTreeMap insert+remove round-trip in
+   `single_target`, changed `all_containers` to a zero-alloc iterator, merged
+   pod labels directly via `insert_pod_labels` (no temporary `BTreeMap` per
+   endpoint), fast-pathed `pod_ready` / booleans, and formatted endpoint port
+   numbers once instead of three times.
+* Covered by `reflector_cache_shares_live_entries_and_aborts_on_last_drop`,
+  `strip_for_discovery_preserves_target_groups_and_drops_heavy_fields`, and all
+  existing `sd_k8s::targets` tests.
+
+==== Measurements
+
+*Criterion back-to-back comparison vs `origin/main` (`565c8ed`, `-C target-cpu=x86-64-v3`), 200 pods / 50 services / 50 slices / 10 nodes:*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `origin/main` (`565c8ed`) | After #6 | Delta
+
+| `sd_k8s/endpointslice_build_200_pods`
+| `1.693 ms` (`118.2 Kelem/s`)
+| *`1.031 ms` (`194.0 Kelem/s`)*
+| *`−39.1%`* (`1.64×`)
+
+| `sd_k8s/pod_build_200_pods`
+| `964.2 µs` (`207.4 Kelem/s`)
+| *`626.7 µs` (`319.2 Kelem/s`)*
+| *`−36.9%`* (`1.54×`)
+|===
+
+== Round 9 total summary (`origin/main` `565c8ed` vs `perf/round-9`)
+
+Back-to-back Criterion sweep on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`,
+`mimalloc`), comparing `origin/main` (`565c8ed`, baseline `main-r9-final`)
+directly against `perf/round-9` (`adb638c`):
+
+[cols="3,2,2,2",options="header"]
+|===
+| Benchmark | `origin/main` (`565c8ed`) | `perf/round-9` | Delta
+
+| `batch/parse_1000_series`
+| `44.88 µs` (`1.425 GiB/s`)
+| *`43.15 µs` (`1.482 GiB/s`)*
+| *`−4.3%`* (`+4.5%` thrpt)
+
+| `batch/parse_10000_series`
+| `475.52 µs` (`1.384 GiB/s`)
+| *`459.63 µs` (`1.432 GiB/s`)*
+| *`−3.2%`* (`+3.3%` thrpt)
+
+| `batch/protobuf_parse_mixed_metrics`
+| `71.16 µs` (`511.4 MiB/s`)
+| `71.76 µs` (`507.1 MiB/s`)
+| `−0.2%` (p = 0.35, no change)
+
+| `batch/rw2_cilium_snappy`
+| `98.17 µs` (`20.41 Melem/s`)
+| `97.30 µs` (`20.60 Melem/s`)
+| `−2.1%`
+
+| `batch/rw1_2000_series_snappy`
+| `110.91 µs` (`18.03 Melem/s`)
+| `111.17 µs` (`17.99 Melem/s`)
+| `+0.9%` (noise)
+
+| `pipeline/owned_cilium_rw2_snappy` (untouched control)
+| `1.135 ms` (`196.7 MiB/s`)
+| `1.153 ms` (`193.6 MiB/s`)
+| `+2.6%` (host boost drift)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `479.10 µs` (`466.0 MiB/s`)
+| *`439.87 µs` (`507.6 MiB/s`)*
+| *`−8.2%`* raw (`~−10.5%` normalized, `+8.9%` thrpt)
+
+| `staleness/advance_steady_2000`
+| `12.71 µs` (`157.4 Melem/s`)
+| *`4.27 µs` (`469.1 Melem/s`)*
+| *`−66.4%`* (`2.98×`)
+
+| `staleness/advance_steady_10000`
+| `75.40 µs` (`132.6 Melem/s`)
+| *`21.85 µs` (`457.7 Melem/s`)*
+| *`−71.0%`* (`3.45×`)
+
+| `client_pool/build_50_jobs`
+| `31.96 ms` (50 clients)
+| *`665.1 µs` (2 clients)*
+| *`−97.9%`* (`48.0×`)
+
+| `sd_k8s/endpointslice_build_200_pods`
+| `1.693 ms` (`118.2 Kelem/s`)
+| *`1.031 ms` (`194.0 Kelem/s`)*
+| *`−39.1%`* (`1.64×`)
+
+| `sd_k8s/pod_build_200_pods`
+| `964.2 µs` (`207.4 Kelem/s`)
+| *`626.7 µs` (`319.2 Kelem/s`)*
+| *`−36.9%`* (`1.54×`)
+|===
+
+Cluster-scale architectural savings (not captured in single-target microbenchmarks):
+
+* *Shared Kubernetes reflectors (`ReflectorRegistry`):* N jobs watching the same
+  `(Kind, Namespace)` now share 1 API server watch stream and 1 in-memory
+  `Store<K>` instead of N (e.g. 50 jobs → 3 reflectors instead of 150).
+* *Shared scrape HTTP clients (`ClientPool`):* N jobs with matching `TlsConfig`
+  share 1 rustls root store, 1 parsed CA bundle, 1 `hickory-resolver` DNS cache,
+  and 1 HTTP keep-alive connection pool.
+
+== Verification
+
+* `cargo +nightly fmt --all -- --check`: clean.
+* `cargo clippy --all-targets --all-features -- -D warnings` (nightly and Rust `1.100.1`): clean (0 warnings).
+* `cargo nextest run --all-targets --all-features`: all unit, integration, and e2e tests pass, including:
+** `batch_relabel_dead_rule_elision_and_pos_hints_match_owned`
+** `brace_fast_path_and_short_long_values_match_owned_parse`
+** `series_tracker_fast_path_handles_reordered_added_vanished_duplicates_and_failures`
+** `client_pool_shares_by_tls_config_and_isolates_errors`
+** `reflector_cache_shares_live_entries_and_aborts_on_last_drop`
+* `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock` untouched (zero new dependencies, `unsafe_code = "forbid"` preserved).

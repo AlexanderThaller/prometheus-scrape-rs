@@ -62,6 +62,17 @@ const REPORT_METRIC_NAMES: [&str; 5] = [
     "scrape_series_added",
 ];
 
+/// Per-job HTTP request settings applied to requests issued on a shared
+/// [`reqwest::Client`]. Stored once per job behind an `Arc` so targets share
+/// pre-parsed header values while jobs with matching `TlsConfig` share one
+/// TLS root store, DNS resolver, and connection pool.
+struct JobHttpConfig {
+    timeout: Duration,
+    accept: reqwest::header::HeaderValue,
+    timeout_header: reqwest::header::HeaderValue,
+    authorization: Option<reqwest::header::HeaderValue>,
+}
+
 /// Spawn one manager task per scrape job. Tasks stop when `shutdown` flips
 /// to true.
 ///
@@ -81,26 +92,40 @@ pub fn spawn_jobs(
         .iter()
         .map(|(name, value)| Label::new(name.clone(), value.clone()))
         .collect();
+    let mut client_pool = crate::auth::ClientPool::default();
 
-    config
-        .scrape_configs
-        .iter()
-        .map(|job| {
-            let job = Arc::new(job.clone());
-            let global = config.global.clone();
-            let remote_write = remote_write.clone();
-            let shutdown = shutdown.clone();
-            let external_labels = Arc::clone(&external_labels);
-            tokio::spawn(run_job(
-                job,
-                global,
-                external_labels,
-                remote_write,
-                shutdown,
-                track_staleness,
-            ))
-        })
-        .collect()
+    let mut handles = Vec::with_capacity(config.scrape_configs.len());
+    for job in &config.scrape_configs {
+        let client = match client_pool.get_or_build(&job.tls_config) {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
+                continue;
+            }
+        };
+        let job = Arc::new(job.clone());
+        let global = config.global.clone();
+        let remote_write = remote_write.clone();
+        let shutdown = shutdown.clone();
+        let external_labels = Arc::clone(&external_labels);
+        handles.push(tokio::spawn(run_job(
+            job,
+            global,
+            client,
+            external_labels,
+            remote_write,
+            shutdown,
+            track_staleness,
+        )));
+    }
+    if !client_pool.is_empty() {
+        debug!(
+            jobs = handles.len(),
+            http_clients = client_pool.len(),
+            "scrape jobs initialized with shared HTTP clients"
+        );
+    }
+    handles
 }
 
 const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
@@ -109,6 +134,7 @@ const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
+    client: reqwest::Client,
     external_labels: Arc<[Label]>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
@@ -127,36 +153,28 @@ async fn run_job(
         }
     };
     let timeout = job.timeout(&global);
-    let mut default_headers = reqwest::header::HeaderMap::new();
-    match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
-        Ok(accept) => {
-            default_headers.insert(reqwest::header::ACCEPT, accept);
-        }
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
-            return;
-        }
-    }
-    match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
-        Ok(timeout_header) => {
-            default_headers.insert(HEADER_SCRAPE_TIMEOUT, timeout_header);
-        }
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
-            return;
-        }
-    }
-    if let Some(auth) = credentials.header_value() {
-        default_headers.insert(reqwest::header::AUTHORIZATION, auth.clone());
-    }
-    let client =
-        match crate::auth::build_client_with_headers(timeout, &job.tls_config, default_headers) {
-            Ok(client) => client,
+    let accept =
+        match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
+            Ok(accept) => accept,
             Err(err) => {
-                warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
+                warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
                 return;
             }
         };
+    let timeout_header =
+        match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
+            Ok(timeout_header) => timeout_header,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
+                return;
+            }
+        };
+    let http = Arc::new(JobHttpConfig {
+        timeout,
+        accept,
+        timeout_header,
+        authorization: credentials.header_value().cloned(),
+    });
 
     let (mut groups_rx, _sd_tasks) = crate::sd::watch(&job);
     // Running scrape loops keyed by target identity. On discovery change,
@@ -190,6 +208,7 @@ async fn run_job(
                 let handle = tokio::spawn(scrape_loop(
                     Arc::new(target),
                     client.clone(),
+                    Arc::clone(&http),
                     remote_write.clone(),
                     shutdown.clone(),
                     removed_rx,
@@ -469,6 +488,10 @@ struct ScrapeBody {
 #[derive(Default)]
 struct ScrapeScratch {
     interner: StringInterner,
+    /// Recycled pre-finalization label buffer swapped into `batch.labels` for
+    /// parsing and reclaimed in `finalize_batch`, avoiding per-scrape
+    /// `old_labels` alloc/free churn.
+    raw_labels: Vec<LabelRef>,
     line_labels: Vec<LabelRef>,
     target_refs: Vec<LabelRef>,
     external_refs: Vec<LabelRef>,
@@ -480,6 +503,10 @@ struct ScrapeScratch {
     /// `read_body`'s initial allocation on gzipped/chunked responses (no
     /// `Content-Length`) without retaining the body buffer while sleeping.
     last_body_len: usize,
+    /// Final label count of the previous finalized batch; sizes the next
+    /// scrape's `batch.labels` in one allocation even when metric relabeling
+    /// adds labels.
+    last_final_labels: usize,
 }
 
 /// Parse a scrape body into a flat [`SeriesBatch`]. Shared by live scrapes
@@ -494,6 +521,7 @@ fn parse_body(
     format: BodyFormat,
     default_timestamp_ms: i64,
     interner: &mut StringInterner,
+    labels_buf: Vec<LabelRef>,
 ) -> Result<SeriesBatch, String> {
     match format {
         BodyFormat::Text => {
@@ -502,21 +530,23 @@ fn parse_body(
             // anyway becomes a scrape error, not mojibake.
             let text = std::str::from_utf8(body)
                 .map_err(|err| format!("scrape body is not valid UTF-8: {err}"))?;
-            crate::parser::parse_batch_with_options(
+            crate::parser::parse_batch_with_labels(
                 text,
                 default_timestamp_ms,
                 target.honor_timestamps,
                 target.track_staleness,
                 interner,
+                labels_buf,
             )
             .map_err(|err| format!("scrape body failed to parse: {err}"))
         }
-        BodyFormat::Protobuf => crate::protobuf::parse_batch_with_options(
+        BodyFormat::Protobuf => crate::protobuf::parse_batch_with_labels(
             body,
             default_timestamp_ms,
             target.protobuf,
             target.track_staleness,
             interner,
+            labels_buf,
         )
         .map_err(|err| format!("protobuf scrape body failed to parse: {err}")),
     }
@@ -525,6 +555,7 @@ fn parse_body(
 async fn scrape_loop(
     target: Arc<Target>,
     client: reqwest::Client,
+    http: Arc<JobHttpConfig>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
@@ -576,7 +607,7 @@ async fn scrape_loop(
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &mut scratch).await;
+        let outcome = scrape_once(&target, &client, &http, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -661,6 +692,51 @@ fn log_scrape_transition(
 /// re-parse runs only on vanish events. A u64 hash collision (odds ~1e-9
 /// at 300k series) costs at most one wrong or missing marker, never wrong
 /// sample data.
+/// 128-bit order-independent multiset fingerprint over scrape-timestamped
+/// series `identity_hash`es.
+///
+/// Using two independent bijective 64-bit mixing lanes summed mod 2^64 makes
+/// the fingerprint invariant to exporter iteration order (e.g. Go map
+/// randomization) while detecting any added, removed, or duplicated series in
+/// O(N) with zero sorting, zero writes, and 24 bytes of state per target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SeriesFingerprint {
+    count: usize,
+    sum1: u64,
+    sum2: u64,
+}
+
+#[inline]
+fn mix64_a(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn mix64_b(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 27)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn fingerprint_batch(batch: &SeriesBatch, start_ms: i64) -> SeriesFingerprint {
+    let mut count = 0usize;
+    let mut sum1 = 0u64;
+    let mut sum2 = 0u64;
+    for entry in &batch.series {
+        if entry.sample.timestamp == start_ms {
+            count += 1;
+            let h = entry.identity_hash;
+            sum1 = sum1.wrapping_add(mix64_a(h));
+            sum2 = sum2.wrapping_add(mix64_b(h));
+        }
+    }
+    SeriesFingerprint { count, sum1, sum2 }
+}
+
 struct SeriesTracker {
     /// Compressed body and scrape timestamp of the last emitted scrape.
     retained: Option<RetainedScrape>,
@@ -669,6 +745,10 @@ struct SeriesTracker {
     /// Reused buffer for collecting and sorting the current scrape's hashes,
     /// avoiding repeated per-scrape `Vec<u64>` allocations and growth reallocs.
     scratch_hashes: Vec<u64>,
+    /// Order-independent multiset fingerprint of the previous scrape's
+    /// scrape-timestamped series, letting steady-state scrapes skip the
+    /// O(N log N) sort + dedup entirely.
+    last_fingerprint: Option<SeriesFingerprint>,
     /// Last size reported into the global `tracked_series` gauge.
     tracked_reported: u64,
     /// Reused snappy encoder for compressing retained bodies.
@@ -681,6 +761,7 @@ impl Default for SeriesTracker {
             retained: None,
             hashes: Vec::new(),
             scratch_hashes: Vec::new(),
+            last_fingerprint: None,
             tracked_reported: 0,
             encoder: snap::raw::Encoder::new(),
         }
@@ -711,8 +792,18 @@ impl SeriesTracker {
         retained_body: Option<ScrapeBody>,
         start_ms: i64,
     ) -> SeriesBatch {
+        // O(N) steady-state fast path: when the order-independent 128-bit
+        // multiset fingerprint matches the previous scrape, the series set is
+        // unchanged — skip collecting, sorting, deduping, diffing, and
+        // recompressing the retained body.
+        let fp = fingerprint_batch(batch, start_ms);
+        if self.last_fingerprint == Some(fp) {
+            self.update_retained(target, retained_body, start_ms, true);
+            return SeriesBatch::default();
+        }
+
         self.scratch_hashes.clear();
-        self.scratch_hashes.reserve(batch.len());
+        self.scratch_hashes.reserve(fp.count);
         self.scratch_hashes.extend(
             batch
                 .series
@@ -723,11 +814,11 @@ impl SeriesTracker {
         self.scratch_hashes.sort_unstable();
         self.scratch_hashes.dedup();
 
-        // Steady-state fast path: when the sorted hash set is unchanged, no
-        // series vanished (skip the diff) and the already-retained body stays
-        // valid (skip recompression).
+        // When the sorted hash set matches after deduplication (e.g. a scrape
+        // previously carried duplicate series that disappeared), no series
+        // vanished and the already-retained body stays valid.
         let unchanged = self.hashes == self.scratch_hashes;
-        let markers = if unchanged {
+        let markers = if unchanged || self.hashes.is_empty() {
             SeriesBatch::default()
         } else {
             // Linear O(N) two-pointer merge diff over two sorted slices
@@ -744,17 +835,36 @@ impl SeriesTracker {
                     vanished.push(old_hash);
                 }
             }
-            let mut scratch = ScrapeScratch::default();
-            self.rederive_markers(target, &vanished, start_ms, &mut scratch)
+            if vanished.is_empty() {
+                SeriesBatch::default()
+            } else {
+                let mut scratch = ScrapeScratch::default();
+                self.rederive_markers(target, &vanished, start_ms, &mut scratch)
+            }
         };
 
-        // The retained body exists only to re-derive label sets of vanished
-        // series. While the series set is unchanged — the steady state — the
-        // body already retained answers every re-derivation the new one
-        // could (label sets per identity are deterministic; values and
-        // timestamps are irrelevant to markers), so skip the per-scrape
-        // recompression. `RetainedScrape.start_ms` stays the retained
-        // body's own scrape time: the re-parse filter depends on it.
+        self.update_retained(target, retained_body, start_ms, unchanged);
+        if !unchanged {
+            std::mem::swap(&mut self.hashes, &mut self.scratch_hashes);
+            self.update_gauge();
+        }
+        self.last_fingerprint = Some(fp);
+        markers
+    }
+
+    /// Update the retained compressed body. While the series set is unchanged —
+    /// the steady state — the body already retained answers every re-derivation
+    /// the new one could (label sets per identity are deterministic; values and
+    /// timestamps are irrelevant to markers), so skip per-scrape recompression.
+    /// `RetainedScrape.start_ms` stays the retained body's own scrape time: the
+    /// re-parse filter depends on it.
+    fn update_retained(
+        &mut self,
+        target: &Target,
+        retained_body: Option<ScrapeBody>,
+        start_ms: i64,
+        unchanged: bool,
+    ) {
         match retained_body {
             None => self.retained = None,
             Some(body) => {
@@ -782,11 +892,6 @@ impl SeriesTracker {
                 }
             }
         }
-        if !unchanged {
-            std::mem::swap(&mut self.hashes, &mut self.scratch_hashes);
-            self.update_gauge();
-        }
-        markers
     }
 
     /// Emit markers for everything currently tracked (target removal).
@@ -803,6 +908,7 @@ impl SeriesTracker {
             .staleness_markers_total
             .add(markers.len() as u64);
         self.retained = None;
+        self.last_fingerprint = None;
         self.update_gauge();
         markers
     }
@@ -837,12 +943,14 @@ impl SeriesTracker {
             scratch.interner.clear();
             return SeriesBatch::default();
         };
+        let raw_labels = std::mem::take(&mut scratch.raw_labels);
         let mut parsed = match parse_body(
             target,
             &body,
             retained.format,
             retained.start_ms,
             &mut scratch.interner,
+            raw_labels,
         ) {
             Ok(batch) => batch,
             Err(err) => {
@@ -863,7 +971,7 @@ impl SeriesTracker {
                 &scratch.interner,
             );
         }
-        let old_labels = std::mem::take(&mut parsed.labels);
+        let mut old_labels = std::mem::take(&mut parsed.labels);
         let old_series = std::mem::take(&mut parsed.series);
         parsed.histograms.clear();
         parsed.series.reserve(vanished.len());
@@ -912,6 +1020,8 @@ impl SeriesTracker {
                 identity_hash: 0,
             });
         }
+        old_labels.clear();
+        scratch.raw_labels = old_labels;
         parsed
     }
 
@@ -927,6 +1037,57 @@ impl SeriesTracker {
                 .sub(self.tracked_reported - now);
         }
         self.tracked_reported = now;
+    }
+}
+
+/// Benchmark harness exposing [`SeriesTracker::advance`] on a steady-state
+/// batch without opening up internal target types.
+#[doc(hidden)]
+pub struct BenchSeriesTracker {
+    tracker: SeriesTracker,
+    target: Target,
+}
+
+impl std::fmt::Debug for BenchSeriesTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BenchSeriesTracker")
+            .field("tracked", &self.tracker.hashes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BenchSeriesTracker {
+    #[must_use]
+    pub fn new(initial: &SeriesBatch, start_ms: i64) -> Self {
+        let target = Target {
+            url: "http://127.0.0.1:9100/metrics".to_owned(),
+            params: Vec::new(),
+            request_url: None,
+            labels: Vec::new(),
+            report_labels: Vec::new(),
+            report_name_pos: 0,
+            interval: Duration::from_secs(15),
+            honor_labels: false,
+            honor_timestamps: true,
+            sample_limit: 0,
+            body_size_limit: 0,
+            protobuf: crate::protobuf::Options::default(),
+            track_staleness: true,
+            metric_relabel_configs: Vec::new(),
+            external_labels: Arc::from([]),
+        };
+        let mut tracker = SeriesTracker::default();
+        let _ = tracker.advance(&target, initial, None, start_ms);
+        Self { tracker, target }
+    }
+
+    /// Run one steady-state `advance` (no retained-body recompression) and
+    /// return the number of emitted staleness markers.
+    #[inline]
+    pub fn advance_steady(&mut self, batch: &SeriesBatch, start_ms: i64) -> usize {
+        self.tracker
+            .advance(&self.target, batch, None, start_ms)
+            .len()
     }
 }
 
@@ -958,11 +1119,12 @@ struct ScrapeOutcome {
 async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
+    http: &JobHttpConfig,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, scratch.last_body_len).await;
+    let result = fetch(target, client, http, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -975,12 +1137,14 @@ async fn scrape_once(
     match result {
         Ok(body) => {
             scratch.last_body_len = body.bytes.len();
+            let raw_labels = std::mem::take(&mut scratch.raw_labels);
             match parse_body(
                 target,
                 &body.bytes,
                 body.format,
                 start_ms,
                 &mut scratch.interner,
+                raw_labels,
             ) {
                 Ok(mut parsed) => {
                     scraped = parsed.len();
@@ -988,6 +1152,8 @@ async fn scrape_once(
                         .samples_scraped_total
                         .add(scraped as u64);
                     if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
+                        parsed.labels.clear();
+                        scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
                         error = Some(format!(
                             "sample_limit exceeded ({scraped} > {}); scrape discarded",
@@ -1070,9 +1236,10 @@ fn append_report_series(
 async fn fetch(
     target: &Target,
     client: &reqwest::Client,
+    http: &JobHttpConfig,
     last_body_len: usize,
 ) -> anyhow::Result<ScrapeBody> {
-    let builder = if let Some(url) = &target.request_url {
+    let mut builder = if let Some(url) = &target.request_url {
         client.get(url.clone())
     } else {
         let mut builder = client.get(&target.url);
@@ -1081,6 +1248,13 @@ async fn fetch(
         }
         builder
     };
+    builder = builder
+        .timeout(http.timeout)
+        .header(reqwest::header::ACCEPT, http.accept.clone())
+        .header(HEADER_SCRAPE_TIMEOUT, http.timeout_header.clone());
+    if let Some(auth) = &http.authorization {
+        builder = builder.header(reqwest::header::AUTHORIZATION, auth.clone());
+    }
     let mut response = builder.send().await?;
     let status = response.status();
     if !status.is_success() {
@@ -1200,11 +1374,11 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
             &scratch.interner,
         );
     }
-    let old_labels = std::mem::take(&mut batch.labels);
+    let mut old_labels = std::mem::take(&mut batch.labels);
     let extra_per_series = target.labels.len() + target.external_labels.len();
-    batch
-        .labels
-        .reserve(old_labels.len() + batch.series.len() * extra_per_series);
+    let reserve_labels =
+        (old_labels.len() + batch.series.len() * extra_per_series).max(scratch.last_final_labels);
+    batch.labels.reserve(reserve_labels);
     scratch.sort.reset();
 
     let mut write_idx = 0usize;
@@ -1241,6 +1415,9 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         write_idx += 1;
     }
     batch.series.truncate(write_idx);
+    scratch.last_final_labels = batch.labels.len();
+    old_labels.clear();
+    scratch.raw_labels = old_labels;
 }
 
 /// The deterministic per-series pipeline: merge target labels, apply metric
@@ -1884,6 +2061,7 @@ relabel_configs:
             body.format,
             start_ms,
             &mut scratch.interner,
+            Vec::new(),
         )
         .expect("body parses");
         finalize_batch(&mut parsed, target, &mut scratch);
@@ -1920,5 +2098,110 @@ relabel_configs:
         assert_eq!(get_label(&markers[0].labels, "job"), "test");
         assert!(crate::model::is_stale_nan(markers[0].sample.value));
         assert!(markers[0].histogram.is_none());
+    }
+
+    #[test]
+    fn series_tracker_fast_path_handles_reordered_added_vanished_duplicates_and_failures() {
+        let target = test_target();
+        let mut tracker = SeriesTracker::default();
+        let text_body = |s: &str| ScrapeBody {
+            bytes: s.as_bytes().to_vec(),
+            format: BodyFormat::Text,
+        };
+
+        // Scrape 1: initial 3 series.
+        let body1 = text_body("m_a 1\nm_b 2\nm_c 3\n");
+        let batch1 = simulate_body(&target, &body1, 1_000);
+        assert!(
+            tracker
+                .advance(&target, &batch1, Some(body1), 1_000)
+                .is_empty()
+        );
+        assert_eq!(tracker.hashes.len(), 3);
+        let retained_start_1 = tracker.retained.as_ref().expect("retained").start_ms;
+        assert_eq!(retained_start_1, 1_000);
+
+        // Scrape 2: identical set in reversed order -> hits O(N) fast path,
+        // keeps retained body from scrape 1 without recompression.
+        let body2 = text_body("m_c 30\nm_a 10\nm_b 20\n");
+        let batch2 = simulate_body(&target, &body2, 2_000);
+        assert!(
+            tracker
+                .advance(&target, &batch2, Some(body2), 2_000)
+                .is_empty()
+        );
+        assert_eq!(
+            tracker.retained.as_ref().expect("retained").start_ms,
+            1_000,
+            "reordered steady state should keep prior retained body"
+        );
+
+        // Scrape 3: added series m_d -> no vanished markers, updates retained
+        // body.
+        let body3 = text_body("m_a 11\nm_b 21\nm_c 31\nm_d 41\n");
+        let batch3 = simulate_body(&target, &body3, 3_000);
+        assert!(
+            tracker
+                .advance(&target, &batch3, Some(body3), 3_000)
+                .is_empty()
+        );
+        assert_eq!(tracker.hashes.len(), 4);
+        assert_eq!(tracker.retained.as_ref().expect("retained").start_ms, 3_000);
+
+        // Scrape 4: duplicate series in input (count 5, unique 4) -> slow path
+        // deduplicates, detects unchanged set, keeps retained body from 3_000.
+        let body4 = text_body("m_a 12\nm_a 12\nm_b 22\nm_c 32\nm_d 42\n");
+        let batch4 = simulate_body(&target, &body4, 4_000);
+        assert!(
+            tracker
+                .advance(&target, &batch4, Some(body4), 4_000)
+                .is_empty()
+        );
+        assert_eq!(tracker.retained.as_ref().expect("retained").start_ms, 3_000);
+
+        // Scrape 5: m_b vanishes -> emits 1 staleness marker for m_b.
+        let body5 = text_body("m_a 13\nm_c 33\nm_d 43\n");
+        let batch5 = simulate_body(&target, &body5, 5_000);
+        let markers5 = tracker
+            .advance(&target, &batch5, Some(body5), 5_000)
+            .to_timeseries();
+        assert_eq!(markers5.len(), 1);
+        assert_eq!(get_label(&markers5[0].labels, METRIC_NAME_LABEL), "m_b");
+        assert!(crate::model::is_stale_nan(markers5[0].sample.value));
+        assert_eq!(tracker.hashes.len(), 3);
+
+        // Scrape 6: failed scrape -> emits markers for all 3 remaining series.
+        let markers6 = tracker
+            .advance(&target, &SeriesBatch::default(), None, 6_000)
+            .to_timeseries();
+        assert_eq!(markers6.len(), 3);
+        assert_eq!(tracker.hashes, [] as [u64; 0]);
+        assert!(tracker.retained.is_none());
+
+        // Scrape 7: second consecutive failed scrape -> 0 markers.
+        assert!(
+            tracker
+                .advance(&target, &SeriesBatch::default(), None, 7_000)
+                .is_empty()
+        );
+
+        // Scrape 8: recovery -> tracks series again cleanly.
+        let body8 = text_body("m_a 1\n");
+        let batch8 = simulate_body(&target, &body8, 8_000);
+        assert!(
+            tracker
+                .advance(&target, &batch8, Some(body8), 8_000)
+                .is_empty()
+        );
+        assert_eq!(tracker.hashes.len(), 1);
+        assert_eq!(tracker.retained.as_ref().expect("retained").start_ms, 8_000);
+
+        // drain_all clears fingerprint and tracked state.
+        let mut scratch = ScrapeScratch::default();
+        let drained = tracker
+            .drain_all(&target, 9_000, &mut scratch)
+            .to_timeseries();
+        assert_eq!(drained.len(), 1);
+        assert!(tracker.last_fingerprint.is_none());
     }
 }

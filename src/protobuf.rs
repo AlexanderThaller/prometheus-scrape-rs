@@ -808,6 +808,7 @@ fn decode_histogram(mut buf: &[u8], out: &mut RawHistogram) -> Result<(), String
 /// hoisting per-family derived symbols and caching formatted `le`/`quantile`
 /// float labels across the scrape.
 #[doc(hidden)]
+#[inline]
 pub fn parse_batch_with_options(
     body: &[u8],
     default_timestamp_ms: i64,
@@ -815,11 +816,35 @@ pub fn parse_batch_with_options(
     compute_identity_hash: bool,
     interner: &mut StringInterner,
 ) -> Result<SeriesBatch, ParseError> {
+    parse_batch_with_labels(
+        body,
+        default_timestamp_ms,
+        options,
+        compute_identity_hash,
+        interner,
+        Vec::new(),
+    )
+}
+
+/// Like [`parse_batch_with_options`], but reuses a caller-supplied
+/// `labels_buf` allocation as `batch.labels` so steady-state scrapes recycle
+/// the pre-finalization label buffer instead of allocating and freeing it per
+/// scrape.
+#[doc(hidden)]
+pub fn parse_batch_with_labels(
+    body: &[u8],
+    default_timestamp_ms: i64,
+    options: Options,
+    compute_identity_hash: bool,
+    interner: &mut StringInterner,
+    labels_buf: Vec<LabelRef>,
+) -> Result<SeriesBatch, ParseError> {
     let estimate = (body.len() / 40).saturating_add(1).min(1 << 16);
-    let mut batch = SeriesBatch::with_capacity(
+    let mut batch = SeriesBatch::with_capacity_and_labels(
         estimate,
         estimate.saturating_mul(5),
         (body.len() / 2).clamp(4096, 1 << 20),
+        labels_buf,
     );
     interner.clear();
     let metric_name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);

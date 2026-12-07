@@ -400,11 +400,7 @@ impl SortScratch {
             if schema.is_identity {
                 dst.extend_from_slice(src);
             } else {
-                let mut tmp = [LabelRef::default(); SORT_FAST_MAX_LABELS];
-                for (out, &idx) in tmp[..len].iter_mut().zip(&schema.perm[..len]) {
-                    *out = src[idx as usize];
-                }
-                dst.extend_from_slice(&tmp[..len]);
+                dst.extend(schema.perm[..len].iter().map(|&idx| src[idx as usize]));
             }
         } else {
             let start = dst.len();
@@ -478,6 +474,29 @@ impl SeriesBatch {
         Self {
             arena: StringArena::with_capacity(bytes_cap, (series_cap / 2).clamp(64, 4096)),
             labels: Vec::with_capacity(labels_cap),
+            series: Vec::with_capacity(series_cap),
+            histograms: Vec::new(),
+        }
+    }
+
+    /// Like [`Self::with_capacity`], reusing a caller-supplied `labels` buffer
+    /// (cleared and grown to at least `labels_cap`) so scrape loops recycle
+    /// pre-finalization label allocations across intervals.
+    #[must_use]
+    #[inline]
+    pub fn with_capacity_and_labels(
+        series_cap: usize,
+        labels_cap: usize,
+        bytes_cap: usize,
+        mut labels: Vec<LabelRef>,
+    ) -> Self {
+        labels.clear();
+        if labels.capacity() < labels_cap {
+            labels.reserve(labels_cap);
+        }
+        Self {
+            arena: StringArena::with_capacity(bytes_cap, (series_cap / 2).clamp(64, 4096)),
+            labels,
             series: Vec::with_capacity(series_cap),
             histograms: Vec::new(),
         }

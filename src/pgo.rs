@@ -148,8 +148,10 @@ struct PgoState {
     relabeler: crate::relabel::BatchRelabeler,
     sort_scratch: SortScratch,
     interner: StringInterner,
+    raw_labels: Vec<LabelRef>,
     line_labels: Vec<LabelRef>,
     target_refs: Vec<LabelRef>,
+    last_final_labels: usize,
 }
 
 impl PgoState {
@@ -162,8 +164,10 @@ impl PgoState {
             relabeler: crate::relabel::BatchRelabeler::default(),
             sort_scratch: SortScratch::default(),
             interner: StringInterner::default(),
+            raw_labels: Vec::new(),
             line_labels: Vec::new(),
             target_refs: Vec::with_capacity(target_len),
+            last_final_labels: 0,
         }
     }
 }
@@ -176,12 +180,14 @@ fn process_pgo_body(
     state: &mut PgoState,
     checksum: &mut FnvChecksum,
 ) -> anyhow::Result<()> {
-    let mut batch = crate::parser::parse_batch_with_options(
+    let raw_labels = std::mem::take(&mut state.raw_labels);
+    let mut batch = crate::parser::parse_batch_with_labels(
         body,
         timestamp_ms,
         true,
         true,
         &mut state.interner,
+        raw_labels,
     )?;
     state.target_refs.clear();
     state
@@ -193,10 +199,10 @@ fn process_pgo_body(
     state
         .relabeler
         .prepare(relabel_configs, &batch.arena, &state.interner);
-    let old_labels = std::mem::take(&mut batch.labels);
-    batch
-        .labels
-        .reserve(old_labels.len() + batch.series.len() * target_labels.len());
+    let mut old_labels = std::mem::take(&mut batch.labels);
+    batch.labels.reserve(
+        (old_labels.len() + batch.series.len() * target_labels.len()).max(state.last_final_labels),
+    );
     state.sort_scratch.reset();
 
     let mut write_idx = 0usize;
@@ -235,6 +241,9 @@ fn process_pgo_body(
         write_idx += 1;
     }
     batch.series.truncate(write_idx);
+    state.last_final_labels = batch.labels.len();
+    old_labels.clear();
+    state.raw_labels = old_labels;
 
     // Train both remote-write 1.0 and 2.0 encoders so neither is
     // cold-optimized.

@@ -1,6 +1,7 @@
 //! Shared HTTP client construction and authentication.
 
 use std::{
+    collections::HashMap,
     path::Path,
     time::Duration,
 };
@@ -44,14 +45,27 @@ pub fn build_client_with_headers(
     tls: &TlsConfig,
     default_headers: reqwest::header::HeaderMap,
 ) -> anyhow::Result<reqwest::Client> {
-    ensure_crypto_provider();
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .user_agent(concat!("prometheus-scrape-rs/", env!("CARGO_PKG_VERSION")))
-        .gzip(true);
+    let mut builder = base_client_builder(tls)?.timeout(timeout);
     if !default_headers.is_empty() {
         builder = builder.default_headers(default_headers);
     }
+    builder.build().context("building HTTP client")
+}
+
+/// Build an HTTP client honoring the given TLS settings without a baked-in
+/// default timeout or request headers, suitable for sharing across scrape jobs
+/// that attach their own timeout and headers per request.
+pub fn build_scrape_client(tls: &TlsConfig) -> anyhow::Result<reqwest::Client> {
+    base_client_builder(tls)?
+        .build()
+        .context("building HTTP client")
+}
+
+fn base_client_builder(tls: &TlsConfig) -> anyhow::Result<reqwest::ClientBuilder> {
+    ensure_crypto_provider();
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("prometheus-scrape-rs/", env!("CARGO_PKG_VERSION")))
+        .gzip(true);
 
     if tls.insecure_skip_verify {
         builder = builder.danger_accept_invalid_certs(true);
@@ -69,7 +83,42 @@ pub fn build_client_with_headers(
         anyhow::bail!("tls_config cert_file/key_file (client certificates) are not supported yet");
     }
 
-    builder.build().context("building HTTP client")
+    Ok(builder)
+}
+
+/// Cache of [`reqwest::Client`] instances keyed by [`TlsConfig`].
+///
+/// Sharing one client per unique TLS configuration across scrape jobs lets
+/// jobs reuse a single rustls root certificate store, parsed CA bundle,
+/// hickory DNS resolver cache, and HTTP keep-alive connection pool instead of
+/// initializing one per job.
+#[derive(Debug, Default)]
+pub struct ClientPool {
+    clients: HashMap<TlsConfig, reqwest::Client>,
+}
+
+impl ClientPool {
+    /// Return a cached client for `tls` or build and cache a new one.
+    pub fn get_or_build(&mut self, tls: &TlsConfig) -> anyhow::Result<reqwest::Client> {
+        if let Some(client) = self.clients.get(tls) {
+            return Ok(client.clone());
+        }
+        let client = build_scrape_client(tls)?;
+        self.clients.insert(tls.clone(), client.clone());
+        Ok(client)
+    }
+
+    /// Number of distinct underlying HTTP clients currently pooled.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Whether no clients have been cached yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.clients.is_empty()
+    }
 }
 
 /// Pre-resolved request credentials, stored as a validated, sensitive
@@ -221,5 +270,34 @@ mod tests {
                 "username={username:?} password={password:?}"
             );
         }
+    }
+
+    #[test]
+    fn client_pool_shares_by_tls_config_and_isolates_errors() {
+        let mut pool = ClientPool::default();
+        assert!(pool.is_empty());
+
+        let default_tls = TlsConfig::default();
+        let _c1 = pool.get_or_build(&default_tls).expect("default tls builds");
+        let _c2 = pool
+            .get_or_build(&default_tls)
+            .expect("second lookup reuses cached client");
+        assert_eq!(pool.len(), 1);
+
+        let insecure_tls = TlsConfig {
+            insecure_skip_verify: true,
+            ..TlsConfig::default()
+        };
+        let _c3 = pool
+            .get_or_build(&insecure_tls)
+            .expect("insecure tls builds");
+        assert_eq!(pool.len(), 2);
+
+        let broken_tls = TlsConfig {
+            ca_file: Some(std::path::PathBuf::from("/nonexistent/ca.pem")),
+            ..TlsConfig::default()
+        };
+        assert!(pool.get_or_build(&broken_tls).is_err());
+        assert_eq!(pool.len(), 2);
     }
 }
