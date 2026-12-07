@@ -797,6 +797,49 @@ fn bench_sender_fanout(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_staleness(c: &mut Criterion) {
+    let mut group = c.benchmark_group("staleness");
+    let ts = 1_700_000_000_000i64;
+    for series in [2_000usize, 10_000] {
+        let body = scrape_body(series);
+        let mut interner = StringInterner::default();
+        let batch = parser::parse_batch_with_options(&body, ts, true, true, &mut interner)
+            .expect("corpus parses");
+        group.throughput(Throughput::Elements(batch.len() as u64));
+
+        group.bench_function(format!("sort_dedup_baseline_{series}"), |b| {
+            let mut prev: Vec<u64> = batch
+                .series
+                .iter()
+                .filter(|e| e.sample.timestamp == ts)
+                .map(|e| e.identity_hash)
+                .collect();
+            prev.sort_unstable();
+            prev.dedup();
+            let mut scratch = Vec::with_capacity(batch.len());
+            b.iter(|| {
+                scratch.clear();
+                scratch.extend(
+                    black_box(&batch)
+                        .series
+                        .iter()
+                        .filter(|e| e.sample.timestamp == ts)
+                        .map(|e| e.identity_hash),
+                );
+                scratch.sort_unstable();
+                scratch.dedup();
+                black_box(prev == scratch)
+            });
+        });
+
+        group.bench_function(format!("advance_steady_{series}"), |b| {
+            let mut tracker = prometheus_scrape_rs::scrape::BenchSeriesTracker::new(&batch, ts);
+            b.iter(|| black_box(tracker.advance_steady(black_box(&batch), ts)));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parser,
@@ -808,6 +851,7 @@ criterion_group!(
     bench_batch_encode,
     bench_full_pipeline,
     bench_sender_coalesce,
-    bench_sender_fanout
+    bench_sender_fanout,
+    bench_staleness
 );
 criterion_main!(benches);

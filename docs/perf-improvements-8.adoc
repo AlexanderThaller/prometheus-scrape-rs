@@ -207,6 +207,50 @@ Files: `src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`, `src/scrape.rs`,
 | *`−9.8%`* (`−2.3%` / `−10.2 µs` step delta)
 |===
 
+=== 4. `SeriesTracker::advance`: O(N) order-independent steady-state fast path & skip `ScrapeScratch` on add-only scrapes — *done, 3.0×–3.5× faster steady-state staleness tracking*
+
+Files: `src/scrape.rs`, `benches/benchmarks.rs`.
+
+* *O(N) 128-bit commutative multiset fingerprint (`SeriesFingerprint`):*
+** `SeriesTracker::advance` previously collected every scrape-timestamped
+   `identity_hash` into `scratch_hashes`, ran an O(N log N) `sort_unstable()` +
+   `dedup()`, and compared `self.hashes == self.scratch_hashes` on every scrape.
+** Added `fingerprint_batch(batch, start_ms)` computing `(count, sum1, sum2)`
+   over two independent SplitMix64 bijective mixing lanes summed mod 2^64.
+   Because addition mod 2^64 is commutative, the fast path hits in O(N) with
+   zero sorting, zero writes, and only 24 bytes of state per target — even when
+   an exporter randomizes metric order across scrapes (e.g. Go map iteration).
+** On a fingerprint hit, `advance` skips `scratch_hashes` collection, sorting,
+   deduplication, two-pointer diffing, and retained-body recompression.
+   `drain_all` clears `last_fingerprint`.
+* *Skip `ScrapeScratch` allocation when `vanished.is_empty()`:*
+** On non-steady scrapes where series were only added (and none vanished),
+   `advance` previously constructed a fresh `ScrapeScratch::default()` and
+   called `rederive_markers` only to return early. It now skips both the diff
+   (when `self.hashes.is_empty()`) and `ScrapeScratch` construction whenever
+   `vanished.is_empty()`.
+* Covered by
+  `series_tracker_fast_path_handles_reordered_added_vanished_duplicates_and_failures`.
+
+==== Measurements
+
+*Criterion comparison (`-C target-cpu=x86-64-v3`), steady-state `SeriesTracker::advance` vs prior O(N log N) `sort_unstable + dedup + eq`:*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Series count | Prior `sort + dedup` | New O(N) `advance_steady` | Speedup
+
+| `2,000` series
+| `12.71 µs` (`157.4 Melem/s`)
+| *`4.27 µs` (`469.1 Melem/s`)*
+| *`−66.4%`* (`2.98×`)
+
+| `10,000` series
+| `75.40 µs` (`132.6 Melem/s`)
+| *`21.85 µs` (`457.7 Melem/s`)*
+| *`−71.0%`* (`3.45×`)
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
