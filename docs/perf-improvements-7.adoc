@@ -266,11 +266,73 @@ zero-fill), skipping the zero-fill and large-block allocation yields both
 RW2 payloads (~76 KiB uncompressed → ~34 KiB compressed), CPU is neutral while
 cutting in-flight/retry `Bytes` allocation by ~2.6×.
 
+=== 3. Text exposition parser: whole-prefix `memcmp` fast path, Clinger exact float fast path & comment fast-skip — *done, −19.2%..−27.1% batch parse / −2.6% full RW2 pipeline*
+
+File: `src/parser.rs`.
+
+* *Whole-prefix `memcmp` fast path (`parse_prefixed_labels_into_batch`):*
+** Records `prev_prefix` — the raw byte slice from `name_start` through the
+   opening `"` of the previous line's final label (`metric{l1="v1",...,last_k="`,
+   when label count `<= DUPLICATE_SCAN_LINEAR_LIMIT`).
+** On consecutive lines in a metric family (histogram buckets differing only
+   in `le="..."`, summary quantiles, sorted multi-label series), a single
+   SIMD `memcmp` matches the metric name and all unchanged leading labels at
+   once, copies `prev_labels[..last_idx]` with one `extend_from_slice`, and
+   jumps straight to parsing only the final label value.
+** Handles extra trailing labels, trailing commas, escaped values in prefix
+   or final labels, and error cases (duplicates after prefix, invalid escapes,
+   missing `}`) identically to the full path via `#[cold]
+   parse_remaining_labels_into_batch`. Covered by
+   `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`.
+* *Clinger exact decimal & scientific float fast path (`scan_and_parse_value` + `parse_decimal_tail`):*
+** Extends the single-pass value scanner beyond non-negative integers to
+   decimal floats (`630.4191197489982`, `0.005`) and Go-formatted scientific
+   notation (`1.073057e+06`, `1.5e-05`) whenever the significand fits in
+   `MAX_EXACT_F64_INT = 2^53 - 1` (covering all 15-digit and ~90% of 16-digit
+   Go floats) and the total base-10 exponent is in `-22..=22` (`EXACT_POW10`
+   table; both operands exact in `f64`, so a single multiply/divide is
+   IEEE-754 bit-identical to `f64::from_str`).
+** Keeps the unsigned-digit entry check first and moves signed (`-`/`+`)
+   inputs and `NaN`/`±Inf` into `#[cold] scan_and_parse_signed_or_slow`
+   (moving the sign checks out of the hot path alone recovered an extra
+   −12% on `batch/parse_1000_series`).
+** Covered by `scan_and_parse_value_bit_identical_to_std_parse` across 34
+   edge-case values (including `2^53 - 1`, `2^53`, `2^53 + 1`, `±0`, `1e±22`,
+   `1e±23`, `NaN`, `±Inf`) and 9 malformed tokens.
+* *Comment & blank line fast-skip:* Skips `#` comment lines and empty lines
+  in `parse_batch_with_options` before setting up `BatchLineCtx`.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #3 | Delta vs `round8-base`
+
+| `batch/parse_1000_series`
+| `62.70 µs` (`1.020 GiB/s`)
+| *`46.17 µs` (`1.385 GiB/s`)*
+| *`−27.1% (1.37×)`*
+
+| `batch/parse_10000_series`
+| `660.97 µs` (`1,019.5 MiB/s`)
+| *`530.99 µs` (`1.239 GiB/s`)*
+| *`−19.2% (1.24×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| *`563.55 µs` (`396.2 MiB/s`)*
+| *`−2.6%`* (`−3.3%` vs after #2)
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
 * `cargo clippy --all-targets --all-features -- -D warnings`: clean (0 warnings).
 * `cargo nextest run --all-targets --all-features`: all tests pass, including
   `basic_auth_matches_reqwest_encoding`,
-  `training_protobuf_body_parses_and_encodes_v2`, and
-  `compress_snappy_reuses_scratch_and_matches_compress_vec`.
+  `training_protobuf_body_parses_and_encodes_v2`,
+  `compress_snappy_reuses_scratch_and_matches_compress_vec`,
+  `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`, and
+  `scan_and_parse_value_bit_identical_to_std_parse`.
