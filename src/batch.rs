@@ -770,6 +770,19 @@ impl SeriesBatch {
         }
     }
 
+    /// Encode multiple `(batch, range)` slices as a single remote-write 1.0
+    /// (`prometheus.WriteRequest`) into `buf` without merging them into an
+    /// intermediate [`SeriesBatch`].
+    pub fn encode_v1_segments(segments: &[(&Self, Range<usize>)], buf: &mut Vec<u8>) {
+        let total_series: usize = segments.iter().map(|(_, r)| r.len()).sum();
+        if buf.capacity() == 0 && total_series > 0 {
+            buf.reserve(total_series.saturating_mul(160));
+        }
+        for (batch, range) in segments {
+            batch.encode_v1_into(range.clone(), buf);
+        }
+    }
+
     /// Encode `self.series[range]` in remote-write 2.0
     /// (`io.prometheus.write.v2.Request`) format into `buf`.
     ///
@@ -794,26 +807,24 @@ impl SeriesBatch {
         let mut cached_ts = CachedTs::default();
         for entry in slice {
             let labels = self.entry_labels(entry);
+            let sym_count = scratch.symbol_ids.len();
             if entry.histogram_idx == 0 && labels.len() <= 32 {
                 encode_v2_float_framed(
                     labels,
                     &entry.sample,
-                    &mut scratch.remap,
-                    generation,
-                    &mut scratch.symbol_ids,
+                    sym_count,
                     &mut cached_ts,
                     &mut frame,
                     &mut scratch.series_buf,
+                    |sym| remap_sym(sym, &mut scratch.remap, generation, &mut scratch.symbol_ids),
                 );
             } else {
                 encode_v2_general_entry(
                     labels,
                     &entry.sample,
                     self.entry_histogram(entry),
-                    &mut scratch.remap,
-                    generation,
-                    &mut scratch.symbol_ids,
                     &mut scratch.series_buf,
+                    |sym| remap_sym(sym, &mut scratch.remap, generation, &mut scratch.symbol_ids),
                 );
             }
         }
@@ -826,9 +837,242 @@ impl SeriesBatch {
         );
         buf.extend_from_slice(&scratch.series_buf);
     }
+
+    /// Encode multiple `(batch, range)` slices as a single remote-write 2.0
+    /// (`io.prometheus.write.v2.Request`) into `buf` without merging them into
+    /// an intermediate [`SeriesBatch`].
+    ///
+    /// Within each segment, repeated symbols hit the generation-stamped
+    /// `remap[sym]` array with zero hashing; only distinct symbols per segment
+    /// probe the cross-segment dedup table, and string bytes are copied once
+    /// straight from each segment's [`StringArena`] into `buf`. Byte-identical
+    /// to concatenating the slices into one batch and calling
+    /// [`Self::encode_v2_into`].
+    pub fn encode_v2_segments(
+        segments: &[(&Self, Range<usize>)],
+        buf: &mut Vec<u8>,
+        scratch: &mut BatchV2Scratch,
+    ) {
+        if let [(batch, range)] = segments {
+            batch.encode_v2_into(range.clone(), buf, scratch);
+            return;
+        }
+        let total_series: usize = segments.iter().map(|(_, r)| r.len()).sum();
+        scratch.series_buf.clear();
+        let est = total_series.saturating_mul(36);
+        if scratch.series_buf.capacity() < est {
+            scratch.series_buf.reserve(est - scratch.series_buf.len());
+        }
+        scratch.multi_intern.clear();
+        scratch.multi_symbols.clear();
+        scratch.multi_symbols.push((0, 0));
+
+        let mut frame = [0u8; 384];
+        let mut cached_ts = CachedTs::default();
+        for (seg_idx, (batch, range)) in segments.iter().enumerate() {
+            let slice = &batch.series[range.clone()];
+            if slice.is_empty() {
+                continue;
+            }
+            let seg_idx_u32 = u32::try_from(seg_idx).unwrap_or(0);
+            let generation = scratch.bump_remap(batch.arena.len());
+            for entry in slice {
+                let labels = batch.entry_labels(entry);
+                let sym_count = scratch.multi_symbols.len();
+                if entry.histogram_idx == 0 && labels.len() <= 32 {
+                    encode_v2_float_framed(
+                        labels,
+                        &entry.sample,
+                        sym_count,
+                        &mut cached_ts,
+                        &mut frame,
+                        &mut scratch.series_buf,
+                        |sym| {
+                            remap_seg_sym(
+                                sym,
+                                seg_idx_u32,
+                                &batch.arena,
+                                segments,
+                                &mut scratch.remap,
+                                generation,
+                                &mut scratch.multi_intern,
+                                &mut scratch.multi_symbols,
+                            )
+                        },
+                    );
+                } else {
+                    encode_v2_general_entry(
+                        labels,
+                        &entry.sample,
+                        batch.entry_histogram(entry),
+                        &mut scratch.series_buf,
+                        |sym| {
+                            remap_seg_sym(
+                                sym,
+                                seg_idx_u32,
+                                &batch.arena,
+                                segments,
+                                &mut scratch.remap,
+                                generation,
+                                &mut scratch.multi_intern,
+                                &mut scratch.multi_symbols,
+                            )
+                        },
+                    );
+                }
+            }
+        }
+
+        write_v2_segment_symbols(
+            segments,
+            &scratch.multi_symbols,
+            scratch.series_buf.len(),
+            buf,
+        );
+        buf.extend_from_slice(&scratch.series_buf);
+    }
 }
 
-/// Reusable scratch buffers for [`SeriesBatch::encode_v2_into`].
+/// Cross-segment open-addressed deduplication table for
+/// [`SeriesBatch::encode_v2_segments`], mapping distinct label bytes across
+/// multiple [`SeriesBatch`]es to a single wire symbol ID without copying
+/// string bytes into an intermediate arena.
+#[derive(Debug, Default)]
+struct SegmentInternTable {
+    slots: Vec<InternSlot>,
+    generation: u16,
+    len: usize,
+}
+
+impl SegmentInternTable {
+    const INITIAL_CAPACITY: usize = 2048;
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if self.slots.is_empty() {
+            self.slots = vec![InternSlot::default(); Self::INITIAL_CAPACITY];
+            self.generation = 1;
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.fill(InternSlot::default());
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn intern(
+        &mut self,
+        segments: &[(&SeriesBatch, Range<usize>)],
+        symbols: &mut Vec<(u32, u32)>,
+        seg_idx: u32,
+        arena_sym: u32,
+        text: &[u8],
+    ) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let hash = crate::hash::hash_bytes(text);
+        let tag = (hash >> 48) as u16;
+        let mask = self.slots.len() - 1;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "masked to power-of-two table size"
+        )]
+        let mut idx = (hash as usize) & mask;
+        let generation = self.generation;
+        loop {
+            let slot = self.slots[idx];
+            if slot.generation != generation {
+                if (self.len + 1) * 2 > self.slots.len() {
+                    self.grow(segments, symbols);
+                    return self.insert_new(symbols, seg_idx, arena_sym, hash, tag);
+                }
+                let wire = u32::try_from(symbols.len()).unwrap_or(0);
+                symbols.push((seg_idx, arena_sym));
+                self.slots[idx] = InternSlot {
+                    generation,
+                    tag,
+                    sym: wire,
+                };
+                self.len += 1;
+                return wire;
+            }
+            if slot.tag == tag {
+                let (existing_seg, existing_sym) = symbols[slot.sym as usize];
+                if segments[existing_seg as usize]
+                    .0
+                    .arena
+                    .get_bytes(existing_sym)
+                    == text
+                {
+                    return slot.sym;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, segments: &[(&SeriesBatch, Range<usize>)], symbols: &[(u32, u32)]) {
+        let new_cap = (self.slots.len() * 2).max(Self::INITIAL_CAPACITY);
+        self.slots = vec![InternSlot::default(); new_cap];
+        self.generation = 1;
+        let mask = new_cap - 1;
+        for (wire_idx, &(seg_idx, arena_sym)) in symbols.iter().enumerate().skip(1) {
+            let text = segments[seg_idx as usize].0.arena.get_bytes(arena_sym);
+            let hash = crate::hash::hash_bytes(text);
+            let tag = (hash >> 48) as u16;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "masked to power-of-two table size"
+            )]
+            let mut idx = (hash as usize) & mask;
+            while self.slots[idx].generation == 1 {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = InternSlot {
+                generation: 1,
+                tag,
+                sym: u32::try_from(wire_idx).unwrap_or(0),
+            };
+        }
+    }
+
+    #[cold]
+    fn insert_new(
+        &mut self,
+        symbols: &mut Vec<(u32, u32)>,
+        seg_idx: u32,
+        arena_sym: u32,
+        hash: u64,
+        tag: u16,
+    ) -> u32 {
+        let mask = self.slots.len() - 1;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "masked to power-of-two table size"
+        )]
+        let mut idx = (hash as usize) & mask;
+        let generation = self.generation;
+        while self.slots[idx].generation == generation {
+            idx = (idx + 1) & mask;
+        }
+        let wire = u32::try_from(symbols.len()).unwrap_or(0);
+        symbols.push((seg_idx, arena_sym));
+        self.slots[idx] = InternSlot {
+            generation,
+            tag,
+            sym: wire,
+        };
+        self.len += 1;
+        wire
+    }
+}
+
+/// Reusable scratch buffers for [`SeriesBatch::encode_v2_into`] and
+/// [`SeriesBatch::encode_v2_segments`].
 #[derive(Debug, Default)]
 pub struct BatchV2Scratch {
     /// Generation-stamped `arena_sym -> wire_sym` direct-index map.
@@ -838,16 +1082,14 @@ pub struct BatchV2Scratch {
     /// Encoded `repeated TimeSeriesV2` bytes built in pass 1 and copied into
     /// `buf` immediately after the `symbols` table.
     series_buf: Vec<u8>,
+    /// Cross-segment dedup table, allocated lazily on multi-segment encodes.
+    multi_intern: SegmentInternTable,
+    /// `(seg_idx, arena_sym)` entries for multi-segment wire symbols.
+    multi_symbols: Vec<(u32, u32)>,
 }
 
 impl BatchV2Scratch {
-    fn prepare(&mut self, arena_syms: usize, series_len: usize) {
-        self.symbol_ids.clear();
-        self.series_buf.clear();
-        let est = series_len.saturating_mul(36);
-        if self.series_buf.capacity() < est {
-            self.series_buf.reserve(est - self.series_buf.len());
-        }
+    fn bump_remap(&mut self, arena_syms: usize) -> u16 {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.remap.fill((0, 0));
@@ -857,8 +1099,20 @@ impl BatchV2Scratch {
         if self.remap.len() < needed {
             self.remap.resize(needed, (0, 0));
         }
-        // Pre-seed symbol `0` (`""`) so `remap_sym` needs no `sym == 0` branch.
+        // Pre-seed symbol `0` (`""`) so remap helpers need no `sym == 0`
+        // branch.
         self.remap[0] = (self.generation, 0);
+        self.generation
+    }
+
+    fn prepare(&mut self, arena_syms: usize, series_len: usize) {
+        self.symbol_ids.clear();
+        self.series_buf.clear();
+        let est = series_len.saturating_mul(36);
+        if self.series_buf.capacity() < est {
+            self.series_buf.reserve(est - self.series_buf.len());
+        }
+        let _ = self.bump_remap(arena_syms);
     }
 }
 
@@ -1139,6 +1393,58 @@ fn put_entry_value(
     }
 }
 
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal hot-path symbol remap sharing scratch state"
+)]
+fn remap_seg_sym(
+    sym: u32,
+    seg_idx: u32,
+    arena: &StringArena,
+    segments: &[(&SeriesBatch, Range<usize>)],
+    remap: &mut [(u16, u32)],
+    generation: u16,
+    multi_intern: &mut SegmentInternTable,
+    multi_symbols: &mut Vec<(u32, u32)>,
+) -> u32 {
+    let slot = &mut remap[sym as usize];
+    if slot.0 == generation {
+        return slot.1;
+    }
+    remap_seg_sym_miss(
+        sym,
+        seg_idx,
+        arena,
+        segments,
+        slot,
+        generation,
+        multi_intern,
+        multi_symbols,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "out-of-line miss handler keeping encode_v2_float_framed compact"
+)]
+fn remap_seg_sym_miss(
+    sym: u32,
+    seg_idx: u32,
+    arena: &StringArena,
+    segments: &[(&SeriesBatch, Range<usize>)],
+    slot: &mut (u16, u32),
+    generation: u16,
+    multi_intern: &mut SegmentInternTable,
+    multi_symbols: &mut Vec<(u32, u32)>,
+) -> u32 {
+    let wire = multi_intern.intern(segments, multi_symbols, seg_idx, sym, arena.get_bytes(sym));
+    *slot = (generation, wire);
+    wire
+}
+
 fn write_v2_symbols(
     arena: &StringArena,
     symbol_ids: &[u32],
@@ -1156,20 +1462,48 @@ fn write_v2_symbols(
         buf.reserve(symbols_bytes + exact_series_bytes);
     }
     for &sym in symbol_ids {
-        let symbol = arena.get_bytes(sym);
-        let len = symbol.len();
-        if len < 0x80 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "len < 0x80 fits in one varint byte"
-            )]
-            buf.extend_from_slice(&[0x22, len as u8]);
-        } else {
-            buf.push(0x22);
-            put_varint(len as u64, buf);
-        }
-        buf.extend_from_slice(symbol);
+        write_v2_symbol_bytes(arena.get_bytes(sym), buf);
     }
+}
+
+fn write_v2_segment_symbols(
+    segments: &[(&SeriesBatch, Range<usize>)],
+    multi_symbols: &[(u32, u32)],
+    exact_series_bytes: usize,
+    buf: &mut Vec<u8>,
+) {
+    if buf.capacity().saturating_sub(buf.len()) < multi_symbols.len() * 24 + exact_series_bytes {
+        let symbols_bytes: usize = 2 + multi_symbols[1..]
+            .iter()
+            .map(|&(seg_idx, sym)| {
+                let len = segments[seg_idx as usize].0.arena.get_bytes(sym).len();
+                1 + varint_len(len as u64) + len
+            })
+            .sum::<usize>();
+        buf.reserve(symbols_bytes + exact_series_bytes);
+    }
+    // symbols[0] is always "".
+    buf.extend_from_slice(&[0x22, 0x00]);
+    for &(seg_idx, sym) in &multi_symbols[1..] {
+        let symbol = segments[seg_idx as usize].0.arena.get_bytes(sym);
+        write_v2_symbol_bytes(symbol, buf);
+    }
+}
+
+#[inline]
+fn write_v2_symbol_bytes(symbol: &[u8], buf: &mut Vec<u8>) {
+    let len = symbol.len();
+    if len < 0x80 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "len < 0x80 fits in one varint byte"
+        )]
+        buf.extend_from_slice(&[0x22, len as u8]);
+    } else {
+        buf.push(0x22);
+        put_varint(len as u64, buf);
+    }
+    buf.extend_from_slice(symbol);
 }
 
 /// Single-pass RW2.0 float series encoder: remaps `labels` directly into
@@ -1180,40 +1514,38 @@ fn write_v2_symbols(
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::too_many_arguments,
-    reason = "varint masks/bounds guarantee u8 fit; internal hot-path helper sharing scratch state"
+    reason = "varint masks/bounds guarantee u8 fit"
 )]
 fn encode_v2_float_framed(
     labels: &[LabelRef],
     sample: &Sample,
-    remap: &mut [(u16, u32)],
-    generation: u16,
-    symbol_ids: &mut Vec<u32>,
+    sym_count: usize,
     cached_ts: &mut CachedTs,
     frame: &mut [u8; 384],
     series_buf: &mut Vec<u8>,
+    mut map: impl FnMut(u32) -> u32,
 ) {
     const REFS_OFFSET: usize = 16;
     let mut pos = REFS_OFFSET;
-    let max_possible_sym = symbol_ids.len() + labels.len() * 2;
+    let max_possible_sym = sym_count + labels.len() * 2;
     if max_possible_sym <= 0x80 {
         for label in labels {
-            let n = remap_sym(label.name, remap, generation, symbol_ids);
-            let v = remap_sym(label.value, remap, generation, symbol_ids);
+            let n = map(label.name);
+            let v = map(label.value);
             frame[pos] = n as u8;
             frame[pos + 1] = v as u8;
             pos += 2;
         }
     } else if max_possible_sym <= 0x4000 {
         for label in labels {
-            let n = remap_sym(label.name, remap, generation, symbol_ids);
+            let n = map(label.name);
             let hi = (n >> 7) as u8;
             let is_two = usize::from(hi != 0);
             frame[pos] = (n & 0x7f) as u8 | ((is_two as u8) << 7);
             frame[pos + 1] = hi;
             pos += 1 + is_two;
 
-            let v = remap_sym(label.value, remap, generation, symbol_ids);
+            let v = map(label.value);
             let hi = (v >> 7) as u8;
             let is_two = usize::from(hi != 0);
             frame[pos] = (v & 0x7f) as u8 | ((is_two as u8) << 7);
@@ -1222,9 +1554,9 @@ fn encode_v2_float_framed(
         }
     } else {
         for label in labels {
-            let n = remap_sym(label.name, remap, generation, symbol_ids);
+            let n = map(label.name);
             write_varint_u32(n, frame, &mut pos);
-            let v = remap_sym(label.value, remap, generation, symbol_ids);
+            let v = map(label.value);
             write_varint_u32(v, frame, &mut pos);
         }
     }
@@ -1278,16 +1610,14 @@ fn encode_v2_general_entry(
     labels: &[LabelRef],
     sample: &Sample,
     histogram: Option<&Histogram>,
-    remap: &mut [(u16, u32)],
-    generation: u16,
-    symbol_ids: &mut Vec<u32>,
     buf: &mut Vec<u8>,
+    mut map: impl FnMut(u32) -> u32,
 ) {
     let mut refs = Vec::with_capacity(labels.len() * 2);
     let mut packed = 0usize;
     for label in labels {
-        let n = remap_sym(label.name, remap, generation, symbol_ids);
-        let v = remap_sym(label.value, remap, generation, symbol_ids);
+        let n = map(label.name);
+        let v = map(label.value);
         refs.push(n);
         refs.push(v);
         packed += varint_len(u64::from(n)) + varint_len(u64::from(v));
@@ -1595,5 +1925,124 @@ mod tests {
         }
         batch.sort_all_labels(&mut scratch);
         assert_eq!(batch.labels, pushed_labels);
+    }
+
+    #[test]
+    fn encode_v1_and_v2_segments_match_merged_encoding() {
+        let mut s1 = Vec::new();
+        for i in 0..600 {
+            s1.push(TimeSeries {
+                labels: vec![
+                    Label::new("__name__", "http_requests_total"),
+                    Label::new("code", if i % 2 == 0 { "200" } else { "500" }),
+                    Label::new("empty", ""),
+                    Label::new("job", "api"),
+                    Label::new("path", format!("/v1/item/{i}")),
+                ],
+                sample: Sample {
+                    value: f64::from(i),
+                    timestamp: 1_700_000_000_000,
+                },
+                identity_hash: 0,
+                histogram: None,
+            });
+        }
+        let mut s2 = Vec::new();
+        for i in 0..700 {
+            s2.push(TimeSeries {
+                labels: vec![
+                    Label::new("__name__", "http_requests_total"),
+                    Label::new("code", "200"),
+                    Label::new("job", "worker"),
+                    Label::new("path", format!("/v2/job/{i}")),
+                ],
+                sample: Sample {
+                    value: 1.5,
+                    timestamp: 1_700_000_000_123,
+                },
+                identity_hash: 0,
+                histogram: None,
+            });
+        }
+        // Wide series + native histogram in a third batch.
+        let mut s3 = vec![TimeSeries {
+            labels: (0..40)
+                .map(|i| Label::new(format!("k{i:02}"), format!("v{i:02}")))
+                .collect(),
+            sample: Sample {
+                value: 9.0,
+                timestamp: 1_700_000_000_456,
+            },
+            identity_hash: 0,
+            histogram: None,
+        }];
+        for hist in crate::model::tests::sample_histograms() {
+            s3.push(TimeSeries {
+                labels: vec![
+                    Label::new("__name__", "latency_seconds"),
+                    Label::new("job", "api"),
+                ],
+                sample: Sample {
+                    value: 0.0,
+                    timestamp: 1_700_000_000_789,
+                },
+                identity_hash: 0,
+                histogram: Some(Box::new(hist)),
+            });
+        }
+
+        let b1 = SeriesBatch::from_timeseries(&s1);
+        let b2 = SeriesBatch::from_timeseries(&s2);
+        let b3 = SeriesBatch::from_timeseries(&s3);
+        let empty = SeriesBatch::default();
+
+        // Mix sub-ranges, an empty segment, and >1,300 distinct symbols (forces
+        // SegmentInternTable::grow).
+        let segments: Vec<(&SeriesBatch, Range<usize>)> = vec![
+            (&b1, 50..550),
+            (&empty, 0..0),
+            (&b2, 10..690),
+            (&b3, 0..b3.len()),
+        ];
+
+        // Build ground-truth merged batch.
+        let mut merged = SeriesBatch::default();
+        let mut interner = StringInterner::default();
+        let mut remap = Vec::new();
+        for (batch, range) in &segments {
+            merged.append_batch_range(batch, range.clone(), &mut interner, &mut remap);
+        }
+
+        let mut v1_expected = Vec::new();
+        merged.encode_v1_into(0..merged.len(), &mut v1_expected);
+        let mut v1_actual = Vec::new();
+        SeriesBatch::encode_v1_segments(&segments, &mut v1_actual);
+        assert_eq!(v1_actual, v1_expected);
+
+        let mut scratch = BatchV2Scratch::default();
+        let mut v2_expected = Vec::new();
+        merged.encode_v2_into(0..merged.len(), &mut v2_expected, &mut scratch);
+
+        let mut v2_actual = Vec::new();
+        SeriesBatch::encode_v2_segments(&segments, &mut v2_actual, &mut scratch);
+        assert_eq!(v2_actual, v2_expected);
+
+        // Repeat with the same scratch to exercise O(1) generation clear.
+        v2_actual.clear();
+        SeriesBatch::encode_v2_segments(&segments, &mut v2_actual, &mut scratch);
+        assert_eq!(v2_actual, v2_expected);
+
+        // Single-segment fast path & empty segments edge case.
+        let mut single_expected = Vec::new();
+        b1.encode_v2_into(10..40, &mut single_expected, &mut scratch);
+        let mut single_actual = Vec::new();
+        SeriesBatch::encode_v2_segments(&[(&b1, 10..40)], &mut single_actual, &mut scratch);
+        assert_eq!(single_actual, single_expected);
+
+        let mut empty_expected = Vec::new();
+        empty.encode_v2_into(0..0, &mut empty_expected, &mut scratch);
+        let mut empty_actual = Vec::new();
+        SeriesBatch::encode_v2_segments(&[], &mut empty_actual, &mut scratch);
+        assert_eq!(empty_actual, empty_expected);
     }
 }

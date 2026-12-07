@@ -534,6 +534,105 @@ light concurrent use, 2% outliers):*
 | *`−18.7%`* (`−9.7%` / `−50.5 µs` step delta, `+23.1%` throughput)
 |===
 
+=== 7. Remote-write sender: `Arc<SeriesBatch>` zero-copy fan-out, `VecDeque` zero-merge queue + multi-segment V1/V2 encoders & pipelined concurrent HTTP delivery — *done, −31.2% coalesced RW2 / −41.8% coalesced RW1 / −99.8% multi-endpoint fan-out*
+
+Files: `src/remote_write.rs`, `src/batch.rs`, `benches/benchmarks.rs`.
+
+* *Zero-copy multi-endpoint fan-out (`src/remote_write.rs`):*
+** Changed `RemoteWriteHandle` channel payloads from `SeriesBatch` to
+   `Arc<SeriesBatch>`, using `split_last()` so single-endpoint setups move the
+   `Arc` directly and `N`-endpoint setups perform `N - 1` atomic refcount bumps
+   instead of deep-cloning `arena`, `labels`, `series`, and `histograms`.
+** Endpoints with `send_native_histograms: false` skip cloning whenever
+   `batch.histograms.is_empty()` or `Arc::try_unwrap` succeeds (unique owner).
+* *`VecDeque` zero-merge `PendingQueue` & multi-segment wire encoders (`src/remote_write.rs`, `src/batch.rs`):*
+** Replaced `Endpoint::run`'s `pending: SeriesBatch` + `pending_interner` +
+   tail-compaction `append_batch_range` loop with `PendingQueue`
+   (`VecDeque<PendingChunk>` holding `(Arc<SeriesBatch>, offset)`).
+** Enqueueing a batch is O(1) with zero string hashing or copying; slicing up
+   to `max_samples_per_send` advances `offset` in place and drops exhausted
+   chunks with zero tail compaction.
+** Added `SeriesBatch::encode_v1_segments` (direct concatenation over slices)
+   and `SeriesBatch::encode_v2_segments` (single-pass cross-segment
+   `SegmentInternTable` storing `(seg_idx, arena_sym)` without copying string
+   bytes into an intermediate arena, reusing `BatchV2Scratch::remap` for O(1)
+   intra-segment hits and keeping the miss path out-of-line via
+   `#[cold] #[inline(never)] remap_seg_sym_miss`).
+** Parameterized `encode_v2_float_framed` and `encode_v2_general_entry` over
+   the symbol mapper with zero regression on single-segment encoding;
+   `write_relabel_configs` reuses `SenderScratch::relabel_out` and
+   `relabel_old_labels` across sends.
+** Moving `remap_seg_sym_miss` out-of-line alone cut `coalesce_segments_rw2_2000`
+   by *−35.1%* (`72.45 µs → 47.05 µs`) by preventing 6× inline expansion of the
+   hash probe loop inside `encode_v2_float_framed`.
+* *Pipelined concurrent HTTP delivery with congestion gating (`src/remote_write.rs`):*
+** Replaced sequential `self.deliver(payload).await` (which stalled channel
+   draining and serialized every HTTP RTT) with a `tokio::task::JoinSet`
+   bounded by `queue_config.max_shards` (`max_in_flight >= 1`) sharing an
+   `Arc<HttpSender>`.
+** While healthy, encoding/compression overlaps with network RTT and up to
+   `max_shards` batches fly concurrently over `reqwest`'s connection pool while
+   `rx.recv()` continues draining up to `queue_config.capacity`.
+** On any recoverable failure (429/5xx/transport), an RAII `RetryingGuard`
+   increments `HttpSender::retrying`, pausing new dispatches until the retrying
+   batch recovers (preventing thundering herds and out-of-order overtaking),
+   and clean shutdown drains all pending and in-flight batches before exit.
+* Covered by `encode_v1_and_v2_segments_match_merged_encoding`,
+  `pending_queue_slices_across_chunks_without_copying`,
+  `send_batch_fans_out_zero_copy_arc_to_multiple_endpoints`, and
+  `concurrent_delivery_runs_in_parallel_and_pauses_on_retry`.
+
+==== Measurements
+
+*Criterion comparison on 10 × 250-series coalesced batches (`max_samples_per_send = 2,000` + 500-series tail) and 3-endpoint fan-out (`-C target-cpu=x86-64-v3`, machine under light concurrent use):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Workload | Old (merge / clone) | New (zero-merge / `Arc`) | Delta
+
+| Coalesced RW2 (`2,000` series + `500` tail)
+| `68.36 µs` (`29.26 Melem/s`)
+| *`47.05 µs` (`42.51 Melem/s`)*
+| *`−31.2% (1.45×)`*
+
+| Coalesced RW1 (`2,000` series + `500` tail)
+| `94.24 µs` (`21.22 Melem/s`)
+| *`54.86 µs` (`36.46 Melem/s`)*
+| *`−41.8% (1.72×)`*
+
+| 3-endpoint fan-out (`2,000` Cilium series)
+| `5,201 ns`
+| *`11.06 ns`*
+| *`−99.8% (470×)`*
+|===
+
+*Single-batch regression check vs `round8-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #7 | Cumulative vs `round8-base`
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs` (`27.02 Melem/s`)
+| *`47.36 µs` (`42.31 Melem/s`)*
+| *`−36.9% (1.57×)`*
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs` (`16.17 Melem/s`)
+| *`97.72 µs` (`20.51 Melem/s`)*
+| *`−23.1% (1.27×)`*
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs` (`13.10 Melem/s`)
+| *`112.28 µs` (`17.81 Melem/s`)*
+| *`−27.1% (1.36×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| *`474.49 µs` (`470.5 MiB/s`)*
+| *`−17.9%`*
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
@@ -547,5 +646,9 @@ light concurrent use, 2% outliers):*
   `encode_v1_and_v2_edge_cases_match_owned_encoders`,
   `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`,
   `finalize_batch_handles_both_conflict_free_and_conflicting_scrapes`,
-  `batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned`, and
-  `literal_alternation_large_binary_search_matches_regex`.
+  `batch_relabel_pair_cache_evictions_and_alternating_caches_match_owned`,
+  `literal_alternation_large_binary_search_matches_regex`,
+  `encode_v1_and_v2_segments_match_merged_encoding`,
+  `pending_queue_slices_across_chunks_without_copying`,
+  `send_batch_fans_out_zero_copy_arc_to_multiple_endpoints`, and
+  `concurrent_delivery_runs_in_parallel_and_pauses_on_retry`.

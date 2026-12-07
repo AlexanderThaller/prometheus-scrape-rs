@@ -626,6 +626,165 @@ fn bench_full_pipeline(c: &mut Criterion) {
     group.finish();
 }
 
+fn make_coalesce_batches() -> Vec<SeriesBatch> {
+    (0..10)
+        .map(|target_idx| {
+            let mut body = scrape_body(250);
+            body = body.replace("h0", &format!("t{target_idx}_h0"));
+            let mut interner = StringInterner::default();
+            let mut batch = parser::parse_batch_with_options(
+                &body,
+                1_700_000_000_000,
+                true,
+                false,
+                &mut interner,
+            )
+            .expect("parses");
+            let mut sort = SortScratch::default();
+            batch.sort_all_labels(&mut sort);
+            batch
+        })
+        .collect()
+}
+
+fn collect_segments<'a>(
+    batches: &'a [SeriesBatch],
+    limit: usize,
+    out: &mut Vec<(&'a SeriesBatch, std::ops::Range<usize>)>,
+) {
+    out.clear();
+    let mut rem = limit;
+    for batch in batches {
+        if rem == 0 {
+            break;
+        }
+        let take = batch.len().min(rem);
+        out.push((batch, 0..take));
+        rem -= take;
+    }
+}
+
+fn bench_sender_coalesce(c: &mut Criterion) {
+    // 10 target scrapes of 250 series each (= 2,500 series), flushed at
+    // max_samples_per_send = 2,000 leaving a 500-series tail remainder.
+    let small_batches = make_coalesce_batches();
+    let total_series: usize = small_batches.iter().map(SeriesBatch::len).sum();
+    let flush_count = 2_000usize.min(total_series);
+
+    let mut group = c.benchmark_group("sender");
+    group.throughput(Throughput::Elements(flush_count as u64));
+
+    group.bench_function("coalesce_merge_rw2_2000", |b| {
+        let mut pending = SeriesBatch::default();
+        let mut pending_interner = StringInterner::default();
+        let mut merge_remap = Vec::new();
+        let mut v2 = BatchV2Scratch::default();
+        let mut proto_buf = Vec::new();
+        b.iter(|| {
+            pending.clear();
+            pending_interner.clear();
+            for batch in black_box(&small_batches) {
+                pending.append_batch(batch, &mut pending_interner, &mut merge_remap);
+            }
+            proto_buf.clear();
+            pending.encode_v2_into(0..flush_count, &mut proto_buf, &mut v2);
+            let mut compacted = SeriesBatch::default();
+            pending_interner.clear();
+            compacted.append_batch_range(
+                &pending,
+                flush_count..pending.len(),
+                &mut pending_interner,
+                &mut merge_remap,
+            );
+            black_box((proto_buf.len(), compacted.len()));
+        });
+    });
+
+    group.bench_function("coalesce_segments_rw2_2000", |b| {
+        let mut v2 = BatchV2Scratch::default();
+        let mut proto_buf = Vec::new();
+        let mut segs = Vec::with_capacity(10);
+        b.iter(|| {
+            collect_segments(black_box(&small_batches), flush_count, &mut segs);
+            proto_buf.clear();
+            SeriesBatch::encode_v2_segments(&segs, &mut proto_buf, &mut v2);
+            black_box(proto_buf.len());
+        });
+    });
+
+    group.bench_function("coalesce_merge_rw1_2000", |b| {
+        let mut pending = SeriesBatch::default();
+        let mut pending_interner = StringInterner::default();
+        let mut merge_remap = Vec::new();
+        let mut proto_buf = Vec::new();
+        b.iter(|| {
+            pending.clear();
+            pending_interner.clear();
+            for batch in black_box(&small_batches) {
+                pending.append_batch(batch, &mut pending_interner, &mut merge_remap);
+            }
+            proto_buf.clear();
+            pending.encode_v1_into(0..flush_count, &mut proto_buf);
+            let mut compacted = SeriesBatch::default();
+            pending_interner.clear();
+            compacted.append_batch_range(
+                &pending,
+                flush_count..pending.len(),
+                &mut pending_interner,
+                &mut merge_remap,
+            );
+            black_box((proto_buf.len(), compacted.len()));
+        });
+    });
+
+    group.bench_function("coalesce_segments_rw1_2000", |b| {
+        let mut proto_buf = Vec::new();
+        let mut segs = Vec::with_capacity(10);
+        b.iter(|| {
+            collect_segments(black_box(&small_batches), flush_count, &mut segs);
+            proto_buf.clear();
+            SeriesBatch::encode_v1_segments(&segs, &mut proto_buf);
+            black_box(proto_buf.len());
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_sender_fanout(c: &mut Criterion) {
+    // 3-endpoint fan-out of a 2,000-series batch: deep clone vs Arc::clone.
+    let body = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pgo-corpus/cilium-agent.prom"),
+    )
+    .expect("committed corpus is readable");
+    let mut interner = StringInterner::default();
+    let cilium_batch =
+        parser::parse_batch_with_options(&body, 1_700_000_000_000, true, false, &mut interner)
+            .expect("corpus parses");
+
+    let mut group = c.benchmark_group("sender");
+    group.throughput(Throughput::Elements(cilium_batch.len() as u64));
+
+    group.bench_function("fanout_3_clone", |b| {
+        b.iter(|| {
+            let b1 = black_box(&cilium_batch).clone();
+            let b2 = black_box(&cilium_batch).clone();
+            black_box((b1.len(), b2.len()));
+        });
+    });
+
+    group.bench_function("fanout_3_arc", |b| {
+        let shared = std::sync::Arc::new(cilium_batch.clone());
+        b.iter(|| {
+            let a1 = std::sync::Arc::clone(black_box(&shared));
+            let a2 = std::sync::Arc::clone(black_box(&shared));
+            black_box((a1.len(), a2.len()));
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parser,
@@ -635,6 +794,8 @@ criterion_group!(
     bench_protobuf_parse,
     bench_batch_parse,
     bench_batch_encode,
-    bench_full_pipeline
+    bench_full_pipeline,
+    bench_sender_coalesce,
+    bench_sender_fanout
 );
 criterion_main!(benches);
