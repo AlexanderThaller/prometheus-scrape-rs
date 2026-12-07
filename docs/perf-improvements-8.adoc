@@ -91,9 +91,65 @@ File: `src/relabel.rs`.
 | *`−4.86%`* (`−23.2 µs`, `+5.1%` throughput)
 |===
 
+=== 2. Text exposition parser: direct-to-`batch.labels` writes, `prev_brace` `{...}` `memcmp` fast path & cold escape decoding — *done, −3.0% extra on full RW2 pipeline (−8.05% cumulative)*
+
+File: `src/parser.rs`.
+
+* *Direct-to-`batch.labels` writes via `extend_from_within`:*
+** Eliminated the per-scrape `line_labels: Vec<LabelRef>` and
+   `prev_labels: Vec<LabelRef>` allocations and per-line `std::mem::swap` in
+   `parse_batch_with_options`. Labels are written straight into `batch.labels`,
+   with prefix/brace fast paths copying unchanged labels in one
+   `batch.labels.extend_from_within(...)` instead of copying
+   `prev_labels → line_labels → batch.labels`.
+* *`prev_brace` (`{...}`) `memcmp` fast path:*
+** Tracks the raw `{...}` byte slice of the previous line so sibling metrics
+   with identical label sets (notably every histogram `_sum{...}` →
+   `_count{...}` pair) match the entire label block in a single `memcmp` and
+   copy all labels in one `extend_from_within`.
+* *Direct UTF-8 slice & `#[cold]` escape decoding (`parse_label_value_interned`):*
+** Because both opening and closing quotes are ASCII `"`, unescaped values
+   slice `&body[content_start..i]` directly without `utf8_from` error-wrapper
+   overhead, while backslash escape decoding moves to
+   `#[cold] unescape_label_value_interned`.
+** (Note: a 16-byte scalar pre-scan before AVX2 `memchr::memchr2` was also
+   tested and reverted — it regressed `batch/parse_1000_series` by `+7.3%` on
+   longer `/api/v1/resource/{i}` paths, whereas calling `memchr2` directly kept
+   `parse_1000`/`parse_10000` neutral while dropping `pipeline/batch_cilium_rw2_snappy`
+   by an extra `−13.5 µs`.)
+* Covered by `brace_fast_path_and_short_long_values_match_owned_parse`.
+
+==== Measurements
+
+*Criterion comparison vs `round9-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,2,1",options="header"]
+|===
+| Benchmark | `round9-base` | After #1 | After #2 | Cumulative vs `round9-base`
+
+| `batch/parse_1000_series`
+| `44.12 µs` (`1.449 GiB/s`)
+| —
+| `44.30 µs` (`1.443 GiB/s`)
+| `+0.88%` (noise)
+
+| `batch/parse_10000_series`
+| `474.49 µs` (`1.387 GiB/s`)
+| —
+| `471.76 µs` (`1.395 GiB/s`)
+| `−0.35%` (p = 0.34)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `477.78 µs` (`467.3 MiB/s`)
+| `454.61 µs` (`491.1 MiB/s`)
+| *`441.14 µs` (`506.1 MiB/s`)*
+| *`−8.05%`* (`−3.0%` / `−13.5 µs` step delta)
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
 * `cargo clippy --all-targets --all-features -- -D warnings` (nightly and Rust `1.100.1`): clean (0 warnings).
 * `cargo nextest run --all-targets --all-features`: all tests pass, including
-  `batch_relabel_dead_rule_elision_and_pos_hints_match_owned`.
+  `batch_relabel_dead_rule_elision_and_pos_hints_match_owned` and
+  `brace_fast_path_and_short_long_values_match_owned_parse`.
