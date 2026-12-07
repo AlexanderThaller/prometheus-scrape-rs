@@ -326,6 +326,96 @@ File: `src/parser.rs`.
 | *`−2.6%`* (`−3.3%` vs after #2)
 |===
 
+=== 4. `StringArena` 4-byte `offsets` + `get_bytes()`, single-pass `encode_v2_into`, stack-framed `encode_v1_into` & timestamp varint caching — *done, −36.2% RW2 encode / −25.4% RW1+snappy / −10.4% extra on `parse_10000`*
+
+Files: `src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`.
+
+* *Dense `StringArena` (`offsets: Vec<u32>`) & `get_bytes()` (`src/batch.rs`, `src/parser.rs`, `src/protobuf.rs`):*
+** Replaced `spans: Vec<(u32, u32)>` (8 bytes/symbol) with contiguous
+   `offsets: Vec<u32>` plus one trailing sentinel (4 bytes/symbol), halving
+   index footprint and doubling L1 cache density.
+** Added `StringArena::get_bytes(&self, sym: u32) -> &[u8]`, slicing
+   `self.bytes.as_bytes()` without `str::is_char_boundary` checks in safe
+   Rust, and switched all byte-only callers (`StringInterner::intern/lookup/grow`,
+   `sort_all_labels`, `sort_label_refs`, `encode_v1_into`, `write_v2_symbols`,
+   `parser::try_parse_prev_batch_label`, `protobuf::populate_base_labels_batch`,
+   `protobuf::push_batch_series`).
+** Moved `StringInterner`'s one-time empty-table initialization behind
+   `#[cold] init_cold`.
+* *Single-pass `SeriesBatch::encode_v2_into` (`src/batch.rs`):*
+** Replaced `BatchV2Scratch::{refs, packed_lens}` with a single reusable
+   `series_buf: Vec<u8>`. Each float series (`<= 32` labels) remaps symbols
+   and writes varint bytes straight into a 384-byte stack frame at
+   `REFS_OFFSET = 16`, appends the `Sample`, backfills `[0x0a, varint(packed)]`
+   and `[0x2a, varint(series_len)]` backwards before `REFS_OFFSET`, and
+   appends to `series_buf` in one `extend_from_slice` — eliminating
+   `varint_len_u32`, Pass 2 over `slice`, and all `refs`/`packed_lens`
+   traffic.
+** Pre-seeded `remap[0] = (generation, 0)` in `BatchV2Scratch::prepare` to
+   remove the `if sym == 0` branch on every label name and value.
+** Writes `symbols` into `buf` sized to exact `symbols_bytes + series_buf.len()`,
+   followed by one `buf.extend_from_slice(&scratch.series_buf)`.
+* *Single-pass stack-framed `SeriesBatch::encode_v1_into` (`src/batch.rs`):*
+** Float series fitting in a 512-byte stack frame are encoded in a single
+   pass over `labels` (no 2-pass `label_cache` or `series_len` pre-sum),
+   backfilling the `TimeSeries` header backwards and copying to `buf` in one
+   `extend_from_slice` (replacing ~25–40 per-label `Vec` capacity checks).
+** Empty/long labels, wide series, and native histograms fall back to
+   `#[cold] encode_v1_series_general`.
+* *Cached timestamp varint (`CachedTs`, shared by v1 and v2):*
+** Caches the wire-encoded `[TAG2_VARINT, varint(timestamp)]` bytes for the
+   last seen timestamp so scrapes sharing `default_timestamp_ms` replace a
+   6-iteration shift loop per series with a fixed slice copy.
+* Covered by `encode_v1_and_v2_edge_cases_match_owned_encoders` (empty series,
+  empty/200-byte labels, 40-label wide series, `ts = 0`, `ts = -1`, `val = 0.0`)
+  in addition to full-corpus and sub-range byte-parity tests.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`; note: host
+was under light concurrent use during this run, so minor outlier counts are
+higher than baseline):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #4 | Cumulative vs `round8-base`
+
+| `batch/parse_1000_series`
+| `62.70 µs` (`1.020 GiB/s`)
+| *`44.38 µs` (`1.441 GiB/s`)*
+| *`−29.7% (1.41×)`*
+
+| `batch/parse_10000_series`
+| `660.97 µs` (`1,019.5 MiB/s`)
+| *`475.50 µs` (`1.384 GiB/s`)*
+| *`−28.3% (1.39×)`*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `161.40 µs` (`225.5 MiB/s`)
+| `161.07 µs` (`225.9 MiB/s`)
+| `+0.3%` (p = 0.15, noise)
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs` (`27.02 Melem/s`)
+| *`47.89 µs` (`41.85 Melem/s`)*
+| *`−36.2% (1.55×)`*
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs` (`16.17 Melem/s`)
+| *`99.74 µs` (`20.09 Melem/s`)*
+| *`−21.0% (1.24×)`*
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs` (`13.10 Melem/s`)
+| *`115.19 µs` (`17.36 Melem/s`)*
+| *`−25.4% (1.33×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.2 MiB/s`)
+| *`541.30 µs` (`412.5 MiB/s`)*
+| *`−6.3%`*
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
@@ -334,5 +424,6 @@ File: `src/parser.rs`.
   `basic_auth_matches_reqwest_encoding`,
   `training_protobuf_body_parses_and_encodes_v2`,
   `compress_snappy_reuses_scratch_and_matches_compress_vec`,
-  `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`, and
-  `scan_and_parse_value_bit_identical_to_std_parse`.
+  `prefix_fast_path_handles_tail_labels_trailing_commas_and_errors`,
+  `scan_and_parse_value_bit_identical_to_std_parse`, and
+  `encode_v1_and_v2_edge_cases_match_owned_encoders`.

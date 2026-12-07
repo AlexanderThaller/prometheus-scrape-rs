@@ -444,7 +444,7 @@ fn try_parse_prev_batch_label(
     prev_unescaped: bool,
 ) -> Result<Option<(usize, bool, usize)>, ParseError> {
     let bytes = ctx.body.as_bytes();
-    let pname = ctx.batch.arena.get(prev_ref.name).as_bytes();
+    let pname = ctx.batch.arena.get_bytes(prev_ref.name);
     if end - i <= pname.len() + 1
         || &bytes[i..i + pname.len()] != pname
         || bytes[i + pname.len()] != b'='
@@ -455,7 +455,7 @@ fn try_parse_prev_batch_label(
     let quote_pos = i + pname.len() + 1;
     let content_start = quote_pos + 1;
     if prev_unescaped {
-        let pval = ctx.batch.arena.get(prev_ref.value).as_bytes();
+        let pval = ctx.batch.arena.get_bytes(prev_ref.value);
         if end - content_start > pval.len()
             && &bytes[content_start..content_start + pval.len()] == pval
             && bytes[content_start + pval.len()] == b'"'

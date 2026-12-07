@@ -45,17 +45,20 @@ const TAG4_LEN: u8 = 0x22;
 /// Contiguous UTF-8 string arena indexed by `u32` symbol IDs.
 ///
 /// Symbol `0` is always the empty string `""` (matching remote-write 2.0).
+/// Stores dense 4-byte start `offsets` (plus one trailing sentinel equal to
+/// `bytes.len()`) so symbol `i` occupies `offsets[i]..offsets[i + 1]` — half
+/// the index footprint of `(offset, len)` pairs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StringArena {
     bytes: String,
-    spans: Vec<(u32, u32)>,
+    offsets: Vec<u32>,
 }
 
 impl Default for StringArena {
     fn default() -> Self {
         Self {
             bytes: String::new(),
-            spans: vec![(0, 0)],
+            offsets: vec![0, 0],
         }
     }
 }
@@ -64,42 +67,56 @@ impl StringArena {
     /// Pre-size the arena for an expected number of unique strings and bytes.
     #[must_use]
     pub fn with_capacity(bytes_cap: usize, spans_cap: usize) -> Self {
-        let mut spans = Vec::with_capacity(spans_cap.max(1));
-        spans.push((0, 0));
+        let mut offsets = Vec::with_capacity(spans_cap.max(1) + 1);
+        offsets.push(0);
+        offsets.push(0);
         Self {
             bytes: String::with_capacity(bytes_cap),
-            spans,
+            offsets,
         }
     }
 
     /// Reset to only symbol `0` (`""`), keeping allocated capacity.
     pub fn clear(&mut self) {
         self.bytes.clear();
-        self.spans.clear();
-        self.spans.push((0, 0));
+        self.offsets.clear();
+        self.offsets.push(0);
+        self.offsets.push(0);
     }
 
     /// Number of symbols currently in the arena (including symbol `0` = `""`).
     #[must_use]
     #[inline]
     pub fn len(&self) -> usize {
-        self.spans.len()
+        self.offsets.len() - 1
     }
 
-    /// Always `false` because symbol `0` (`""`) is always present.
+    /// Always `true` when only symbol `0` (`""`) is present.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.spans.len() <= 1
+        self.offsets.len() <= 2
+    }
+
+    /// Resolve a symbol ID to its raw UTF-8 byte slice without `str`
+    /// char-boundary checks.
+    #[must_use]
+    #[inline]
+    pub fn get_bytes(&self, sym: u32) -> &[u8] {
+        let idx = sym as usize;
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.bytes.as_bytes()[start..end]
     }
 
     /// Resolve a symbol ID to its UTF-8 string slice.
     #[must_use]
     #[inline]
     pub fn get(&self, sym: u32) -> &str {
-        let (offset, len) = self.spans[sym as usize];
-        let start = offset as usize;
-        &self.bytes[start..start + len as usize]
+        let idx = sym as usize;
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.bytes[start..end]
     }
 
     /// Append a new non-empty string unconditionally and return its symbol ID.
@@ -107,11 +124,10 @@ impl StringArena {
     /// [`StringInterner`]).
     #[inline]
     fn push_raw(&mut self, text: &str) -> u32 {
-        let offset = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
-        let len = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        let sym = u32::try_from(self.offsets.len() - 1).unwrap_or(0);
         self.bytes.push_str(text);
-        let sym = u32::try_from(self.spans.len()).unwrap_or(0);
-        self.spans.push((offset, len));
+        let end = u32::try_from(self.bytes.len()).unwrap_or(u32::MAX);
+        self.offsets.push(end);
         sym
     }
 }
@@ -159,6 +175,11 @@ impl StringInterner {
         }
     }
 
+    #[cold]
+    fn init_cold(&mut self) {
+        self.clear();
+    }
+
     /// Intern `text` into `arena`, returning its `u32` symbol ID (`0` for
     /// `""`).
     #[inline]
@@ -167,9 +188,10 @@ impl StringInterner {
             return 0;
         }
         if self.slots.is_empty() {
-            self.clear();
+            self.init_cold();
         }
-        let hash = crate::hash::hash_bytes(text.as_bytes());
+        let text_bytes = text.as_bytes();
+        let hash = crate::hash::hash_bytes(text_bytes);
         let tag = (hash >> 48) as u16;
         let mask = self.slots.len() - 1;
         #[expect(
@@ -194,7 +216,7 @@ impl StringInterner {
                 self.len += 1;
                 return sym;
             }
-            if slot.tag == tag && arena.get(slot.sym) == text {
+            if slot.tag == tag && arena.get_bytes(slot.sym) == text_bytes {
                 return slot.sym;
             }
             idx = (idx + 1) & mask;
@@ -211,7 +233,8 @@ impl StringInterner {
         if self.slots.is_empty() || self.len == 0 {
             return None;
         }
-        let hash = crate::hash::hash_bytes(text.as_bytes());
+        let text_bytes = text.as_bytes();
+        let hash = crate::hash::hash_bytes(text_bytes);
         let tag = (hash >> 48) as u16;
         let mask = self.slots.len() - 1;
         #[expect(
@@ -225,7 +248,7 @@ impl StringInterner {
             if slot.generation != generation {
                 return None;
             }
-            if slot.tag == tag && arena.get(slot.sym) == text {
+            if slot.tag == tag && arena.get_bytes(slot.sym) == text_bytes {
                 return Some(slot.sym);
             }
             idx = (idx + 1) & mask;
@@ -240,8 +263,7 @@ impl StringInterner {
         let mask = new_cap - 1;
         for sym_idx in 1..arena.len() {
             let sym = u32::try_from(sym_idx).unwrap_or(0);
-            let text = arena.get(sym);
-            let hash = crate::hash::hash_bytes(text.as_bytes());
+            let hash = crate::hash::hash_bytes(arena.get_bytes(sym));
             let tag = (hash >> 48) as u16;
             #[expect(
                 clippy::cast_possible_truncation,
@@ -445,7 +467,7 @@ impl SeriesBatch {
         let arena = &self.arena;
         scratch
             .unique_names
-            .sort_unstable_by(|a, b| arena.get(*a).cmp(arena.get(*b)));
+            .sort_unstable_by(|a, b| arena.get_bytes(*a).cmp(arena.get_bytes(*b)));
         for (idx, &sym) in scratch.unique_names.iter().enumerate() {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -487,7 +509,7 @@ impl SeriesBatch {
     /// Sort a slice of [`LabelRef`]s by label name, using `self.arena`.
     #[inline]
     pub fn sort_label_refs(arena: &StringArena, labels: &mut [LabelRef]) {
-        labels.sort_unstable_by(|a, b| arena.get(a.name).cmp(arena.get(b.name)));
+        labels.sort_unstable_by(|a, b| arena.get_bytes(a.name).cmp(arena.get_bytes(b.name)));
     }
 
     /// Remove all native-histogram series from the batch in place, matching
@@ -637,70 +659,40 @@ impl SeriesBatch {
         if buf.capacity() == 0 && !slice.is_empty() {
             buf.reserve(slice.len().saturating_mul(160));
         }
-        let mut label_cache: [(&str, &str, usize); 16] = [("", "", 0); 16];
+        let mut frame = [0u8; 512];
+        let mut cached_ts = CachedTs::default();
         for entry in slice {
             let labels = self.entry_labels(entry);
-            let value_len = match self.entry_histogram(entry) {
-                Some(hist) => hist.wire_len(entry.sample.timestamp),
-                None => entry.sample.wire_len(),
-            };
-            let mut series_len = 1 + varint_len(value_len as u64) + value_len;
-            if labels.len() <= label_cache.len() {
-                for (slot, label) in label_cache.iter_mut().zip(labels) {
-                    let name = self.arena.get(label.name);
-                    let value = self.arena.get(label.value);
-                    let len = v1_label_len(name, value);
-                    *slot = (name, value, len);
-                    series_len += 2
-                        + usize::from(len >= 0x80)
-                        + len
-                        + if len >= 0x4000 {
-                            varint_len(len as u64) - 2
-                        } else {
-                            0
-                        };
-                }
-                buf.reserve(1 + varint_len(series_len as u64) + series_len);
-                buf.push(TAG1_LEN);
-                put_varint(series_len as u64, buf);
-                for &(name, value, len) in &label_cache[..labels.len()] {
-                    put_v1_label(name, value, len, buf);
-                }
-            } else {
-                for label in labels {
-                    let len = v1_label_len(self.arena.get(label.name), self.arena.get(label.value));
-                    series_len += 1 + varint_len(len as u64) + len;
-                }
-                buf.reserve(1 + varint_len(series_len as u64) + series_len);
-                buf.push(TAG1_LEN);
-                put_varint(series_len as u64, buf);
-                for label in labels {
-                    let name = self.arena.get(label.name);
-                    let value = self.arena.get(label.value);
-                    let len = v1_label_len(name, value);
-                    put_v1_label(name, value, len, buf);
-                }
+            if entry.histogram_idx != 0
+                || !try_encode_v1_float_framed(
+                    &self.arena,
+                    labels,
+                    &entry.sample,
+                    &mut cached_ts,
+                    &mut frame,
+                    buf,
+                )
+            {
+                encode_v1_series_general(
+                    &self.arena,
+                    labels,
+                    &entry.sample,
+                    self.entry_histogram(entry),
+                    buf,
+                );
             }
-            put_entry_value(
-                &entry.sample,
-                self.entry_histogram(entry),
-                TAG2_LEN,
-                TAG4_LEN,
-                value_len,
-                buf,
-            );
         }
     }
 
     /// Encode `self.series[range]` in remote-write 2.0
     /// (`io.prometheus.write.v2.Request`) format into `buf`.
     ///
-    /// Because strings are already deduplicated to `u32` symbol IDs in
-    /// `self.arena`, pass 1 maps each referenced symbol via a direct
-    /// generation-counted `remap[sym]` array lookup — **zero hashing, zero
-    /// hash-table probing, and zero string comparisons** — while emitting only
-    /// symbols referenced by `range` in exact first-appearance order
-    /// (byte-identical to [`crate::remote_write::encode_v2_into`]).
+    /// Single-pass over `self.series[range]`: maps each referenced symbol via a
+    /// direct generation-counted `remap[sym]` lookup (**zero hashing, zero
+    /// string comparisons**) while encoding each `TimeSeriesV2` straight into
+    /// `scratch.series_buf`, then writes the deduplicated `symbols` table into
+    /// `buf` followed by a single `extend_from_slice(&scratch.series_buf)`.
+    /// Byte-identical to [`crate::remote_write::encode_v2_into`].
     pub fn encode_v2_into(
         &self,
         range: Range<usize>,
@@ -711,59 +703,42 @@ impl SeriesBatch {
         scratch.prepare(self.arena.len(), slice.len());
         scratch.symbol_ids.push(0);
 
-        // Pass 1: remap batch symbol IDs to chunk-local wire symbol IDs via
-        // direct array indexing (no hashing, no string compares, no arena
-        // reads) and accumulate per-series packed ref lengths.
         let generation = scratch.generation;
-        let mut total_series_bytes = 0usize;
+        let mut frame = [0u8; 384];
+        let mut cached_ts = CachedTs::default();
         for entry in slice {
-            let mut packed = 0usize;
-            for label in self.entry_labels(entry) {
-                let n = remap_sym(
-                    label.name,
+            let labels = self.entry_labels(entry);
+            if entry.histogram_idx == 0 && labels.len() <= 32 {
+                encode_v2_float_framed(
+                    labels,
+                    &entry.sample,
                     &mut scratch.remap,
                     generation,
                     &mut scratch.symbol_ids,
+                    &mut cached_ts,
+                    &mut frame,
+                    &mut scratch.series_buf,
                 );
-                let v = remap_sym(
-                    label.value,
-                    &mut scratch.remap,
-                    generation,
-                    &mut scratch.symbol_ids,
-                );
-                scratch.refs.push(n);
-                scratch.refs.push(v);
-                packed += varint_len_u32(n) + varint_len_u32(v);
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "packed length of one series' refs is far below 4 GiB"
-            )]
-            scratch.packed_lens.push(packed as u32);
-            total_series_bytes += packed + 28;
-        }
-
-        write_v2_symbols(&self.arena, &scratch.symbol_ids, total_series_bytes, buf);
-
-        let mut frame = [0u8; 256];
-        let max_sym = u32::try_from(scratch.symbol_ids.len()).unwrap_or(u32::MAX);
-        let mut offset = 0usize;
-        for (entry, &packed) in slice.iter().zip(&scratch.packed_lens) {
-            let count = entry.label_len as usize * 2;
-            let refs = &scratch.refs[offset..offset + count];
-            offset += count;
-            if entry.histogram_idx == 0 && packed <= 200 {
-                write_v2_float_framed(&entry.sample, refs, packed, max_sym, &mut frame, buf);
             } else {
-                write_v2_general(
+                encode_v2_general_entry(
+                    labels,
                     &entry.sample,
                     self.entry_histogram(entry),
-                    refs,
-                    packed,
-                    buf,
+                    &mut scratch.remap,
+                    generation,
+                    &mut scratch.symbol_ids,
+                    &mut scratch.series_buf,
                 );
             }
         }
+
+        write_v2_symbols(
+            &self.arena,
+            &scratch.symbol_ids,
+            scratch.series_buf.len(),
+            buf,
+        );
+        buf.extend_from_slice(&scratch.series_buf);
     }
 }
 
@@ -774,24 +749,68 @@ pub struct BatchV2Scratch {
     remap: Vec<(u16, u32)>,
     generation: u16,
     symbol_ids: Vec<u32>,
-    refs: Vec<u32>,
-    packed_lens: Vec<u32>,
+    /// Encoded `repeated TimeSeriesV2` bytes built in pass 1 and copied into
+    /// `buf` immediately after the `symbols` table.
+    series_buf: Vec<u8>,
 }
 
 impl BatchV2Scratch {
     fn prepare(&mut self, arena_syms: usize, series_len: usize) {
         self.symbol_ids.clear();
-        self.refs.clear();
-        self.packed_lens.clear();
-        self.packed_lens.reserve(series_len);
+        self.series_buf.clear();
+        let est = series_len.saturating_mul(36);
+        if self.series_buf.capacity() < est {
+            self.series_buf.reserve(est - self.series_buf.len());
+        }
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.remap.fill((0, 0));
             self.generation = 1;
         }
-        if self.remap.len() < arena_syms {
-            self.remap.resize(arena_syms, (0, 0));
+        let needed = arena_syms.max(1);
+        if self.remap.len() < needed {
+            self.remap.resize(needed, (0, 0));
         }
+        // Pre-seed symbol `0` (`""`) so `remap_sym` needs no `sym == 0` branch.
+        self.remap[0] = (self.generation, 0);
+    }
+}
+
+/// Single-entry cache of the wire-encoded `[TAG2_VARINT, varint(timestamp)]`
+/// bytes for `Sample.timestamp`. Almost every series in a scrape shares
+/// `default_timestamp_ms`, so this replaces a 6-iteration bit-shift loop per
+/// series with a fixed slice copy.
+#[derive(Default)]
+struct CachedTs {
+    ts: i64,
+    bytes: [u8; 11],
+    len: usize,
+}
+
+impl CachedTs {
+    #[inline]
+    fn encoded(&mut self, ts: i64) -> &[u8] {
+        if ts != self.ts {
+            self.update(ts);
+        }
+        &self.bytes[..self.len]
+    }
+
+    #[cold]
+    fn update(&mut self, ts: i64) {
+        self.ts = ts;
+        if ts == 0 {
+            self.len = 0;
+            return;
+        }
+        self.bytes[0] = TAG2_VARINT;
+        let mut pos = 1usize;
+        write_varint_u64(
+            u64::from_le_bytes(ts.to_le_bytes()),
+            &mut self.bytes,
+            &mut pos,
+        );
+        self.len = pos;
     }
 }
 
@@ -819,9 +838,6 @@ fn remap_sym(
     generation: u16,
     symbol_ids: &mut Vec<u32>,
 ) -> u32 {
-    if sym == 0 {
-        return 0;
-    }
     let slot = &mut remap[sym as usize];
     if slot.0 == generation {
         return slot.1;
@@ -832,28 +848,123 @@ fn remap_sym(
     wire
 }
 
+/// Fast single-pass RW1.0 encoding of a float series into a 512-byte stack
+/// frame, prepending the `TimeSeries` header backwards once all labels and the
+/// sample are written. Returns `false` if any label is empty/long or the
+/// encoded series exceeds the stack frame.
 #[inline]
-fn varint_len_u32(value: u32) -> usize {
-    if value < 0x4000 {
-        1 + usize::from(value >= 0x80)
-    } else {
-        varint_len(u64::from(value))
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "lengths are bounds-checked (< 0x80 / < 0x4000) before casting"
+)]
+fn try_encode_v1_float_framed(
+    arena: &StringArena,
+    labels: &[LabelRef],
+    sample: &Sample,
+    cached_ts: &mut CachedTs,
+    frame: &mut [u8; 512],
+    buf: &mut Vec<u8>,
+) -> bool {
+    const HDR_OFFSET: usize = 8;
+    let mut pos = HDR_OFFSET;
+    for label in labels {
+        let name = arena.get_bytes(label.name);
+        let value = arena.get_bytes(label.value);
+        let nlen = name.len();
+        let vlen = value.len();
+        let lbl_len = nlen + vlen + 4;
+        if nlen == 0 || vlen == 0 || lbl_len >= 0x80 || pos + 2 + lbl_len > 480 {
+            return false;
+        }
+        frame[pos] = TAG1_LEN;
+        frame[pos + 1] = lbl_len as u8;
+        frame[pos + 2] = TAG1_LEN;
+        frame[pos + 3] = nlen as u8;
+        pos += 4;
+        frame[pos..pos + nlen].copy_from_slice(name);
+        pos += nlen;
+        frame[pos] = TAG2_LEN;
+        frame[pos + 1] = vlen as u8;
+        pos += 2;
+        frame[pos..pos + vlen].copy_from_slice(value);
+        pos += vlen;
     }
+
+    let ts_bytes = cached_ts.encoded(sample.timestamp);
+    let has_value = sample.value != 0.0;
+    let value_len = if has_value { 9 } else { 0 } + ts_bytes.len();
+    frame[pos] = TAG2_LEN;
+    frame[pos + 1] = value_len as u8;
+    pos += 2;
+    if has_value {
+        frame[pos] = TAG1_DOUBLE;
+        frame[pos + 1..pos + 9].copy_from_slice(&sample.value.to_le_bytes());
+        pos += 9;
+    }
+    if !ts_bytes.is_empty() {
+        frame[pos..pos + ts_bytes.len()].copy_from_slice(ts_bytes);
+        pos += ts_bytes.len();
+    }
+
+    let series_len = pos - HDR_OFFSET;
+    let hdr_start = if series_len < 0x80 {
+        let s = HDR_OFFSET - 2;
+        frame[s] = TAG1_LEN;
+        frame[s + 1] = series_len as u8;
+        s
+    } else {
+        let s = HDR_OFFSET - 3;
+        frame[s] = TAG1_LEN;
+        frame[s + 1] = (series_len & 0x7f) as u8 | 0x80;
+        frame[s + 2] = (series_len >> 7) as u8;
+        s
+    };
+    buf.extend_from_slice(&frame[hdr_start..pos]);
+    true
+}
+
+#[cold]
+fn encode_v1_series_general(
+    arena: &StringArena,
+    labels: &[LabelRef],
+    sample: &Sample,
+    histogram: Option<&Histogram>,
+    buf: &mut Vec<u8>,
+) {
+    let value_len = match histogram {
+        Some(hist) => hist.wire_len(sample.timestamp),
+        None => sample.wire_len(),
+    };
+    let mut series_len = 1 + varint_len(value_len as u64) + value_len;
+    for label in labels {
+        let len = v1_label_len(arena.get_bytes(label.name), arena.get_bytes(label.value));
+        series_len += 1 + varint_len(len as u64) + len;
+    }
+    buf.reserve(1 + varint_len(series_len as u64) + series_len);
+    buf.push(TAG1_LEN);
+    put_varint(series_len as u64, buf);
+    for label in labels {
+        let name = arena.get_bytes(label.name);
+        let value = arena.get_bytes(label.value);
+        let len = v1_label_len(name, value);
+        put_v1_label(name, value, len, buf);
+    }
+    put_entry_value(sample, histogram, TAG2_LEN, TAG4_LEN, value_len, buf);
 }
 
 #[inline]
-fn v1_label_len(name: &str, value: &str) -> usize {
+fn v1_label_len(name: &[u8], value: &[u8]) -> usize {
     let nlen = name.len();
     let vlen = value.len();
     if nlen > 0 && nlen < 0x80 && vlen > 0 && vlen < 0x80 {
         nlen + vlen + 4
     } else {
-        string_field_len(name) + string_field_len(value)
+        bytes_field_len(name) + bytes_field_len(value)
     }
 }
 
 #[inline]
-fn string_field_len(value: &str) -> usize {
+fn bytes_field_len(value: &[u8]) -> usize {
     if value.is_empty() {
         0
     } else {
@@ -866,7 +977,7 @@ fn string_field_len(value: &str) -> usize {
     clippy::cast_possible_truncation,
     reason = "fast path checks len < 0x80 before cast"
 )]
-fn put_string_field(tag: u8, value: &str, buf: &mut Vec<u8>) {
+fn put_bytes_field(tag: u8, value: &[u8], buf: &mut Vec<u8>) {
     let len = value.len();
     if len == 0 {
         return;
@@ -877,7 +988,7 @@ fn put_string_field(tag: u8, value: &str, buf: &mut Vec<u8>) {
         buf.push(tag);
         put_varint(len as u64, buf);
     }
-    buf.extend_from_slice(value.as_bytes());
+    buf.extend_from_slice(value);
 }
 
 #[inline]
@@ -885,19 +996,19 @@ fn put_string_field(tag: u8, value: &str, buf: &mut Vec<u8>) {
     clippy::cast_possible_truncation,
     reason = "fast path checks lengths < 0x80 before cast"
 )]
-fn put_v1_label(name: &str, value: &str, len: usize, buf: &mut Vec<u8>) {
+fn put_v1_label(name: &[u8], value: &[u8], len: usize, buf: &mut Vec<u8>) {
     let nlen = name.len();
     let vlen = value.len();
     if len < 0x80 && nlen > 0 && nlen < 0x80 && vlen > 0 && vlen < 0x80 {
         buf.extend_from_slice(&[TAG1_LEN, len as u8, TAG1_LEN, nlen as u8]);
-        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(name);
         buf.extend_from_slice(&[TAG2_LEN, vlen as u8]);
-        buf.extend_from_slice(value.as_bytes());
+        buf.extend_from_slice(value);
     } else {
         buf.push(TAG1_LEN);
         put_varint(len as u64, buf);
-        put_string_field(TAG1_LEN, name, buf);
-        put_string_field(TAG2_LEN, value, buf);
+        put_bytes_field(TAG1_LEN, name, buf);
+        put_bytes_field(TAG2_LEN, value, buf);
     }
 }
 
@@ -945,21 +1056,21 @@ fn put_entry_value(
 fn write_v2_symbols(
     arena: &StringArena,
     symbol_ids: &[u32],
-    total_series_bytes: usize,
+    exact_series_bytes: usize,
     buf: &mut Vec<u8>,
 ) {
-    if buf.capacity().saturating_sub(buf.len()) < symbol_ids.len() * 24 + total_series_bytes {
+    if buf.capacity().saturating_sub(buf.len()) < symbol_ids.len() * 24 + exact_series_bytes {
         let symbols_bytes: usize = symbol_ids
             .iter()
             .map(|&sym| {
-                let len = arena.get(sym).len();
+                let len = arena.get_bytes(sym).len();
                 1 + varint_len(len as u64) + len
             })
             .sum();
-        buf.reserve(symbols_bytes + total_series_bytes);
+        buf.reserve(symbols_bytes + exact_series_bytes);
     }
     for &sym in symbol_ids {
-        let symbol = arena.get(sym);
+        let symbol = arena.get_bytes(sym);
         let len = symbol.len();
         if len < 0x80 {
             #[expect(
@@ -971,89 +1082,133 @@ fn write_v2_symbols(
             buf.push(0x22);
             put_varint(len as u64, buf);
         }
-        buf.extend_from_slice(symbol.as_bytes());
+        buf.extend_from_slice(symbol);
     }
 }
 
+/// Single-pass RW2.0 float series encoder: remaps `labels` directly into
+/// varint bytes in `frame[REFS_OFFSET..]`, appends the `Sample` using
+/// `cached_ts`, backfills the `labels_refs` and `TimeSeriesV2` headers
+/// backwards before `REFS_OFFSET`, and copies the finished message into
+/// `series_buf` in one `extend_from_slice`.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "varint byte masks and max_sym bounds guarantee values fit in u8"
+    clippy::too_many_arguments,
+    reason = "varint masks/bounds guarantee u8 fit; internal hot-path helper sharing scratch state"
 )]
-fn write_v2_float_framed(
+fn encode_v2_float_framed(
+    labels: &[LabelRef],
     sample: &Sample,
-    refs: &[u32],
-    packed: u32,
-    max_sym: u32,
-    frame: &mut [u8; 256],
-    buf: &mut Vec<u8>,
+    remap: &mut [(u16, u32)],
+    generation: u16,
+    symbol_ids: &mut Vec<u32>,
+    cached_ts: &mut CachedTs,
+    frame: &mut [u8; 384],
+    series_buf: &mut Vec<u8>,
 ) {
-    let value_len = sample.wire_len();
-    let mut series_len = 1 + varint_len(value_len as u64) + value_len;
-    if !refs.is_empty() {
-        series_len += 1 + varint_len_u32(packed) + packed as usize;
-    }
-    let mut pos = 0usize;
-    frame[pos] = 0x2a;
-    pos += 1;
-    write_varint_u64(series_len as u64, frame, &mut pos);
-    if !refs.is_empty() {
-        frame[pos] = 0x0a;
-        pos += 1;
-        write_varint_u32(packed, frame, &mut pos);
-        if max_sym <= 0x80 {
-            for (&reference, dst) in refs.iter().zip(&mut frame[pos..pos + refs.len()]) {
-                *dst = reference as u8;
-            }
-            pos += refs.len();
-        } else if max_sym <= 0x4000 {
-            for &reference in refs {
-                let hi = (reference >> 7) as u8;
-                let is_two = usize::from(hi != 0);
-                let lo = (reference & 0x7f) as u8 | ((is_two as u8) << 7);
-                frame[pos] = lo;
-                frame[pos + 1] = hi;
-                pos += 1 + is_two;
-            }
-        } else {
-            for &reference in refs {
-                write_varint_u32(reference, frame, &mut pos);
-            }
+    const REFS_OFFSET: usize = 16;
+    let mut pos = REFS_OFFSET;
+    let max_possible_sym = symbol_ids.len() + labels.len() * 2;
+    if max_possible_sym <= 0x80 {
+        for label in labels {
+            let n = remap_sym(label.name, remap, generation, symbol_ids);
+            let v = remap_sym(label.value, remap, generation, symbol_ids);
+            frame[pos] = n as u8;
+            frame[pos + 1] = v as u8;
+            pos += 2;
+        }
+    } else if max_possible_sym <= 0x4000 {
+        for label in labels {
+            let n = remap_sym(label.name, remap, generation, symbol_ids);
+            let hi = (n >> 7) as u8;
+            let is_two = usize::from(hi != 0);
+            frame[pos] = (n & 0x7f) as u8 | ((is_two as u8) << 7);
+            frame[pos + 1] = hi;
+            pos += 1 + is_two;
+
+            let v = remap_sym(label.value, remap, generation, symbol_ids);
+            let hi = (v >> 7) as u8;
+            let is_two = usize::from(hi != 0);
+            frame[pos] = (v & 0x7f) as u8 | ((is_two as u8) << 7);
+            frame[pos + 1] = hi;
+            pos += 1 + is_two;
+        }
+    } else {
+        for label in labels {
+            let n = remap_sym(label.name, remap, generation, symbol_ids);
+            write_varint_u32(n, frame, &mut pos);
+            let v = remap_sym(label.value, remap, generation, symbol_ids);
+            write_varint_u32(v, frame, &mut pos);
         }
     }
+
+    let packed = pos - REFS_OFFSET;
+    let ts_bytes = cached_ts.encoded(sample.timestamp);
+    let has_value = sample.value != 0.0;
+    let value_len = if has_value { 9 } else { 0 } + ts_bytes.len();
     frame[pos] = 0x12;
-    pos += 1;
-    frame[pos] = value_len as u8;
-    pos += 1;
-    if sample.value != 0.0 {
+    frame[pos + 1] = value_len as u8;
+    pos += 2;
+    if has_value {
         frame[pos] = TAG1_DOUBLE;
-        pos += 1;
-        frame[pos..pos + 8].copy_from_slice(&sample.value.to_le_bytes());
-        pos += 8;
+        frame[pos + 1..pos + 9].copy_from_slice(&sample.value.to_le_bytes());
+        pos += 9;
     }
-    if sample.timestamp != 0 {
-        frame[pos] = TAG2_VARINT;
-        pos += 1;
-        write_varint_u64(
-            u64::from_le_bytes(sample.timestamp.to_le_bytes()),
-            frame,
-            &mut pos,
-        );
+    if !ts_bytes.is_empty() {
+        frame[pos..pos + ts_bytes.len()].copy_from_slice(ts_bytes);
+        pos += ts_bytes.len();
     }
-    buf.extend_from_slice(&frame[..pos]);
+
+    let mut hdr_start = REFS_OFFSET;
+    if packed > 0 {
+        if packed < 0x80 {
+            hdr_start -= 2;
+            frame[hdr_start] = 0x0a;
+            frame[hdr_start + 1] = packed as u8;
+        } else {
+            hdr_start -= 3;
+            frame[hdr_start] = 0x0a;
+            frame[hdr_start + 1] = (packed & 0x7f) as u8 | 0x80;
+            frame[hdr_start + 2] = (packed >> 7) as u8;
+        }
+    }
+    let series_len = pos - hdr_start;
+    if series_len < 0x80 {
+        hdr_start -= 2;
+        frame[hdr_start] = 0x2a;
+        frame[hdr_start + 1] = series_len as u8;
+    } else {
+        hdr_start -= 3;
+        frame[hdr_start] = 0x2a;
+        frame[hdr_start + 1] = (series_len & 0x7f) as u8 | 0x80;
+        frame[hdr_start + 2] = (series_len >> 7) as u8;
+    }
+    series_buf.extend_from_slice(&frame[hdr_start..pos]);
 }
 
 #[cold]
-fn write_v2_general(
+fn encode_v2_general_entry(
+    labels: &[LabelRef],
     sample: &Sample,
     histogram: Option<&Histogram>,
-    refs: &[u32],
-    packed: u32,
+    remap: &mut [(u16, u32)],
+    generation: u16,
+    symbol_ids: &mut Vec<u32>,
     buf: &mut Vec<u8>,
 ) {
+    let mut refs = Vec::with_capacity(labels.len() * 2);
+    let mut packed = 0usize;
+    for label in labels {
+        let n = remap_sym(label.name, remap, generation, symbol_ids);
+        let v = remap_sym(label.value, remap, generation, symbol_ids);
+        refs.push(n);
+        refs.push(v);
+        packed += varint_len(u64::from(n)) + varint_len(u64::from(v));
+    }
     let mut series_len = 0usize;
     if !refs.is_empty() {
-        series_len += 1 + varint_len(u64::from(packed)) + packed as usize;
+        series_len += 1 + varint_len(packed as u64) + packed;
     }
     let value_len = match histogram {
         Some(hist) => hist.wire_len(sample.timestamp),
@@ -1064,8 +1219,8 @@ fn write_v2_general(
     put_varint(series_len as u64, buf);
     if !refs.is_empty() {
         buf.push(0x0a);
-        put_varint_u32(packed, buf);
-        for &reference in refs {
+        put_varint(packed as u64, buf);
+        for reference in refs {
             put_varint_u32(reference, buf);
         }
     }
@@ -1220,5 +1375,66 @@ mod tests {
     #[test]
     fn label_ref_stays_8_bytes() {
         assert_eq!(std::mem::size_of::<LabelRef>(), 8);
+    }
+
+    #[test]
+    fn encode_v1_and_v2_edge_cases_match_owned_encoders() {
+        let mut wide_labels = vec![Label::new("__name__", "wide_metric")];
+        for i in 0..40 {
+            wide_labels.push(Label::new(format!("k{i:02}"), format!("v{i:02}")));
+        }
+        let series = vec![
+            TimeSeries::default(),
+            TimeSeries {
+                labels: vec![
+                    Label::new("__name__", "edge_metric"),
+                    Label::new("empty", ""),
+                    Label::new("long", "x".repeat(200)),
+                ],
+                sample: Sample {
+                    value: 0.0,
+                    timestamp: 0,
+                },
+                identity_hash: 0,
+                histogram: None,
+            },
+            TimeSeries {
+                labels: vec![
+                    Label::new("__name__", "edge_metric"),
+                    Label::new("job", "a"),
+                ],
+                sample: Sample {
+                    value: 1.5,
+                    timestamp: -1,
+                },
+                identity_hash: 0,
+                histogram: None,
+            },
+            TimeSeries {
+                labels: wide_labels,
+                sample: Sample {
+                    value: 42.0,
+                    timestamp: 1_700_000_000_000,
+                },
+                identity_hash: 0,
+                histogram: None,
+            },
+        ];
+        let batch = SeriesBatch::from_timeseries(&series);
+
+        let mut want_v1 = Vec::new();
+        WriteRequest {
+            timeseries: series.clone(),
+        }
+        .encode_into(&mut want_v1);
+        let mut got_v1 = Vec::new();
+        batch.encode_v1_into(0..batch.len(), &mut got_v1);
+        assert_eq!(got_v1, want_v1);
+
+        let mut want_v2 = Vec::new();
+        encode_v2_into(&series, &mut want_v2, &mut V2Scratch::default());
+        let mut got_v2 = Vec::new();
+        batch.encode_v2_into(0..batch.len(), &mut got_v2, &mut BatchV2Scratch::default());
+        assert_eq!(got_v2, want_v2);
     }
 }

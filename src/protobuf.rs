@@ -444,7 +444,7 @@ fn populate_base_labels_batch(
         let label_value = pair.value.as_deref().unwrap_or_default();
         if matched_prev && let Some(ref range) = prev_range {
             let prev_name_sym = batch.labels[range.start + idx + 1].name;
-            if batch.arena.get(prev_name_sym) == label_name {
+            if batch.arena.get_bytes(prev_name_sym) == label_name.as_bytes() {
                 let val_sym = interner.intern(&mut batch.arena, label_value);
                 out.push(LabelRef {
                     name: prev_name_sym,
@@ -501,8 +501,8 @@ fn push_batch_series(
     let identity_hash = if compute_identity_hash {
         let mut hasher = crate::hash::FxHasher::default();
         for label in labels {
-            hasher.write(batch.arena.get(label.name).as_bytes());
-            hasher.write(batch.arena.get(label.value).as_bytes());
+            hasher.write(batch.arena.get_bytes(label.name));
+            hasher.write(batch.arena.get_bytes(label.value));
         }
         hasher.write_u8(u8::from(histogram.is_some()));
         hasher.finish()
