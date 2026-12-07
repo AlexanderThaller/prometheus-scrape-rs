@@ -103,6 +103,9 @@ pub fn spawn_jobs(
         .collect()
 }
 
+const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
+    reqwest::header::HeaderName::from_static("x-prometheus-scrape-timeout-seconds");
+
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
@@ -111,25 +114,49 @@ async fn run_job(
     mut shutdown: watch::Receiver<bool>,
     track_staleness: bool,
 ) {
-    let client = match crate::auth::build_client(job.timeout(&global), &job.tls_config) {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
-            return;
-        }
-    };
     let credentials = match Credentials::resolve(
         job.basic_auth.as_ref(),
         job.authorization.as_ref(),
         job.bearer_token.as_deref(),
         job.bearer_token_file.as_deref(),
     ) {
-        Ok(credentials) => Arc::new(credentials),
+        Ok(credentials) => credentials,
         Err(err) => {
             warn!(job = job.job_name, %err, "cannot resolve credentials; job disabled");
             return;
         }
     };
+    let timeout = job.timeout(&global);
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
+        Ok(accept) => {
+            default_headers.insert(reqwest::header::ACCEPT, accept);
+        }
+        Err(err) => {
+            warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
+            return;
+        }
+    }
+    match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
+        Ok(timeout_header) => {
+            default_headers.insert(HEADER_SCRAPE_TIMEOUT, timeout_header);
+        }
+        Err(err) => {
+            warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
+            return;
+        }
+    }
+    if let Some(auth) = credentials.header_value() {
+        default_headers.insert(reqwest::header::AUTHORIZATION, auth.clone());
+    }
+    let client =
+        match crate::auth::build_client_with_headers(timeout, &job.tls_config, default_headers) {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
+                return;
+            }
+        };
 
     let (mut groups_rx, _sd_tasks) = crate::sd::watch(&job);
     // Running scrape loops keyed by target identity. On discovery change,
@@ -163,7 +190,6 @@ async fn run_job(
                 let handle = tokio::spawn(scrape_loop(
                     Arc::new(target),
                     client.clone(),
-                    Arc::clone(&credentials),
                     remote_write.clone(),
                     shutdown.clone(),
                     removed_rx,
@@ -215,6 +241,10 @@ const MAX_PREALLOCATED_BODY: u64 = 8 * 1024 * 1024;
 struct Target {
     url: String,
     params: Vec<(String, String)>,
+    /// Pre-parsed request URL with `params` already query-encoded so scrapes
+    /// skip per-request URL parsing and query serialization; `None` if `url`
+    /// is malformed (surfaced on scrape).
+    request_url: Option<reqwest::Url>,
     /// Sorted, `__`-prefixed labels stripped, includes `job` and `instance`.
     labels: Vec<Label>,
     /// Pre-merged, sorted `labels` + `external_labels` used for the synthetic
@@ -223,17 +253,12 @@ struct Target {
     /// Index in `report_labels` where `__name__` belongs to stay sorted.
     report_name_pos: usize,
     interval: Duration,
-    timeout: Duration,
-    /// Pre-formatted `X-Prometheus-Scrape-Timeout-Seconds` header value.
-    timeout_header: String,
     honor_labels: bool,
     honor_timestamps: bool,
     sample_limit: u64,
     /// Maximum decoded response body accepted from the target, in bytes.
     /// `0` disables the limit.
     body_size_limit: u64,
-    /// `Accept` header offering the job's `scrape_protocols`.
-    accept: String,
     /// Conversion settings for protobuf bodies (native histograms).
     protobuf: crate::protobuf::Options,
     /// Keep per-series state so vanished series get staleness markers.
@@ -268,7 +293,6 @@ fn build_targets(
     track_staleness: bool,
 ) -> Vec<Target> {
     let mut targets = Vec::new();
-    let accept = accept_header(&job.protocols(global));
     let protobuf = crate::protobuf::Options {
         honor_timestamps: job.honor_timestamps,
         native_histograms: job.native_histograms(global),
@@ -325,22 +349,28 @@ fn build_targets(
 
             let (report_labels, report_name_pos) =
                 build_report_labels(&labels, external_labels.as_ref());
-            let timeout = job.timeout(global);
+            let url = format!("{scheme}://{address}{path}");
+            let request_url = reqwest::Url::parse(&url).ok().map(|mut parsed| {
+                if !params.is_empty() {
+                    parsed
+                        .query_pairs_mut()
+                        .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+                }
+                parsed
+            });
 
             targets.push(Target {
-                url: format!("{scheme}://{address}{path}"),
+                url,
                 params,
+                request_url,
                 labels,
                 report_labels,
                 report_name_pos,
                 interval: job.interval(global),
-                timeout,
-                timeout_header: format!("{}", timeout.as_secs_f64()),
                 honor_labels: job.honor_labels,
                 honor_timestamps: job.honor_timestamps,
                 sample_limit: job.sample_limit,
                 body_size_limit: job.body_size_limit.as_bytes(),
-                accept: accept.clone(),
                 protobuf,
                 track_staleness,
                 metric_relabel_configs: job.metric_relabel_configs.clone(),
@@ -491,7 +521,6 @@ fn parse_body(
 async fn scrape_loop(
     target: Arc<Target>,
     client: reqwest::Client,
-    credentials: Arc<Credentials>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
@@ -543,7 +572,7 @@ async fn scrape_loop(
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &credentials, &mut scratch).await;
+        let outcome = scrape_once(&target, &client, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -907,12 +936,11 @@ struct ScrapeOutcome {
 async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
-    credentials: &Credentials,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, credentials).await;
+    let result = fetch(target, client).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -1014,23 +1042,17 @@ fn append_report_series(
     }
 }
 
-async fn fetch(
-    target: &Target,
-    client: &reqwest::Client,
-    credentials: &Credentials,
-) -> anyhow::Result<ScrapeBody> {
-    let mut builder = client
-        .get(&target.url)
-        .header(reqwest::header::ACCEPT, &target.accept)
-        .header(
-            "X-Prometheus-Scrape-Timeout-Seconds",
-            &target.timeout_header,
-        )
-        .timeout(target.timeout);
-    if !target.params.is_empty() {
-        builder = builder.query(&target.params);
-    }
-    let mut response = credentials.apply(builder).send().await?;
+async fn fetch(target: &Target, client: &reqwest::Client) -> anyhow::Result<ScrapeBody> {
+    let builder = if let Some(url) = &target.request_url {
+        client.get(url.clone())
+    } else {
+        let mut builder = client.get(&target.url);
+        if !target.params.is_empty() {
+            builder = builder.query(&target.params);
+        }
+        builder
+    };
+    let mut response = builder.send().await?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("server returned HTTP {status}");
@@ -1390,17 +1412,15 @@ mod tests {
         Target {
             url: "http://t:1/metrics".to_owned(),
             params: Vec::new(),
+            request_url: reqwest::Url::parse("http://t:1/metrics").ok(),
             labels,
             report_labels,
             report_name_pos,
             interval: Duration::from_secs(1),
-            timeout: Duration::from_secs(1),
-            timeout_header: "1".to_owned(),
             honor_labels: false,
             honor_timestamps: true,
             sample_limit: 0,
             body_size_limit: 0,
-            accept: accept_header(&[ScrapeProtocol::PrometheusText0_0_4]),
             protobuf: crate::protobuf::Options {
                 honor_timestamps: true,
                 native_histograms: true,
@@ -1625,6 +1645,10 @@ relabel_configs:
         assert_eq!(targets.len(), 1);
         let target = &targets[0];
         assert_eq!(target.url, "http://a:8080/custom");
+        assert_eq!(
+            target.request_url.as_ref().map(reqwest::Url::as_str),
+            Some("http://a:8080/custom?module=http_2xx")
+        );
         assert_eq!(
             target.params,
             vec![("module".to_owned(), "http_2xx".to_owned())]

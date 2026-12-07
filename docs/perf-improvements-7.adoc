@@ -1,0 +1,198 @@
+= Performance improvements, round 8
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the eighth optimization round (2026-12-07), built on
+top of round 7 (`85d97e7`, see `perf-improvements-6.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, zero new crate
+dependencies (leaving `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock`
+untouched), and byte-identical wire and parser outputs.
+
+== Baseline (`round8-base`, commit `85d97e7`)
+
+Measured on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`), `mimalloc`,
+Criterion baseline saved as `round8-base` at `85d97e7`:
+
+[cols="3,2,2",options="header"]
+|===
+| Benchmark | Time (median) | Throughput
+
+| `batch/parse_1000_series`
+| `62.70 µs`
+| `1.020 GiB/s`
+
+| `batch/parse_10000_series`
+| `660.97 µs`
+| `1,019.5 MiB/s`
+
+| `batch/protobuf_parse_mixed_metrics`
+| `161.40 µs`
+| `225.46 MiB/s`
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs`
+| `27.02 Melem/s`
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs`
+| `16.17 Melem/s`
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs`
+| `13.10 Melem/s`
+
+| `pipeline/owned_cilium_rw2_snappy`
+| `1.148 ms`
+| `194.42 MiB/s`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs`
+| `385.20 MiB/s`
+|===
+
+== Changes
+
+=== 1. PGO workload coverage (RW2.0 + protobuf) & pre-parsed HTTP URLs/headers/auth — *done, −3.2% deploy binary vs old PGO (−8.1% vs no-PGO)*
+
+Files: `src/pgo.rs`, `src/auth.rs`, `src/remote_write.rs`, `src/scrape.rs`.
+
+* *PGO training coverage (`src/pgo.rs`):*
+** `process_pgo_body` previously only trained `SeriesBatch::encode_v1_into`;
+   `encode_v2_into` and `protobuf::parse_batch_with_options` had zero profile
+   counts in production container builds, causing LLVM to treat them as cold.
+** `process_pgo_body` now exercises both `encode_v1_into` and
+   `encode_v2_into` on every corpus body, and `run_training_workload` adds a
+   synthetic protobuf exposition corpus (`training_protobuf_body` covering
+   counters, native histograms, classic histograms, and summaries) fed
+   through `protobuf::parse_batch_with_options` (both `native_histograms =
+   true` and `false`) and RW2.0 histogram encoding.
+** New checksum: `479b5f83139bfb83`. Covered by
+   `training_protobuf_body_parses_and_encodes_v2`.
+* *Pre-computed credentials & client default headers (`src/auth.rs`):*
+** `Credentials::resolve` validates and stores a single sensitive
+   `reqwest::header::HeaderValue` once at startup (including RFC 7617 Base64
+   encoding for HTTP Basic auth, verified byte-for-byte against
+   `reqwest::RequestBuilder::basic_auth` in
+   `basic_auth_matches_reqwest_encoding`), eliminating per-request Base64
+   encoding and header parsing.
+** Added `auth::build_client_with_headers` to attach static headers via
+   `reqwest::ClientBuilder::default_headers`.
+* *Pre-parsed URLs & static headers (`src/remote_write.rs`, `src/scrape.rs`):*
+** `Endpoint::new` parses `reqwest::Url` once at startup and attaches
+   `Content-Type`, `Content-Encoding`, `X-Prometheus-Remote-Write-Version`,
+   `Authorization`, and validated `extra_headers` as client default headers;
+   RW2.0 response count headers are looked up with `const HeaderName` values.
+** `scrape::run_job` attaches job-wide `Accept`,
+   `X-Prometheus-Scrape-Timeout-Seconds`, and `Authorization` as client
+   default headers; `Target` pre-parses `request_url: Option<reqwest::Url>`
+   with query `params` encoded once in `build_targets` (falling back to
+   `&target.url` if malformed so runtime error reporting is unchanged).
+
+==== Measurements
+
+*Production `deploy` binary (`lto = true`, `codegen-units = 1`, `panic = "abort"`, `-C target-cpu=x86-64-v3`), 5 interleaved runs on `--pgo-training --pgo-corpus pgo-corpus` (checksum `479b5f83139bfb83`):*
+
+[cols="3,2,1,1,1",options="header"]
+|===
+| Build | Wall median (5 runs) | User median | vs No-PGO | vs Old PGO
+
+| No PGO (`deploy`)
+| `3.286 s` (`3.271`–`3.428 s`)
+| `3.227 s`
+| `1.00×`
+| —
+
+| Old V1-only PGO (`85d97e7` profile)
+| `3.119 s` (`3.090`–`3.135 s`)
+| `3.054 s`
+| `−5.1%`
+| `1.00×`
+
+| *New V1+V2+protobuf PGO*
+| *`3.019 s`* (`2.964`–`3.036 s`)
+| *`2.946 s`*
+| *`−8.1% (1.09×)`*
+| *`−3.2%`* (`−3.5%` user)
+|===
+
+Every one of the 5 runs with the updated profile (`2.964`–`3.036 s`) was
+strictly faster than the fastest run with the V1-only profile (`3.090 s`).
+
+*LTO + PGO Criterion comparison (`CARGO_PROFILE_BENCH_LTO=true`, `CODEGEN_UNITS=1`, `-C target-cpu=x86-64-v3`, old V1-only profile vs new V1+V2+protobuf profile):*
+
+[cols="3,1,1,1",options="header"]
+|===
+| Benchmark | Old PGO | New PGO | Delta
+
+| `batch/parse_1000_series`
+| `64.37 µs`
+| `65.06 µs`
+| `+0.9%` (p = 0.09, noise)
+
+| `batch/parse_10000_series`
+| `695.70 µs`
+| *`690.85 µs`*
+| *`−2.5%`*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `150.93 µs`
+| *`148.70 µs`*
+| *`−1.4%`* (`−7.9%` vs non-PGO)
+
+| `batch/rw2_cilium_encode_only`
+| `72.31 µs`
+| `72.52 µs`
+| `−0.2%` (noise)
+
+| `batch/rw2_cilium_snappy`
+| `125.71 µs`
+| *`122.17 µs`*
+| *`−2.8%`*
+
+| `batch/rw1_2000_series_snappy`
+| `147.63 µs`
+| `148.38 µs`
+| `+0.8%` (noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `592.45 µs`
+| `625.44 µs`
+| `+5.1%` (bench-only artifact^1^)
+|===
+
+^1^ `run_batch_cilium_relabel` lives only in `benches/benchmarks.rs`, so it
+has zero profile counts in the binary's PGO data; once `encode_v2_into`
+becomes hot in the profile, LLVM avoids inlining hot callees into unprofiled
+benchmark harness callers. On the real `deploy` binary above (where the
+caller is profiled), the updated PGO profile is *−3.2% faster* end-to-end.
+
+*HTTP request construction microbenchmark (`reqwest::RequestBuilder::build()`, `-C target-cpu=x86-64-v3`, Basic auth + typical headers + query params):*
+
+[cols="3,1,1,1",options="header"]
+|===
+| Request build path | Before (per-request) | After (pre-parsed + defaults) | Delta
+
+| Scrape GET (`url` + 2 query params + `Accept` + timeout + Basic auth)
+| `1,001.8 ns`
+| *`62.1 ns`*
+| *`−93.8% (16.1×)`*
+
+| Remote-write 2.0 POST (`url` + 4 headers + Basic auth + `Bytes` body)
+| `758.8 ns`
+| *`74.0 ns`*
+| *`−90.3% (10.3×)`*
+|===
+
+Note: `reqwest` merges `default_headers` lazily inside `execute_request`
+during `.send()`, so the numbers above specifically measure eliminating
+per-request URL parsing, query serialization, Base64 encoding, and header
+name/value parsing before dispatch.
+
+== Verification
+
+* `cargo +nightly fmt --all -- --check`: clean.
+* `cargo clippy --all-targets --all-features -- -D warnings`: clean (0 warnings).
+* `cargo nextest run --all-targets --all-features`: all tests pass, including
+  `basic_auth_matches_reqwest_encoding` and
+  `training_protobuf_body_parses_and_encodes_v2`.

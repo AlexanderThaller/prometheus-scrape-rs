@@ -146,12 +146,10 @@ fn queue_slots(config: &RemoteWriteConfig) -> usize {
 
 struct Endpoint {
     name: String,
-    url: String,
+    url: reqwest::Url,
     protocol: ProtobufMessage,
     send_native_histograms: bool,
     client: reqwest::Client,
-    credentials: Credentials,
-    extra_headers: Vec<(String, String)>,
     write_relabel_configs: Vec<RelabelConfig>,
     max_samples_per_send: usize,
     batch_send_deadline: Duration,
@@ -166,12 +164,18 @@ const RESERVED_HEADERS: &[&str] = &[
     "x-prometheus-remote-write-version",
 ];
 
+const HEADER_RW_VERSION: reqwest::header::HeaderName =
+    reqwest::header::HeaderName::from_static("x-prometheus-remote-write-version");
+const HEADER_SAMPLES_WRITTEN: reqwest::header::HeaderName =
+    reqwest::header::HeaderName::from_static("x-prometheus-remote-write-samples-written");
+const HEADER_HISTOGRAMS_WRITTEN: reqwest::header::HeaderName =
+    reqwest::header::HeaderName::from_static("x-prometheus-remote-write-histograms-written");
+
 impl Endpoint {
     fn new(config: &RemoteWriteConfig) -> anyhow::Result<Self> {
         let name = config.name.clone().unwrap_or_else(|| config.url.clone());
-        let client =
-            crate::auth::build_client(config.remote_timeout.as_duration(), &config.tls_config)
-                .with_context(|| format!("remote_write {name}: building client"))?;
+        let url = reqwest::Url::parse(&config.url)
+            .with_context(|| format!("remote_write {name}: invalid url {:?}", config.url))?;
         let credentials = Credentials::resolve(
             config.basic_auth.as_ref(),
             config.authorization.as_ref(),
@@ -180,7 +184,7 @@ impl Endpoint {
         )
         .with_context(|| format!("remote_write {name}: resolving credentials"))?;
 
-        let mut extra_headers = Vec::new();
+        let mut default_headers = reqwest::header::HeaderMap::new();
         for (key, value) in &config.headers {
             if RESERVED_HEADERS.contains(&key.to_lowercase().as_str()) {
                 warn!(
@@ -190,17 +194,50 @@ impl Endpoint {
                 );
                 continue;
             }
-            extra_headers.push((key.clone(), value.clone()));
+            let header_name = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+                .with_context(|| format!("remote_write {name}: invalid header name {key:?}"))?;
+            let header_value =
+                reqwest::header::HeaderValue::from_str(value).with_context(|| {
+                    format!("remote_write {name}: invalid header value for {key:?}")
+                })?;
+            default_headers.insert(header_name, header_value);
         }
+
+        let (content_type, version) = match config.protobuf_message {
+            ProtobufMessage::WriteRequestV1 => (
+                reqwest::header::HeaderValue::from_static("application/x-protobuf"),
+                reqwest::header::HeaderValue::from_static("0.1.0"),
+            ),
+            ProtobufMessage::WriteRequestV2 => (
+                reqwest::header::HeaderValue::from_static(
+                    "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                ),
+                reqwest::header::HeaderValue::from_static("2.0.0"),
+            ),
+        };
+        default_headers.insert(reqwest::header::CONTENT_TYPE, content_type);
+        default_headers.insert(
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("snappy"),
+        );
+        default_headers.insert(HEADER_RW_VERSION, version);
+        if let Some(auth) = credentials.header_value() {
+            default_headers.insert(reqwest::header::AUTHORIZATION, auth.clone());
+        }
+
+        let client = crate::auth::build_client_with_headers(
+            config.remote_timeout.as_duration(),
+            &config.tls_config,
+            default_headers,
+        )
+        .with_context(|| format!("remote_write {name}: building client"))?;
 
         Ok(Self {
             name,
-            url: config.url.clone(),
+            url,
             protocol: config.protobuf_message,
             send_native_histograms: config.send_native_histograms,
             client,
-            credentials,
-            extra_headers,
             write_relabel_configs: config.write_relabel_configs.clone(),
             max_samples_per_send: config.queue_config.max_samples_per_send,
             batch_send_deadline: config.queue_config.batch_send_deadline.as_duration(),
@@ -415,26 +452,10 @@ impl Endpoint {
     }
 
     async fn send_once(&self, body: bytes::Bytes, sent: Written) -> Result<(), SendError> {
-        let (content_type, version) = match self.protocol {
-            ProtobufMessage::WriteRequestV1 => ("application/x-protobuf", "0.1.0"),
-            ProtobufMessage::WriteRequestV2 => (
-                "application/x-protobuf;proto=io.prometheus.write.v2.Request",
-                "2.0.0",
-            ),
-        };
-        let mut builder = self
+        let response = self
             .client
-            .post(&self.url)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .header(reqwest::header::CONTENT_ENCODING, "snappy")
-            .header("X-Prometheus-Remote-Write-Version", version)
-            .body(body);
-        for (key, value) in &self.extra_headers {
-            builder = builder.header(key, value);
-        }
-        builder = self.credentials.apply(builder);
-
-        let response = builder
+            .post(self.url.clone())
+            .body(body)
             .send()
             .await
             .map_err(|err| SendError::Recoverable(err.to_string()))?;
@@ -447,16 +468,8 @@ impl Endpoint {
             // reported separately.
             if self.protocol == ProtobufMessage::WriteRequestV2 {
                 for (header, sent, kind) in [
-                    (
-                        "X-Prometheus-Remote-Write-Samples-Written",
-                        sent.samples,
-                        "samples",
-                    ),
-                    (
-                        "X-Prometheus-Remote-Write-Histograms-Written",
-                        sent.histograms,
-                        "histograms",
-                    ),
+                    (&HEADER_SAMPLES_WRITTEN, sent.samples, "samples"),
+                    (&HEADER_HISTOGRAMS_WRITTEN, sent.histograms, "histograms"),
                 ] {
                     let written = response
                         .headers()
