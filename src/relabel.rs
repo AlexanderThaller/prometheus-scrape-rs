@@ -2341,7 +2341,10 @@ mod tests {
                         ("le", le),
                         ("env", envs[idx % envs.len()]),
                         ("host", hosts[idx % hosts.len()]),
-                        ("drop_short", if idx % 7 == 0 { "yes" } else { "no" }),
+                        (
+                            "drop_short",
+                            if idx.is_multiple_of(7) { "yes" } else { "no" },
+                        ),
                         ("__meta_k8s_pod", "pod-1"),
                         ("__meta_k8s_ns", "default"),
                     ]));
