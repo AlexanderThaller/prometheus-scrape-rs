@@ -893,6 +893,261 @@ fn bench_client_pool(c: &mut Criterion) {
     group.finish();
 }
 
+type K8sFixtures = (
+    Vec<std::sync::Arc<k8s_openapi::api::core::v1::Node>>,
+    Vec<std::sync::Arc<k8s_openapi::api::core::v1::Service>>,
+    Vec<std::sync::Arc<k8s_openapi::api::core::v1::Pod>>,
+    Vec<std::sync::Arc<k8s_openapi::api::discovery::v1::EndpointSlice>>,
+);
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "synthetic Kubernetes cluster fixture for benchmark"
+)]
+fn k8s_bench_fixtures() -> K8sFixtures {
+    use std::{
+        collections::BTreeMap,
+        sync::Arc,
+    };
+
+    use k8s_openapi::{
+        api::{
+            core::v1::{
+                Container,
+                ContainerPort,
+                Node,
+                ObjectReference,
+                Pod,
+                PodCondition,
+                PodSpec,
+                PodStatus,
+                Service,
+            },
+            discovery::v1::{
+                Endpoint,
+                EndpointConditions,
+                EndpointPort,
+                EndpointSlice,
+            },
+        },
+        apimachinery::pkg::apis::meta::v1::ObjectMeta,
+    };
+
+    let nodes: Vec<Arc<Node>> = (0..10)
+        .map(|i| {
+            Arc::new(Node {
+                metadata: ObjectMeta {
+                    name: Some(format!("node-{i}")),
+                    labels: Some(BTreeMap::from([
+                        (
+                            "topology.kubernetes.io/zone".to_owned(),
+                            format!("eu-{}", i % 3),
+                        ),
+                        ("kubernetes.io/hostname".to_owned(), format!("node-{i}")),
+                    ])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        })
+        .collect();
+
+    let services: Vec<Arc<Service>> = (0..50)
+        .map(|s| {
+            Arc::new(Service {
+                metadata: ObjectMeta {
+                    name: Some(format!("svc-{s}")),
+                    namespace: Some(format!("ns-{}", s % 5)),
+                    labels: Some(BTreeMap::from([
+                        ("app.kubernetes.io/name".to_owned(), format!("app-{s}")),
+                        ("team".to_owned(), "platform".to_owned()),
+                    ])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        })
+        .collect();
+
+    let pods: Vec<Arc<Pod>> = (0..200)
+        .map(|p| {
+            let ns = format!("ns-{}", (p / 4) % 5);
+            Arc::new(Pod {
+                metadata: ObjectMeta {
+                    name: Some(format!("pod-{p}")),
+                    namespace: Some(ns),
+                    uid: Some(format!("uid-{p}")),
+                    labels: Some(BTreeMap::from([
+                        (
+                            "app.kubernetes.io/name".to_owned(),
+                            format!("app-{}", p / 4),
+                        ),
+                        ("tier".to_owned(), "backend".to_owned()),
+                    ])),
+                    annotations: Some(BTreeMap::from([(
+                        "prometheus.io/scrape".to_owned(),
+                        "true".to_owned(),
+                    )])),
+                    ..Default::default()
+                },
+                spec: Some(PodSpec {
+                    node_name: Some(format!("node-{}", p % 10)),
+                    containers: vec![Container {
+                        name: "app".to_owned(),
+                        image: Some("ghcr.io/example/app:v1.2.3".to_owned()),
+                        ports: Some(vec![
+                            ContainerPort {
+                                name: Some("http".to_owned()),
+                                container_port: 8080,
+                                protocol: Some("TCP".to_owned()),
+                                ..Default::default()
+                            },
+                            ContainerPort {
+                                name: Some("metrics".to_owned()),
+                                container_port: 9090,
+                                protocol: Some("TCP".to_owned()),
+                                ..Default::default()
+                            },
+                        ]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                status: Some(PodStatus {
+                    pod_ip: Some(format!("10.244.{}.{}", p / 256, p % 256)),
+                    host_ip: Some(format!("192.168.1.{}", p % 10 + 1)),
+                    phase: Some("Running".to_owned()),
+                    conditions: Some(vec![PodCondition {
+                        type_: "Ready".to_owned(),
+                        status: "True".to_owned(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+            })
+        })
+        .collect();
+
+    let slices: Vec<Arc<EndpointSlice>> = (0..50)
+        .map(|s| {
+            let ns = format!("ns-{}", s % 5);
+            let endpoints = (0..4)
+                .map(|j| {
+                    let p = s * 4 + j;
+                    Endpoint {
+                        addresses: vec![format!("10.244.{}.{}", p / 256, p % 256)],
+                        conditions: Some(EndpointConditions {
+                            ready: Some(true),
+                            serving: Some(true),
+                            terminating: Some(false),
+                        }),
+                        hostname: Some(format!("pod-{p}")),
+                        node_name: Some(format!("node-{}", p % 10)),
+                        zone: Some(format!("eu-{}", (p % 10) % 3)),
+                        target_ref: Some(ObjectReference {
+                            kind: Some("Pod".to_owned()),
+                            namespace: Some(ns.clone()),
+                            name: Some(format!("pod-{p}")),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            Arc::new(EndpointSlice {
+                metadata: ObjectMeta {
+                    name: Some(format!("svc-{s}-abcde")),
+                    namespace: Some(ns),
+                    labels: Some(BTreeMap::from([(
+                        "kubernetes.io/service-name".to_owned(),
+                        format!("svc-{s}"),
+                    )])),
+                    ..Default::default()
+                },
+                address_type: "IPv4".to_owned(),
+                endpoints: Some(endpoints),
+                ports: Some(vec![EndpointPort {
+                    name: Some("http".to_owned()),
+                    port: Some(8080),
+                    protocol: Some("TCP".to_owned()),
+                    ..Default::default()
+                }]),
+            })
+        })
+        .collect();
+    (nodes, services, pods, slices)
+}
+
+fn bench_sd_k8s(c: &mut Criterion) {
+    use std::{
+        collections::HashMap,
+        sync::Arc,
+    };
+
+    use k8s_openapi::api::core::v1::{
+        Node,
+        Pod,
+        Service,
+    };
+
+    let (nodes, services, pods, slices) = k8s_bench_fixtures();
+    let mut group = c.benchmark_group("sd_k8s");
+    group.throughput(Throughput::Elements(pods.len() as u64));
+
+    group.bench_function("endpointslice_build_200_pods", |b| {
+        b.iter(|| {
+            let mut nodes_map: HashMap<&str, &Arc<Node>> = HashMap::with_capacity(nodes.len());
+            for n in black_box(&nodes) {
+                if let Some(name) = n.metadata.name.as_deref() {
+                    nodes_map.insert(name, n);
+                }
+            }
+            let mut svc_map: HashMap<(&str, &str), &Arc<Service>> =
+                HashMap::with_capacity(services.len());
+            for s in black_box(&services) {
+                if let (Some(ns), Some(name)) =
+                    (s.metadata.namespace.as_deref(), s.metadata.name.as_deref())
+                {
+                    svc_map.insert((ns, name), s);
+                }
+            }
+            let mut pod_map: HashMap<(&str, &str), &Arc<Pod>> = HashMap::with_capacity(pods.len());
+            for p in black_box(&pods) {
+                if let (Some(ns), Some(name)) =
+                    (p.metadata.namespace.as_deref(), p.metadata.name.as_deref())
+                {
+                    pod_map.insert((ns, name), p);
+                }
+            }
+            black_box(
+                prometheus_scrape_rs::sd_k8s::targets::endpointslice_target_groups(
+                    black_box(&slices),
+                    &svc_map,
+                    &pod_map,
+                    Some(&nodes_map),
+                ),
+            )
+        });
+    });
+
+    group.bench_function("pod_build_200_pods", |b| {
+        b.iter(|| {
+            let mut nodes_map: HashMap<&str, &Arc<Node>> = HashMap::with_capacity(nodes.len());
+            for n in black_box(&nodes) {
+                if let Some(name) = n.metadata.name.as_deref() {
+                    nodes_map.insert(name, n);
+                }
+            }
+            black_box(prometheus_scrape_rs::sd_k8s::targets::pod_target_groups(
+                black_box(&pods),
+                Some(&nodes_map),
+            ))
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parser,
@@ -906,6 +1161,7 @@ criterion_group!(
     bench_sender_coalesce,
     bench_sender_fanout,
     bench_staleness,
-    bench_client_pool
+    bench_client_pool,
+    bench_sd_k8s
 );
 criterion_main!(benches);

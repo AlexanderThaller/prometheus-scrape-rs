@@ -13,7 +13,13 @@ pub mod targets;
 use std::{
     collections::HashMap,
     fmt::Debug,
-    sync::Arc,
+    hash::BuildHasherDefault,
+    sync::{
+        Arc,
+        LazyLock,
+        Mutex,
+        Weak,
+    },
     time::Duration,
 };
 
@@ -44,7 +50,10 @@ use kube::{
 };
 use serde::de::DeserializeOwned;
 use tokio::{
-    sync::mpsc,
+    sync::{
+        mpsc,
+        watch,
+    },
     task::JoinHandle,
 };
 use tracing::{
@@ -58,8 +67,11 @@ use crate::{
         KubernetesRole,
         KubernetesSdConfig,
     },
+    hash::FxHasher,
     sd::TargetGroup,
 };
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Quiet period after a watch event before target groups are rebuilt, so
 /// bursts (initial sync, rollouts) collapse into one update.
@@ -69,6 +81,84 @@ const SERVICE_ACCOUNT_NAMESPACE_FILE: &str =
     "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
 static CLIENT: tokio::sync::OnceCell<kube::Client> = tokio::sync::OnceCell::const_new();
+
+/// A single running Kubernetes reflector shared by all `kubernetes_sd_configs`
+/// watching the same `(Kind, Namespace)`.
+///
+/// When the last subscribing job stops and drops its `Arc`, `Drop` aborts the
+/// background watch task automatically so reloads and shutdowns never leak
+/// watches.
+struct SharedReflector<K: kube::Resource + 'static>
+where
+    K::DynamicType: Eq + std::hash::Hash,
+{
+    store: Store<K>,
+    revision: watch::Receiver<u64>,
+    task: JoinHandle<()>,
+}
+
+impl<K: kube::Resource + 'static> Drop for SharedReflector<K>
+where
+    K::DynamicType: Eq + std::hash::Hash,
+{
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Weak-referenced registry of active reflectors for one Kubernetes resource
+/// kind, keyed by namespace (`None` = cluster-wide / all namespaces).
+struct ReflectorCache<K: kube::Resource + 'static>
+where
+    K::DynamicType: Eq + std::hash::Hash,
+{
+    entries: Mutex<HashMap<Option<String>, Weak<SharedReflector<K>>>>,
+}
+
+impl<K: kube::Resource + 'static> Default for ReflectorCache<K>
+where
+    K::DynamicType: Eq + std::hash::Hash,
+{
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: kube::Resource + 'static> ReflectorCache<K>
+where
+    K::DynamicType: Eq + std::hash::Hash,
+{
+    fn get_or_spawn(
+        &self,
+        namespace: Option<&str>,
+        spawn_fn: impl FnOnce() -> SharedReflector<K>,
+    ) -> Arc<SharedReflector<K>> {
+        let key = namespace.map(str::to_owned);
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let shared = Arc::new(spawn_fn());
+        guard.insert(key, Arc::downgrade(&shared));
+        shared
+    }
+}
+
+#[derive(Default)]
+struct ReflectorRegistry {
+    pods: ReflectorCache<Pod>,
+    slices: ReflectorCache<EndpointSlice>,
+    services: ReflectorCache<Service>,
+    nodes: ReflectorCache<Node>,
+}
+
+static REFLECTORS: LazyLock<ReflectorRegistry> = LazyLock::new(ReflectorRegistry::default);
 
 async fn shared_client() -> Result<kube::Client, kube::Error> {
     CLIENT
@@ -104,61 +194,70 @@ pub async fn run(
         }
     };
 
-    let (notify_tx, mut notify_rx) = mpsc::channel::<()>(64);
-    let mut watch_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut pod_reflectors: Vec<Arc<SharedReflector<Pod>>> = Vec::with_capacity(namespaces.len());
+    let mut slice_reflectors: Vec<Arc<SharedReflector<EndpointSlice>>> = Vec::new();
+    let mut service_reflectors: Vec<Arc<SharedReflector<Service>>> = Vec::new();
+    let mut revisions: Vec<watch::Receiver<u64>> = Vec::new();
 
-    let mut pod_stores: Vec<Store<Pod>> = Vec::new();
-    let mut slice_stores: Vec<Store<EndpointSlice>> = Vec::new();
-    let mut service_stores: Vec<Store<Service>> = Vec::new();
     for namespace in &namespaces {
-        let (store, task) = watch_resource(
-            scoped_api::<Pod>(&client, namespace.as_deref()),
-            &job,
-            &notify_tx,
-        );
-        pod_stores.push(store);
-        watch_tasks.push(task);
+        let ns = namespace.as_deref();
+        let pod_ref = REFLECTORS
+            .pods
+            .get_or_spawn(ns, || watch_resource(scoped_api::<Pod>(&client, ns)));
+        revisions.push(pod_ref.revision.clone());
+        pod_reflectors.push(pod_ref);
+
         if config.role == KubernetesRole::Endpointslice {
-            let (store, task) = watch_resource(
-                scoped_api::<EndpointSlice>(&client, namespace.as_deref()),
-                &job,
-                &notify_tx,
-            );
-            slice_stores.push(store);
-            watch_tasks.push(task);
-            let (store, task) = watch_resource(
-                scoped_api::<Service>(&client, namespace.as_deref()),
-                &job,
-                &notify_tx,
-            );
-            service_stores.push(store);
-            watch_tasks.push(task);
+            let slice_ref = REFLECTORS.slices.get_or_spawn(ns, || {
+                watch_resource(scoped_api::<EndpointSlice>(&client, ns))
+            });
+            revisions.push(slice_ref.revision.clone());
+            slice_reflectors.push(slice_ref);
+
+            let svc_ref = REFLECTORS
+                .services
+                .get_or_spawn(ns, || watch_resource(scoped_api::<Service>(&client, ns)));
+            revisions.push(svc_ref.revision.clone());
+            service_reflectors.push(svc_ref);
         }
     }
-    let node_store: Option<Store<Node>> = if config.attach_metadata.node {
-        let (store, task) = watch_resource(Api::<Node>::all(client.clone()), &job, &notify_tx);
-        watch_tasks.push(task);
-        Some(store)
+    let node_reflector: Option<Arc<SharedReflector<Node>>> = if config.attach_metadata.node {
+        let node_ref = REFLECTORS
+            .nodes
+            .get_or_spawn(None, || watch_resource(Api::<Node>::all(client.clone())));
+        revisions.push(node_ref.revision.clone());
+        Some(node_ref)
     } else {
         None
     };
-    drop(notify_tx);
 
-    for store in &pod_stores {
-        store.wait_until_ready().await.ok();
+    for r in &pod_reflectors {
+        r.store.wait_until_ready().await.ok();
     }
-    for store in &slice_stores {
-        store.wait_until_ready().await.ok();
+    for r in &slice_reflectors {
+        r.store.wait_until_ready().await.ok();
     }
-    for store in &service_stores {
-        store.wait_until_ready().await.ok();
+    for r in &service_reflectors {
+        r.store.wait_until_ready().await.ok();
     }
-    if let Some(store) = &node_store {
-        store.wait_until_ready().await.ok();
+    if let Some(r) = &node_reflector {
+        r.store.wait_until_ready().await.ok();
     }
     info!(job, role = ?config.role, namespaces = namespaces.len(), "kubernetes_sd synced");
 
+    let pod_stores: Vec<Store<Pod>> = pod_reflectors.iter().map(|r| r.store.clone()).collect();
+    let slice_stores: Vec<Store<EndpointSlice>> =
+        slice_reflectors.iter().map(|r| r.store.clone()).collect();
+    let service_stores: Vec<Store<Service>> =
+        service_reflectors.iter().map(|r| r.store.clone()).collect();
+    let node_store: Option<Store<Node>> = node_reflector.as_ref().map(|r| r.store.clone());
+
     loop {
+        // Snapshot every revision before building so updates arriving during
+        // `build` are not missed.
+        for rx in &mut revisions {
+            let _ = rx.borrow_and_update();
+        }
         let groups = build(
             config.role,
             &pod_stores,
@@ -171,15 +270,25 @@ pub async fn run(
             break; // merger is gone; shutting down
         }
 
-        // Wait for a change, then absorb the burst.
-        if notify_rx.recv().await.is_none() {
+        // Wait for any subscribed reflector to advance, then absorb the burst.
+        if !wait_any_changed(&mut revisions).await {
             break;
         }
-        while let Ok(Some(())) = tokio::time::timeout(DEBOUNCE, notify_rx.recv()).await {}
+        while let Ok(true) = tokio::time::timeout(DEBOUNCE, wait_any_changed(&mut revisions)).await
+        {
+        }
     }
-    for task in watch_tasks {
-        task.abort();
+}
+
+/// Wait until at least one subscribed reflector increments its revision.
+/// Returns `false` if all senders have closed.
+async fn wait_any_changed(revisions: &mut [watch::Receiver<u64>]) -> bool {
+    if revisions.is_empty() {
+        return false;
     }
+    let futs = revisions.iter_mut().map(|rx| Box::pin(rx.changed()));
+    let (res, ..) = futures::future::select_all(futs).await;
+    res.is_ok()
 }
 
 fn build(
@@ -189,38 +298,54 @@ fn build(
     service_stores: &[Store<Service>],
     node_store: Option<&Store<Node>>,
 ) -> Vec<TargetGroup> {
-    let nodes: Option<HashMap<String, Arc<Node>>> = node_store.map(|store| {
-        store
-            .state()
-            .into_iter()
-            .filter_map(|node| Some((node.metadata.name.clone()?, node)))
-            .collect()
+    let nodes_vec: Option<Vec<Arc<Node>>> = node_store.map(Store::state);
+    let nodes_map: Option<FxHashMap<&str, &Arc<Node>>> = nodes_vec.as_ref().map(|nodes| {
+        let mut map =
+            FxHashMap::with_capacity_and_hasher(nodes.len(), BuildHasherDefault::default());
+        for node in nodes {
+            if let Some(name) = node.metadata.name.as_deref() {
+                map.insert(name, node);
+            }
+        }
+        map
     });
     let pods: Vec<Arc<Pod>> = pod_stores.iter().flat_map(Store::state).collect();
     match role {
-        KubernetesRole::Pod => targets::pod_target_groups(&pods, nodes.as_ref()),
+        KubernetesRole::Pod => targets::pod_target_groups(&pods, nodes_map.as_ref()),
         KubernetesRole::Endpointslice => {
             let slices: Vec<Arc<EndpointSlice>> =
                 slice_stores.iter().flat_map(Store::state).collect();
-            let services: HashMap<(String, String), Arc<Service>> = service_stores
-                .iter()
-                .flat_map(Store::state)
-                .filter_map(|service| {
-                    let key = (
-                        service.metadata.namespace.clone()?,
-                        service.metadata.name.clone()?,
-                    );
-                    Some((key, service))
-                })
-                .collect();
-            let pods_by_name: HashMap<(String, String), Arc<Pod>> = pods
-                .into_iter()
-                .filter_map(|pod| {
-                    let key = (pod.metadata.namespace.clone()?, pod.metadata.name.clone()?);
-                    Some((key, pod))
-                })
-                .collect();
-            targets::endpointslice_target_groups(&slices, &services, &pods_by_name, nodes.as_ref())
+            let services_vec: Vec<Arc<Service>> =
+                service_stores.iter().flat_map(Store::state).collect();
+            let mut services: FxHashMap<(&str, &str), &Arc<Service>> =
+                FxHashMap::with_capacity_and_hasher(
+                    services_vec.len(),
+                    BuildHasherDefault::default(),
+                );
+            for service in &services_vec {
+                if let (Some(ns), Some(name)) = (
+                    service.metadata.namespace.as_deref(),
+                    service.metadata.name.as_deref(),
+                ) {
+                    services.insert((ns, name), service);
+                }
+            }
+            let mut pods_by_name: FxHashMap<(&str, &str), &Arc<Pod>> =
+                FxHashMap::with_capacity_and_hasher(pods.len(), BuildHasherDefault::default());
+            for pod in &pods {
+                if let (Some(ns), Some(name)) = (
+                    pod.metadata.namespace.as_deref(),
+                    pod.metadata.name.as_deref(),
+                ) {
+                    pods_by_name.insert((ns, name), pod);
+                }
+            }
+            targets::endpointslice_target_groups(
+                &slices,
+                &services,
+                &pods_by_name,
+                nodes_map.as_ref(),
+            )
         }
         // Rejected at config validation.
         _ => Vec::new(),
@@ -372,13 +497,9 @@ impl StripForDiscovery for EndpointSlice {
     }
 }
 
-/// Start a reflector for one resource kind. Watch errors (RBAC,
+/// Start a shared reflector for one resource kind. Watch errors (RBAC,
 /// connectivity) are logged and retried with a fixed pause.
-fn watch_resource<K>(
-    api: Api<K>,
-    job: &str,
-    notify: &mpsc::Sender<()>,
-) -> (Store<K>, JoinHandle<()>)
+fn watch_resource<K>(api: Api<K>) -> SharedReflector<K>
 where
     K: kube::Resource<DynamicType = ()>
         + StripForDiscovery
@@ -390,9 +511,8 @@ where
         + 'static,
 {
     let kind = K::kind(&()).to_string();
-    let job = job.to_owned();
-    let notify = notify.clone();
     let (store, writer) = reflector::store();
+    let (revision_tx, revision) = watch::channel(0u64);
     let stream = reflector::reflector(
         writer,
         watcher(api, watcher::Config::default()).modify(|obj| {
@@ -404,16 +524,20 @@ where
         while let Some(event) = stream.next().await {
             match event {
                 Ok(_) => {
-                    let _ = notify.try_send(());
+                    revision_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
                 }
                 Err(err) => {
-                    warn!(job, kind, %err, "kubernetes watch error; retrying");
+                    warn!(kind, %err, "kubernetes watch error; retrying");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
         }
     });
-    (store, task)
+    SharedReflector {
+        store,
+        revision,
+        task,
+    }
 }
 
 #[cfg(test)]
@@ -604,17 +728,14 @@ mod tests {
         let (mut node, mut service, mut slice) = heavy_node_service_slice();
 
         // Target groups before stripping.
-        let before_nodes = HashMap::from([("node-a".to_owned(), Arc::new(node.clone()))]);
-        let before_services = HashMap::from([(
-            ("default".to_owned(), "web-svc".to_owned()),
-            Arc::new(service.clone()),
-        )]);
-        let before_pods_map = HashMap::from([(
-            ("default".to_owned(), "web-0".to_owned()),
-            Arc::new(pod.clone()),
-        )]);
+        let before_pod_arc = Arc::new(pod.clone());
+        let before_node_arc = Arc::new(node.clone());
+        let before_service_arc = Arc::new(service.clone());
+        let before_nodes = HashMap::from([("node-a", &before_node_arc)]);
+        let before_services = HashMap::from([(("default", "web-svc"), &before_service_arc)]);
+        let before_pods_map = HashMap::from([(("default", "web-0"), &before_pod_arc)]);
         let before_pod_groups =
-            targets::pod_target_groups(&[Arc::new(pod.clone())], Some(&before_nodes));
+            targets::pod_target_groups(std::slice::from_ref(&before_pod_arc), Some(&before_nodes));
         let before_es_groups = targets::endpointslice_target_groups(
             &[Arc::new(slice.clone())],
             &before_services,
@@ -642,16 +763,14 @@ mod tests {
         );
 
         // Target groups after stripping are byte-for-byte identical.
-        let after_nodes = HashMap::from([("node-a".to_owned(), Arc::new(node))]);
-        let after_services = HashMap::from([(
-            ("default".to_owned(), "web-svc".to_owned()),
-            Arc::new(service),
-        )]);
-        let after_pods_map = HashMap::from([(
-            ("default".to_owned(), "web-0".to_owned()),
-            Arc::new(pod.clone()),
-        )]);
-        let after_pod_groups = targets::pod_target_groups(&[Arc::new(pod)], Some(&after_nodes));
+        let after_pod_arc = Arc::new(pod);
+        let after_node_arc = Arc::new(node);
+        let after_service_arc = Arc::new(service);
+        let after_nodes = HashMap::from([("node-a", &after_node_arc)]);
+        let after_services = HashMap::from([(("default", "web-svc"), &after_service_arc)]);
+        let after_pods_map = HashMap::from([(("default", "web-0"), &after_pod_arc)]);
+        let after_pod_groups =
+            targets::pod_target_groups(std::slice::from_ref(&after_pod_arc), Some(&after_nodes));
         let after_es_groups = targets::endpointslice_target_groups(
             &[Arc::new(slice)],
             &after_services,
@@ -661,5 +780,55 @@ mod tests {
 
         assert_eq!(before_pod_groups, after_pod_groups);
         assert_eq!(before_es_groups, after_es_groups);
+    }
+
+    #[tokio::test]
+    async fn reflector_cache_shares_live_entries_and_aborts_on_last_drop() {
+        use std::sync::atomic::{
+            AtomicUsize,
+            Ordering,
+        };
+
+        let cache: ReflectorCache<Pod> = ReflectorCache::default();
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let make_reflector = |spawns: Arc<AtomicUsize>| {
+            spawns.fetch_add(1, Ordering::SeqCst);
+            let (store, _writer) = reflector::store::<Pod>();
+            let (tx, revision) = watch::channel(0u64);
+            let task = tokio::spawn(async move {
+                let _keep_tx = tx;
+                std::future::pending::<()>().await;
+            });
+            SharedReflector {
+                store,
+                revision,
+                task,
+            }
+        };
+
+        let r1 = cache.get_or_spawn(None, || make_reflector(Arc::clone(&spawns)));
+        let r2 = cache.get_or_spawn(None, || make_reflector(Arc::clone(&spawns)));
+        let r_ns = cache.get_or_spawn(Some("kube-system"), || make_reflector(Arc::clone(&spawns)));
+        assert!(
+            Arc::ptr_eq(&r1, &r2),
+            "same namespace should share reflector"
+        );
+        assert!(
+            !Arc::ptr_eq(&r1, &r_ns),
+            "different namespaces should use distinct reflectors"
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+
+        // Dropping the last strong reference aborts the task so a subsequent
+        // subscription spawns a fresh reflector cleanly.
+        let mut rx = r1.revision.clone();
+        drop(r1);
+        drop(r2);
+        // Once the task is aborted, its watch sender drops and `changed()`
+        // errs.
+        assert!(rx.changed().await.is_err());
+
+        let _r3 = cache.get_or_spawn(None, || make_reflector(Arc::clone(&spawns)));
+        assert_eq!(spawns.load(Ordering::SeqCst), 3);
     }
 }

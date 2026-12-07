@@ -286,6 +286,40 @@ Files: `src/config.rs`, `src/auth.rs`, `src/scrape.rs`, `benches/benchmarks.rs`.
 | *`−97.9%`* (`48.0×`)
 |===
 
+=== 6. Shared Kubernetes reflector registry & zero-clone `sd_k8s::build` / `targets.rs` — *done*
+
+Files: `src/sd_k8s.rs`, `src/sd_k8s/targets.rs`, `benches/benchmarks.rs`.
+
+* *Weak-referenced process-wide `ReflectorRegistry`:*
+** Previously, every `kubernetes_sd_configs` entry spawned its own set of
+   `kube-rs` reflectors (`Pod`, `EndpointSlice`, `Service`, and optional `Node`).
+   In a 50-job prometheus-operator config watching all namespaces, that meant
+   150+ redundant Kubernetes watch streams and 150+ full in-memory copies of
+   every cluster object.
+** Added `SharedReflector<K>`, `ReflectorCache<K>`, and process-wide
+   `REFLECTORS` keyed by `(Kind, Option<Namespace>)`. Jobs watching the same
+   resource kind and namespace share one watch stream, one `Store<K>`, and one
+   `watch::Receiver<u64>` revision counter (`wait_any_changed` via
+   `futures::future::select_all`), with zero forwarding tasks. When the last
+   subscribing job stops (reload or shutdown), `SharedReflector::drop` aborts
+   the watch task cleanly.
+* *Zero-clone `sd_k8s::build` & `targets.rs` cleanup:*
+** Changed `sd_k8s::build` and `targets::{pod_target_groups, endpointslice_target_groups}`
+   to index nodes, services, and pods in borrowed `FxHashMap<&str, &Arc<Node>>`
+   and `FxHashMap<(&str, &str), &Arc<_>>` maps, eliminating per-rebuild and
+   per-lookup `String` key clones (`services.get`, `pods.get`, `seen_pods`).
+** Replaced `format!("{META_PREFIX}...")` on ~25 static meta-label keys with
+   `&'static str` constants, added a `Cow<'_, str>` ASCII fast path to
+   `sanitize_label_name` + exact-capacity `prefixed_key`, eliminated the
+   `__meta_kubernetes_address` BTreeMap insert+remove round-trip in
+   `single_target`, changed `all_containers` to a zero-alloc iterator, merged
+   pod labels directly via `insert_pod_labels` (no temporary `BTreeMap` per
+   endpoint), fast-pathed `pod_ready` / booleans, and formatted endpoint port
+   numbers once instead of three times.
+* Covered by `reflector_cache_shares_live_entries_and_aborts_on_last_drop`,
+  `strip_for_discovery_preserves_target_groups_and_drops_heavy_fields`, and all
+  existing `sd_k8s::targets` tests.
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
