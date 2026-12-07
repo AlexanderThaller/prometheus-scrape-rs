@@ -62,6 +62,17 @@ const REPORT_METRIC_NAMES: [&str; 5] = [
     "scrape_series_added",
 ];
 
+/// Per-job HTTP request settings applied to requests issued on a shared
+/// [`reqwest::Client`]. Stored once per job behind an `Arc` so targets share
+/// pre-parsed header values while jobs with matching `TlsConfig` share one
+/// TLS root store, DNS resolver, and connection pool.
+struct JobHttpConfig {
+    timeout: Duration,
+    accept: reqwest::header::HeaderValue,
+    timeout_header: reqwest::header::HeaderValue,
+    authorization: Option<reqwest::header::HeaderValue>,
+}
+
 /// Spawn one manager task per scrape job. Tasks stop when `shutdown` flips
 /// to true.
 ///
@@ -81,26 +92,40 @@ pub fn spawn_jobs(
         .iter()
         .map(|(name, value)| Label::new(name.clone(), value.clone()))
         .collect();
+    let mut client_pool = crate::auth::ClientPool::default();
 
-    config
-        .scrape_configs
-        .iter()
-        .map(|job| {
-            let job = Arc::new(job.clone());
-            let global = config.global.clone();
-            let remote_write = remote_write.clone();
-            let shutdown = shutdown.clone();
-            let external_labels = Arc::clone(&external_labels);
-            tokio::spawn(run_job(
-                job,
-                global,
-                external_labels,
-                remote_write,
-                shutdown,
-                track_staleness,
-            ))
-        })
-        .collect()
+    let mut handles = Vec::with_capacity(config.scrape_configs.len());
+    for job in &config.scrape_configs {
+        let client = match client_pool.get_or_build(&job.tls_config) {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
+                continue;
+            }
+        };
+        let job = Arc::new(job.clone());
+        let global = config.global.clone();
+        let remote_write = remote_write.clone();
+        let shutdown = shutdown.clone();
+        let external_labels = Arc::clone(&external_labels);
+        handles.push(tokio::spawn(run_job(
+            job,
+            global,
+            client,
+            external_labels,
+            remote_write,
+            shutdown,
+            track_staleness,
+        )));
+    }
+    if !client_pool.is_empty() {
+        debug!(
+            jobs = handles.len(),
+            http_clients = client_pool.len(),
+            "scrape jobs initialized with shared HTTP clients"
+        );
+    }
+    handles
 }
 
 const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
@@ -109,6 +134,7 @@ const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
+    client: reqwest::Client,
     external_labels: Arc<[Label]>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
@@ -127,36 +153,28 @@ async fn run_job(
         }
     };
     let timeout = job.timeout(&global);
-    let mut default_headers = reqwest::header::HeaderMap::new();
-    match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
-        Ok(accept) => {
-            default_headers.insert(reqwest::header::ACCEPT, accept);
-        }
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
-            return;
-        }
-    }
-    match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
-        Ok(timeout_header) => {
-            default_headers.insert(HEADER_SCRAPE_TIMEOUT, timeout_header);
-        }
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
-            return;
-        }
-    }
-    if let Some(auth) = credentials.header_value() {
-        default_headers.insert(reqwest::header::AUTHORIZATION, auth.clone());
-    }
-    let client =
-        match crate::auth::build_client_with_headers(timeout, &job.tls_config, default_headers) {
-            Ok(client) => client,
+    let accept =
+        match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
+            Ok(accept) => accept,
             Err(err) => {
-                warn!(job = job.job_name, %err, "cannot build HTTP client; job disabled");
+                warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
                 return;
             }
         };
+    let timeout_header =
+        match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
+            Ok(timeout_header) => timeout_header,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
+                return;
+            }
+        };
+    let http = Arc::new(JobHttpConfig {
+        timeout,
+        accept,
+        timeout_header,
+        authorization: credentials.header_value().cloned(),
+    });
 
     let (mut groups_rx, _sd_tasks) = crate::sd::watch(&job);
     // Running scrape loops keyed by target identity. On discovery change,
@@ -190,6 +208,7 @@ async fn run_job(
                 let handle = tokio::spawn(scrape_loop(
                     Arc::new(target),
                     client.clone(),
+                    Arc::clone(&http),
                     remote_write.clone(),
                     shutdown.clone(),
                     removed_rx,
@@ -536,6 +555,7 @@ fn parse_body(
 async fn scrape_loop(
     target: Arc<Target>,
     client: reqwest::Client,
+    http: Arc<JobHttpConfig>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
@@ -587,7 +607,7 @@ async fn scrape_loop(
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &mut scratch).await;
+        let outcome = scrape_once(&target, &client, &http, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -1099,11 +1119,12 @@ struct ScrapeOutcome {
 async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
+    http: &JobHttpConfig,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, scratch.last_body_len).await;
+    let result = fetch(target, client, http, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -1215,9 +1236,10 @@ fn append_report_series(
 async fn fetch(
     target: &Target,
     client: &reqwest::Client,
+    http: &JobHttpConfig,
     last_body_len: usize,
 ) -> anyhow::Result<ScrapeBody> {
-    let builder = if let Some(url) = &target.request_url {
+    let mut builder = if let Some(url) = &target.request_url {
         client.get(url.clone())
     } else {
         let mut builder = client.get(&target.url);
@@ -1226,6 +1248,13 @@ async fn fetch(
         }
         builder
     };
+    builder = builder
+        .timeout(http.timeout)
+        .header(reqwest::header::ACCEPT, http.accept.clone())
+        .header(HEADER_SCRAPE_TIMEOUT, http.timeout_header.clone());
+    if let Some(auth) = &http.authorization {
+        builder = builder.header(reqwest::header::AUTHORIZATION, auth.clone());
+    }
     let mut response = builder.send().await?;
     let status = response.status();
     if !status.is_success() {

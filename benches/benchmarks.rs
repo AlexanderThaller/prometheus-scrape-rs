@@ -840,6 +840,59 @@ fn bench_staleness(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_client_pool(c: &mut Criterion) {
+    use std::time::Duration;
+
+    use prometheus_scrape_rs::{
+        auth::{
+            ClientPool,
+            build_scrape_client,
+        },
+        config::TlsConfig,
+    };
+
+    // 50 scrape jobs: 48 with default TLS + 2 with insecure_skip_verify,
+    // matching a typical prometheus-operator cluster.
+    let jobs: Vec<TlsConfig> = (0..50)
+        .map(|i| TlsConfig {
+            insecure_skip_verify: i >= 48,
+            ..TlsConfig::default()
+        })
+        .collect();
+
+    let mut group = c.benchmark_group("client_pool");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(jobs.len() as u64));
+
+    group.bench_function("build_50_jobs_unpooled", |b| {
+        b.iter(|| {
+            let clients: Vec<_> = black_box(&jobs)
+                .iter()
+                .map(|tls| {
+                    prometheus_scrape_rs::auth::build_client(Duration::from_secs(10), tls)
+                        .expect("builds")
+                })
+                .collect();
+            black_box(clients.len())
+        });
+    });
+
+    group.bench_function("build_50_jobs_pooled", |b| {
+        b.iter(|| {
+            let mut pool = ClientPool::default();
+            let clients: Vec<_> = black_box(&jobs)
+                .iter()
+                .map(|tls| pool.get_or_build(tls).expect("builds"))
+                .collect();
+            black_box((clients.len(), pool.len()))
+        });
+    });
+
+    // Ensure `build_scrape_client` stays directly benchmarked/reachable too.
+    let _ = build_scrape_client(&TlsConfig::default());
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parser,
@@ -852,6 +905,7 @@ criterion_group!(
     bench_full_pipeline,
     bench_sender_coalesce,
     bench_sender_fanout,
-    bench_staleness
+    bench_staleness,
+    bench_client_pool
 );
 criterion_main!(benches);

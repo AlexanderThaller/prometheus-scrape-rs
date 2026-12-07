@@ -251,6 +251,41 @@ Files: `src/scrape.rs`, `benches/benchmarks.rs`.
 | *`−71.0%`* (`3.45×`)
 |===
 
+=== 5. Shared scrape HTTP clients (`ClientPool` keyed by `TlsConfig`) — *done, 48× faster startup/reload & 25× fewer TLS stores / DNS resolvers at 50 jobs*
+
+Files: `src/config.rs`, `src/auth.rs`, `src/scrape.rs`, `benches/benchmarks.rs`.
+
+* *`ClientPool` keyed by `TlsConfig`:*
+** Derived `PartialEq, Eq, Hash` on `TlsConfig` and added
+   `auth::build_scrape_client` + `auth::ClientPool` (`HashMap<TlsConfig, reqwest::Client>`).
+** Previously, `scrape::run_job` built an independent `reqwest::Client` per
+   scrape job — initializing a separate rustls root certificate store, parsing
+   `ca_file` from disk, spawning an independent `hickory-resolver` DNS cache,
+   and maintaining an isolated HTTP keep-alive connection pool for every single
+   job in a prometheus-operator configuration.
+** `scrape::spawn_jobs` now populates one `ClientPool` per configuration
+   generation (so `SIGHUP` reloads still pick up rotated CA files on disk) and
+   passes the shared `reqwest::Client` into each `run_job`. Per-job timeout and
+   pre-parsed `Accept`, `X-Prometheus-Scrape-Timeout-Seconds`, and optional
+   `Authorization` `HeaderValue`s live in a job-shared `Arc<JobHttpConfig>` and
+   are attached in `fetch`.
+* Covered by `client_pool_shares_by_tls_config_and_isolates_errors` and all
+  existing e2e scrape tests.
+
+==== Measurements
+
+*Criterion comparison (`-C target-cpu=x86-64-v3`), initializing 50 scrape jobs (48 default TLS + 2 `insecure_skip_verify`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Unpooled (50 clients) | Pooled (2 clients) | Speedup
+
+| `client_pool/build_50_jobs`
+| `31.96 ms`
+| *`665.1 µs`*
+| *`−97.9%`* (`48.0×`)
+|===
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
