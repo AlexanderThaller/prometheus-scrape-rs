@@ -633,6 +633,124 @@ Files: `src/remote_write.rs`, `src/batch.rs`, `benches/benchmarks.rs`.
 | *`−17.9%`*
 |===
 
+=== 8. Streaming protobuf exposition parser: direct wire decoder, hoisted per-family symbols, `FloatSymCache` & deferred UTF-8 — *done, −54.9%..−55.7% (`2.22×–2.26×`)*
+
+Files: `src/protobuf.rs`, `src/hash.rs`.
+
+* *Zero-AST streaming wire decoder (`src/protobuf.rs`):*
+** Replaced `parse_batch_with_options`'s `dto::MetricFamily::merge_length_delimited`
+   path (which allocated temporary `dto::MetricFamily`, `Vec<dto::Metric>`,
+   `Vec<dto::LabelPair>`, two `String`s per label, `Vec<dto::Bucket>`, and a
+   second `Vec<BucketSpan>` per native histogram) with a direct slice-based
+   wire decoder feeding [`SeriesBatch`] via reusable `StreamParseState` scratch
+   buffers.
+** Handles arbitrary protobuf field ordering (scanning `MetricFamily` into a
+   reused `metric_slices: Vec<&[u8]>` first so `name` and `type` follow proto2
+   last-wins semantics even if emitted after `metric`), packed and unpacked
+   `repeated sint64`/`double`, unknown-field skipping, and legacy groups.
+** Decodes native histogram `BucketSpan`s directly into `model::BucketSpan`
+   and moves `spans`/`deltas`/`counts` straight into `Histogram`, pre-reserving
+   `batch.histograms` per native family and `deltas` (`>= 8`) on first unpacked
+   varint push.
+* *Hoisted per-family symbols & `FloatSymCache`:*
+** Hoists `"le"`, `"+Inf"`, and `"quantile"` once per scrape and
+   `{name}_count`, `{name}_sum`, and `{name}_bucket` once per family via
+   `FamilyDerivedSyms` instead of re-concatenating and re-interning on every
+   series/bucket.
+** Added a 64-entry stack-resident direct-mapped `FloatSymCache` keyed by
+   `f64::to_bits()` (with dedicated `NaN` slot and distinct `+0.0`/`-0.0`
+   entries), eliminating repeated `format_float` and `StringInterner::intern`
+   calls across classic histogram `le` bounds and summary `quantile` labels.
+* *Wire fast paths, deferred UTF-8 & prefix identity hashing (`src/protobuf.rs`, `src/hash.rs`):*
+** Added fast paths for the standard `[0x0a, nlen, ..., 0x12, vlen, ...]`
+   `LabelPair` layout and 9-byte `[0x09, f64]` scalar messages.
+** `populate_base_labels_raw` compares raw wire bytes against the previous
+   metric's interned label name and value in `batch.arena`, skipping both
+   `std::str::from_utf8` and `StringInterner::intern` whenever consecutive
+   metrics share a label name/value.
+** Derived `Clone, Copy` on `FxHasher` so classic histogram buckets and summary
+   quantiles hash their shared label prefix once per metric instead of once per
+   bucket/quantile (producing bit-identical staleness identity hashes).
+* Covered by `parse_batch_matches_owned_parse_on_mixed_metrics` and
+  `streaming_parse_batch_handles_out_of_order_fields_packed_repeated_and_errors`.
+
+==== Measurements
+
+*Criterion comparison vs `round8-base` (`-C target-cpu=x86-64-v3`; machine under
+light concurrent use):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | After #8 | Delta vs `round8-base`
+
+| `batch/protobuf_parse_mixed_metrics` (dedicated run)
+| `161.40 µs` (`225.5 MiB/s`)
+| *`71.38 µs` (`509.8 MiB/s`)*
+| *`−55.7% (2.26×)`*
+
+| `batch/protobuf_parse_mixed_metrics` (full sweep)
+| `161.40 µs` (`225.5 MiB/s`)
+| *`72.63 µs` (`501.0 MiB/s`)*
+| *`−54.9% (2.22×)`*
+|===
+
+== Round 8 summary (`round8-base` `85d97e7` → final)
+
+Final full Criterion sweep on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`,
+`mimalloc`, 1–3% outliers, p = 0.00 on all benchmarks):
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round8-base` | Final Round 8 | Delta
+
+| `batch/parse_1000_series`
+| `62.70 µs` (`1.020 GiB/s`)
+| *`45.11 µs` (`1.418 GiB/s`)*
+| *`−28.3% (1.39×)`*
+
+| `batch/parse_10000_series`
+| `660.97 µs` (`1,019.5 MiB/s`)
+| *`482.86 µs` (`1.363 GiB/s`)*
+| *`−26.8% (1.37×)`*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `161.40 µs` (`225.46 MiB/s`)
+| *`72.63 µs` (`501.01 MiB/s`)*
+| *`−54.9% (2.22×)`*
+
+| `batch/rw2_cilium_encode_only`
+| `74.16 µs` (`27.02 Melem/s`)
+| *`47.19 µs` (`42.47 Melem/s`)*
+| *`−36.7% (1.57×)`*
+
+| `batch/rw2_cilium_snappy`
+| `123.93 µs` (`16.17 Melem/s`)
+| *`100.03 µs` (`20.03 Melem/s`)*
+| *`−21.6% (1.24×)`*
+
+| `batch/rw1_2000_series_snappy`
+| `152.67 µs` (`13.10 Melem/s`)
+| *`112.46 µs` (`17.79 Melem/s`)*
+| *`−26.7% (1.36×)`*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `579.60 µs` (`385.20 MiB/s`)
+| *`485.56 µs` (`459.80 MiB/s`)*
+| *`−16.1% (1.19×)`*
+|===
+
+Additional non-baseline wins from this round:
+
+* Deploy binary (`deploy` profile, LTO, CGU=1) with updated RW2+protobuf PGO:
+  *`−3.2%`* vs old V1-only PGO (*`−8.1%`* vs no-PGO).
+* Pre-parsed HTTP URLs, default headers, and credentials: *`−93.8%`* scrape GET
+  request build, *`−90.3%`* RW2 POST request build.
+* Retained staleness body heap footprint: *`−87.1%` (`7.75×` smaller)* across
+  all 7 corpus files (`2.13 MiB → 281.2 KiB`).
+* Multi-target coalesced remote-write sender: *`−31.2%`* RW2, *`−41.8%`* RW1,
+  *`−99.8%`* 3-endpoint fan-out, plus concurrent `max_shards`-bounded HTTP
+  delivery.
+
 == Verification
 
 * `cargo +nightly fmt --all -- --check`: clean.
@@ -650,5 +768,6 @@ Files: `src/remote_write.rs`, `src/batch.rs`, `benches/benchmarks.rs`.
   `literal_alternation_large_binary_search_matches_regex`,
   `encode_v1_and_v2_segments_match_merged_encoding`,
   `pending_queue_slices_across_chunks_without_copying`,
-  `send_batch_fans_out_zero_copy_arc_to_multiple_endpoints`, and
-  `concurrent_delivery_runs_in_parallel_and_pauses_on_retry`.
+  `send_batch_fans_out_zero_copy_arc_to_multiple_endpoints`,
+  `concurrent_delivery_runs_in_parallel_and_pauses_on_retry`, and
+  `streaming_parse_batch_handles_out_of_order_fields_packed_repeated_and_errors`.

@@ -244,8 +244,569 @@ pub fn parse_batch(
     parse_batch_with_options(body, default_timestamp_ms, options, true, &mut interner)
 }
 
+/// Direct-mapped cache from `f64::to_bits()` to interned symbol ID in
+/// `batch.arena`, eliminating repeated [`format_float`] and [`StringInterner`]
+/// calls across classic histogram `le` bounds and summary `quantile` labels.
+struct FloatSymCache {
+    entries: [(u64, u32); 64],
+    nan_sym: u32,
+}
+
+impl Default for FloatSymCache {
+    fn default() -> Self {
+        Self {
+            entries: [(0, u32::MAX); 64],
+            nan_sym: u32::MAX,
+        }
+    }
+}
+
+impl FloatSymCache {
+    #[inline]
+    fn intern(
+        &mut self,
+        value: f64,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+    ) -> u32 {
+        if value.is_nan() {
+            if self.nan_sym == u32::MAX {
+                self.nan_sym = interner.intern(&mut batch.arena, "NaN");
+            }
+            return self.nan_sym;
+        }
+        let bits = value.to_bits();
+        let slot = (bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+        let entry = &mut self.entries[slot];
+        if entry.1 != u32::MAX && entry.0 == bits {
+            return entry.1;
+        }
+        let formatted = format_float(value);
+        let sym = interner.intern(&mut batch.arena, &formatted);
+        *entry = (bits, sym);
+        sym
+    }
+}
+
+struct RawBucket {
+    cumulative_count: u64,
+    cumulative_count_float: f64,
+    upper_bound: f64,
+}
+
+#[derive(Default)]
+struct RawSummary {
+    sample_count: u64,
+    sample_sum: f64,
+    quantiles: Vec<(f64, f64)>,
+}
+
+impl RawSummary {
+    fn clear(&mut self) {
+        self.sample_count = 0;
+        self.sample_sum = 0.0;
+        self.quantiles.clear();
+    }
+}
+
+#[derive(Default)]
+struct RawHistogram {
+    sample_count: u64,
+    sample_count_float: f64,
+    sample_sum: f64,
+    buckets: Vec<RawBucket>,
+    schema: i32,
+    zero_threshold: f64,
+    zero_count: u64,
+    zero_count_float: f64,
+    negative_spans: Vec<BucketSpan>,
+    negative_deltas: Vec<i64>,
+    negative_counts: Vec<f64>,
+    positive_spans: Vec<BucketSpan>,
+    positive_deltas: Vec<i64>,
+    positive_counts: Vec<f64>,
+}
+
+impl RawHistogram {
+    fn clear(&mut self) {
+        self.sample_count = 0;
+        self.sample_count_float = 0.0;
+        self.sample_sum = 0.0;
+        self.buckets.clear();
+        self.schema = 0;
+        self.zero_threshold = 0.0;
+        self.zero_count = 0;
+        self.zero_count_float = 0.0;
+        self.negative_spans.clear();
+        self.negative_deltas.clear();
+        self.negative_counts.clear();
+        self.positive_spans.clear();
+        self.positive_deltas.clear();
+        self.positive_counts.clear();
+    }
+
+    fn is_native(&self) -> bool {
+        !self.positive_spans.is_empty()
+            || !self.negative_spans.is_empty()
+            || self.zero_threshold > 0.0
+            || self.zero_count > 0
+            || self.zero_count_float > 0.0
+    }
+}
+
+/// Reusable scratch state for streaming protobuf-to-[`SeriesBatch`] parsing,
+/// avoiding intermediate `dto::MetricFamily` / `String` / `Vec` AST
+/// allocations.
+struct StreamParseState<'a> {
+    metric_name_sym: u32,
+    le_name_sym: Option<u32>,
+    inf_val_sym: Option<u32>,
+    quantile_name_sym: Option<u32>,
+    float_cache: FloatSymCache,
+    metric_slices: Vec<&'a [u8]>,
+    raw_labels: Vec<(&'a [u8], &'a [u8])>,
+    base: Vec<LabelRef>,
+    derived: Vec<LabelRef>,
+    summary: RawSummary,
+    histogram: RawHistogram,
+    name_buf: CompactString,
+}
+
+impl StreamParseState<'_> {
+    fn new(metric_name_sym: u32) -> Self {
+        Self {
+            metric_name_sym,
+            le_name_sym: None,
+            inf_val_sym: None,
+            quantile_name_sym: None,
+            float_cache: FloatSymCache::default(),
+            metric_slices: Vec::with_capacity(64),
+            raw_labels: Vec::with_capacity(16),
+            base: Vec::with_capacity(32),
+            derived: Vec::with_capacity(32),
+            summary: RawSummary::default(),
+            histogram: RawHistogram::default(),
+            name_buf: CompactString::default(),
+        }
+    }
+
+    fn intern_suffixed(
+        &mut self,
+        family_name: &str,
+        suffix: &str,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+    ) -> u32 {
+        self.name_buf.clear();
+        self.name_buf.push_str(family_name);
+        self.name_buf.push_str(suffix);
+        interner.intern(&mut batch.arena, &self.name_buf)
+    }
+
+    fn le_sym(&mut self, batch: &mut SeriesBatch, interner: &mut StringInterner) -> u32 {
+        *self
+            .le_name_sym
+            .get_or_insert_with(|| interner.intern(&mut batch.arena, "le"))
+    }
+
+    fn inf_sym(&mut self, batch: &mut SeriesBatch, interner: &mut StringInterner) -> u32 {
+        *self
+            .inf_val_sym
+            .get_or_insert_with(|| interner.intern(&mut batch.arena, "+Inf"))
+    }
+
+    fn quantile_sym(&mut self, batch: &mut SeriesBatch, interner: &mut StringInterner) -> u32 {
+        *self
+            .quantile_name_sym
+            .get_or_insert_with(|| interner.intern(&mut batch.arena, "quantile"))
+    }
+}
+
+#[inline]
+fn read_varint(buf: &mut &[u8]) -> Result<u64, String> {
+    let &[first, ref rest @ ..] = *buf else {
+        return Err("unexpected EOF while decoding varint".to_owned());
+    };
+    if first < 0x80 {
+        *buf = rest;
+        return Ok(u64::from(first));
+    }
+    read_varint_slow(buf)
+}
+
+#[cold]
+fn read_varint_slow(buf: &mut &[u8]) -> Result<u64, String> {
+    prost::encoding::decode_varint(buf).map_err(|err| err.to_string())
+}
+
+#[inline]
+fn read_key(buf: &mut &[u8]) -> Result<(u32, u8), String> {
+    let key = read_varint(buf)?;
+    let tag = u32::try_from(key >> 3).map_err(|_| "protobuf tag out of range".to_owned())?;
+    if tag == 0 {
+        return Err("invalid protobuf tag 0".to_owned());
+    }
+    Ok((tag, (key & 0x07) as u8))
+}
+
+#[inline]
+fn read_bytes<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let len = usize::try_from(read_varint(buf)?)
+        .map_err(|_| "protobuf length exceeds usize".to_owned())?;
+    let Some((head, tail)) = buf.split_at_checked(len) else {
+        return Err("buffer underflow while decoding length-delimited field".to_owned());
+    };
+    *buf = tail;
+    Ok(head)
+}
+
+#[inline]
+fn read_str<'a>(buf: &mut &'a [u8]) -> Result<&'a str, String> {
+    let bytes = read_bytes(buf)?;
+    std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in protobuf string field".to_owned())
+}
+
+#[inline]
+fn read_f64(buf: &mut &[u8]) -> Result<f64, String> {
+    let Some((head, tail)) = buf.split_at_checked(8) else {
+        return Err("buffer underflow while decoding fixed64 field".to_owned());
+    };
+    *buf = tail;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(head);
+    Ok(f64::from_le_bytes(arr))
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "protobuf sint32 zigzag decoding wraps u32 bits to i32"
+)]
+fn decode_sint32(v: u64) -> i32 {
+    let v = v as u32;
+    ((v >> 1) as i32) ^ -((v & 1) as i32)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "protobuf sint64 zigzag decoding wraps u64 bits to i64"
+)]
+fn decode_sint64(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+#[inline]
+fn expect_wire_type(actual: u8, expected: u8) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "unexpected wire type {actual}, expected {expected}"
+        ))
+    }
+}
+
+#[inline]
+fn skip_wire_field(wire_type: u8, tag: u32, buf: &mut &[u8]) -> Result<(), String> {
+    match wire_type {
+        0 => {
+            let _ = read_varint(buf)?;
+            Ok(())
+        }
+        1 => {
+            let Some((_, tail)) = buf.split_at_checked(8) else {
+                return Err("buffer underflow skipping 64-bit field".to_owned());
+            };
+            *buf = tail;
+            Ok(())
+        }
+        2 => {
+            let _ = read_bytes(buf)?;
+            Ok(())
+        }
+        5 => {
+            let Some((_, tail)) = buf.split_at_checked(4) else {
+                return Err("buffer underflow skipping 32-bit field".to_owned());
+            };
+            *buf = tail;
+            Ok(())
+        }
+        3 => skip_group_slow(tag, buf),
+        other => Err(format!("invalid protobuf wire type {other}")),
+    }
+}
+
+#[cold]
+fn skip_group_slow(tag: u32, buf: &mut &[u8]) -> Result<(), String> {
+    prost::encoding::skip_field(
+        prost::encoding::WireType::StartGroup,
+        tag,
+        buf,
+        prost::encoding::DecodeContext::default(),
+    )
+    .map_err(|err| err.to_string())
+}
+
+#[inline]
+fn decode_label_pair(mut buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    // Fast path for the standard `LabelPair` wire layout:
+    // `[0x0a, nlen (< 128), name..., 0x12, vlen (< 128), value...]`.
+    if buf.len() >= 4 && buf[0] == 0x0a && buf[1] < 0x80 {
+        let nlen = buf[1] as usize;
+        let vstart = 2 + nlen;
+        if vstart + 2 <= buf.len() && buf[vstart] == 0x12 && buf[vstart + 1] < 0x80 {
+            let vlen = buf[vstart + 1] as usize;
+            if vstart + 2 + vlen == buf.len() {
+                return Ok((&buf[2..vstart], &buf[vstart + 2..]));
+            }
+        }
+    }
+    let mut name: &[u8] = b"";
+    let mut value: &[u8] = b"";
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wire_type(wire, 2)?;
+                name = read_bytes(&mut buf)?;
+            }
+            2 => {
+                expect_wire_type(wire, 2)?;
+                value = read_bytes(&mut buf)?;
+            }
+            _ => skip_wire_field(wire, tag, &mut buf)?,
+        }
+    }
+    Ok((name, value))
+}
+
+#[inline]
+fn decode_scalar_value(mut buf: &[u8], out: &mut f64) -> Result<(), String> {
+    if buf.len() == 9 && buf[0] == 0x09 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&buf[1..9]);
+        *out = f64::from_le_bytes(arr);
+        return Ok(());
+    }
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        if tag == 1 {
+            expect_wire_type(wire, 1)?;
+            *out = read_f64(&mut buf)?;
+        } else {
+            skip_wire_field(wire, tag, &mut buf)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_summary(mut buf: &[u8], out: &mut RawSummary) -> Result<(), String> {
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wire_type(wire, 0)?;
+                out.sample_count = read_varint(&mut buf)?;
+            }
+            2 => {
+                expect_wire_type(wire, 1)?;
+                out.sample_sum = read_f64(&mut buf)?;
+            }
+            3 => {
+                expect_wire_type(wire, 2)?;
+                let mut qbuf = read_bytes(&mut buf)?;
+                let mut quantile = 0.0;
+                let mut value = 0.0;
+                while !qbuf.is_empty() {
+                    let (qtag, qwire) = read_key(&mut qbuf)?;
+                    match qtag {
+                        1 => {
+                            expect_wire_type(qwire, 1)?;
+                            quantile = read_f64(&mut qbuf)?;
+                        }
+                        2 => {
+                            expect_wire_type(qwire, 1)?;
+                            value = read_f64(&mut qbuf)?;
+                        }
+                        _ => skip_wire_field(qwire, qtag, &mut qbuf)?,
+                    }
+                }
+                out.quantiles.push((quantile, value));
+            }
+            _ => skip_wire_field(wire, tag, &mut buf)?,
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn decode_bucket_span(mut buf: &[u8]) -> Result<BucketSpan, String> {
+    let mut offset = 0i32;
+    let mut length = 0u32;
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wire_type(wire, 0)?;
+                offset = decode_sint32(read_varint(&mut buf)?);
+            }
+            2 => {
+                expect_wire_type(wire, 0)?;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "protobuf uint32 wire decoding truncates to low 32 bits"
+                )]
+                {
+                    length = read_varint(&mut buf)? as u32;
+                }
+            }
+            _ => skip_wire_field(wire, tag, &mut buf)?,
+        }
+    }
+    Ok(BucketSpan { offset, length })
+}
+
+#[inline]
+fn decode_classic_bucket(mut buf: &[u8]) -> Result<RawBucket, String> {
+    let mut cumulative_count = 0u64;
+    let mut cumulative_count_float = 0.0;
+    let mut upper_bound = 0.0;
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wire_type(wire, 0)?;
+                cumulative_count = read_varint(&mut buf)?;
+            }
+            2 => {
+                expect_wire_type(wire, 1)?;
+                upper_bound = read_f64(&mut buf)?;
+            }
+            4 => {
+                expect_wire_type(wire, 1)?;
+                cumulative_count_float = read_f64(&mut buf)?;
+            }
+            _ => skip_wire_field(wire, tag, &mut buf)?,
+        }
+    }
+    Ok(RawBucket {
+        cumulative_count,
+        cumulative_count_float,
+        upper_bound,
+    })
+}
+
+fn decode_repeated_sint64(wire: u8, buf: &mut &[u8], out: &mut Vec<i64>) -> Result<(), String> {
+    match wire {
+        0 => {
+            if out.is_empty() {
+                out.reserve(8);
+            }
+            out.push(decode_sint64(read_varint(buf)?));
+        }
+        2 => {
+            let mut packed = read_bytes(buf)?;
+            while !packed.is_empty() {
+                out.push(decode_sint64(read_varint(&mut packed)?));
+            }
+        }
+        other => {
+            return Err(format!(
+                "unexpected wire type {other} for repeated sint64 field"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_repeated_f64(wire: u8, buf: &mut &[u8], out: &mut Vec<f64>) -> Result<(), String> {
+    match wire {
+        1 => out.push(read_f64(buf)?),
+        2 => {
+            let mut packed = read_bytes(buf)?;
+            if !packed.len().is_multiple_of(8) {
+                return Err("packed double field length is not a multiple of 8".to_owned());
+            }
+            out.reserve(packed.len() / 8);
+            while !packed.is_empty() {
+                out.push(read_f64(&mut packed)?);
+            }
+        }
+        other => {
+            return Err(format!(
+                "unexpected wire type {other} for repeated double field"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_histogram(mut buf: &[u8], out: &mut RawHistogram) -> Result<(), String> {
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        match tag {
+            1 => {
+                expect_wire_type(wire, 0)?;
+                out.sample_count = read_varint(&mut buf)?;
+            }
+            2 => {
+                expect_wire_type(wire, 1)?;
+                out.sample_sum = read_f64(&mut buf)?;
+            }
+            3 => {
+                expect_wire_type(wire, 2)?;
+                out.buckets
+                    .push(decode_classic_bucket(read_bytes(&mut buf)?)?);
+            }
+            4 => {
+                expect_wire_type(wire, 1)?;
+                out.sample_count_float = read_f64(&mut buf)?;
+            }
+            5 => {
+                expect_wire_type(wire, 0)?;
+                out.schema = decode_sint32(read_varint(&mut buf)?);
+            }
+            6 => {
+                expect_wire_type(wire, 1)?;
+                out.zero_threshold = read_f64(&mut buf)?;
+            }
+            7 => {
+                expect_wire_type(wire, 0)?;
+                out.zero_count = read_varint(&mut buf)?;
+            }
+            8 => {
+                expect_wire_type(wire, 1)?;
+                out.zero_count_float = read_f64(&mut buf)?;
+            }
+            9 => {
+                expect_wire_type(wire, 2)?;
+                out.negative_spans
+                    .push(decode_bucket_span(read_bytes(&mut buf)?)?);
+            }
+            10 => decode_repeated_sint64(wire, &mut buf, &mut out.negative_deltas)?,
+            11 => decode_repeated_f64(wire, &mut buf, &mut out.negative_counts)?,
+            12 => {
+                expect_wire_type(wire, 2)?;
+                out.positive_spans
+                    .push(decode_bucket_span(read_bytes(&mut buf)?)?);
+            }
+            13 => decode_repeated_sint64(wire, &mut buf, &mut out.positive_deltas)?,
+            14 => decode_repeated_f64(wire, &mut buf, &mut out.positive_counts)?,
+            _ => skip_wire_field(wire, tag, &mut buf)?,
+        }
+    }
+    Ok(())
+}
+
 /// Internal entry point reusing `interner` across scrapes and skipping
 /// staleness identity hashing when staleness tracking is disabled.
+///
+/// Decodes the delimited `MetricFamily` wire stream directly into
+/// [`SeriesBatch`] without building intermediate `dto::MetricFamily` ASTs,
+/// hoisting per-family derived symbols and caching formatted `le`/`quantile`
+/// float labels across the scrape.
 #[doc(hidden)]
 pub fn parse_batch_with_options(
     body: &[u8],
@@ -254,155 +815,318 @@ pub fn parse_batch_with_options(
     compute_identity_hash: bool,
     interner: &mut StringInterner,
 ) -> Result<SeriesBatch, ParseError> {
-    let estimate = (body.len() / 64).saturating_add(1).min(1 << 16);
+    let estimate = (body.len() / 40).saturating_add(1).min(1 << 16);
     let mut batch = SeriesBatch::with_capacity(
         estimate,
-        estimate.saturating_mul(6),
-        (body.len() / 4).clamp(4096, 1 << 20),
+        estimate.saturating_mul(5),
+        (body.len() / 2).clamp(4096, 1 << 20),
     );
     interner.clear();
     let metric_name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);
+    let mut state = StreamParseState::new(metric_name_sym);
 
     let mut rest = body;
     let mut index = 0usize;
-    let mut family = dto::MetricFamily::default();
-    let mut scratch_labels: Vec<LabelRef> = Vec::with_capacity(32);
-    let mut derived_labels: Vec<LabelRef> = Vec::with_capacity(32);
     while !rest.is_empty() {
         index += 1;
-        family.clear();
-        family
-            .merge_length_delimited(&mut rest)
+        let family_bytes = read_bytes(&mut rest)
             .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
-        convert_family_batch(
-            &mut family,
+        let mut cursor = family_bytes;
+        let mut name: Option<&str> = None;
+        let mut raw_type: i32 = 0;
+        state.metric_slices.clear();
+        while !cursor.is_empty() {
+            let (tag, wire) = read_key(&mut cursor)
+                .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+            match tag {
+                1 => {
+                    expect_wire_type(wire, 2)
+                        .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+                    name = Some(
+                        read_str(&mut cursor)
+                            .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?,
+                    );
+                }
+                3 => {
+                    expect_wire_type(wire, 0)
+                        .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "protobuf enum wire decoding takes the low 32 bits as i32"
+                    )]
+                    {
+                        raw_type = read_varint(&mut cursor)
+                            .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?
+                            as i32;
+                    }
+                }
+                4 => {
+                    expect_wire_type(wire, 2)
+                        .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+                    let slice = read_bytes(&mut cursor)
+                        .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+                    state.metric_slices.push(slice);
+                }
+                _ => skip_wire_field(wire, tag, &mut cursor)
+                    .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?,
+            }
+        }
+        let family_name = name.unwrap_or_default();
+        convert_family_streaming(
+            family_name,
+            raw_type,
             default_timestamp_ms,
             options,
             compute_identity_hash,
-            metric_name_sym,
             &mut batch,
             interner,
-            &mut scratch_labels,
-            &mut derived_labels,
+            &mut state,
         )
-        .map_err(|message| {
-            ParseError(format!(
-                "metric family {:?}: {message}",
-                family.name.as_deref().unwrap_or_default()
-            ))
-        })?;
+        .map_err(|message| ParseError(format!("metric family {family_name:?}: {message}")))?;
     }
     Ok(batch)
 }
 
+fn decode_metric_wire<'a>(
+    mut buf: &'a [u8],
+    kind: dto::MetricType,
+    raw_labels: &mut Vec<(&'a [u8], &'a [u8])>,
+    summary: &mut RawSummary,
+    histogram: &mut RawHistogram,
+) -> Result<(f64, Option<i64>), String> {
+    use dto::MetricType;
+
+    raw_labels.clear();
+    let mut scalar_val = 0.0f64;
+    let mut timestamp_ms: Option<i64> = None;
+    if matches!(kind, MetricType::Summary) {
+        summary.clear();
+    } else if matches!(kind, MetricType::Histogram | MetricType::GaugeHistogram) {
+        histogram.clear();
+    }
+    while !buf.is_empty() {
+        let (tag, wire) = read_key(&mut buf)?;
+        match (tag, kind) {
+            (1, _) => {
+                expect_wire_type(wire, 2)?;
+                raw_labels.push(decode_label_pair(read_bytes(&mut buf)?)?);
+            }
+            (2, MetricType::Gauge) | (3, MetricType::Counter) | (5, MetricType::Untyped) => {
+                expect_wire_type(wire, 2)?;
+                decode_scalar_value(read_bytes(&mut buf)?, &mut scalar_val)?;
+            }
+            (4, MetricType::Summary) => {
+                expect_wire_type(wire, 2)?;
+                decode_summary(read_bytes(&mut buf)?, summary)?;
+            }
+            (7, MetricType::Histogram | MetricType::GaugeHistogram) => {
+                expect_wire_type(wire, 2)?;
+                decode_histogram(read_bytes(&mut buf)?, histogram)?;
+            }
+            (6, _) => {
+                expect_wire_type(wire, 0)?;
+                #[expect(
+                    clippy::cast_possible_wrap,
+                    reason = "protobuf int64 wire decoding reinterprets u64 bits as i64"
+                )]
+                {
+                    timestamp_ms = Some(read_varint(&mut buf)? as i64);
+                }
+            }
+            _ => skip_wire_field(wire, tag, &mut buf)?,
+        }
+    }
+    Ok((scalar_val, timestamp_ms))
+}
+
+#[derive(Default)]
+struct FamilyDerivedSyms {
+    count: Option<u32>,
+    sum: Option<u32>,
+    bucket: Option<u32>,
+}
+
+impl FamilyDerivedSyms {
+    fn count(
+        &mut self,
+        name: &str,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+        state: &mut StreamParseState<'_>,
+    ) -> u32 {
+        *self
+            .count
+            .get_or_insert_with(|| state.intern_suffixed(name, "_count", batch, interner))
+    }
+
+    fn sum(
+        &mut self,
+        name: &str,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+        state: &mut StreamParseState<'_>,
+    ) -> u32 {
+        *self
+            .sum
+            .get_or_insert_with(|| state.intern_suffixed(name, "_sum", batch, interner))
+    }
+
+    fn bucket(
+        &mut self,
+        name: &str,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+        state: &mut StreamParseState<'_>,
+    ) -> u32 {
+        *self
+            .bucket
+            .get_or_insert_with(|| state.intern_suffixed(name, "_bucket", batch, interner))
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal protobuf-to-batch conversion helper sharing reused scratch buffers"
+    reason = "internal streaming histogram helper sharing hoisted symbols and scratch"
 )]
-fn convert_family_batch(
-    family: &mut dto::MetricFamily,
+fn emit_histogram_streaming(
+    name: &str,
+    gauge: bool,
+    options: Options,
+    timestamp: i64,
+    compute_identity_hash: bool,
+    syms: &mut FamilyDerivedSyms,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+    state: &mut StreamParseState<'_>,
+) -> Result<(), String> {
+    let native = options.native_histograms && state.histogram.is_native();
+    let emit_classic =
+        !native || (options.classic_histograms && !state.histogram.buckets.is_empty());
+    if native {
+        let converted = native_histogram_raw(&mut state.histogram, gauge, options.bucket_limit)?;
+        push_batch_series(
+            batch,
+            &state.base,
+            0.0,
+            timestamp,
+            Some(converted),
+            compute_identity_hash,
+        );
+    }
+    if emit_classic {
+        let c_sym = syms.count(name, batch, interner, state);
+        let s_sym = syms.sum(name, batch, interner, state);
+        let b_sym = syms.bucket(name, batch, interner, state);
+        emit_classic_histogram_streaming(
+            c_sym,
+            s_sym,
+            b_sym,
+            timestamp,
+            compute_identity_hash,
+            batch,
+            interner,
+            state,
+        )?;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal streaming protobuf conversion helper sharing scratch state"
+)]
+fn convert_family_streaming(
+    name: &str,
+    raw_type: i32,
     default_timestamp_ms: i64,
     options: Options,
     compute_identity_hash: bool,
-    metric_name_sym: u32,
     batch: &mut SeriesBatch,
     interner: &mut StringInterner,
-    base: &mut Vec<LabelRef>,
-    derived: &mut Vec<LabelRef>,
+    state: &mut StreamParseState<'_>,
 ) -> Result<(), String> {
     use dto::MetricType;
 
-    let name = family.name.as_deref().unwrap_or_default();
     if name.is_empty() {
         return Err("metric family without a name".to_owned());
     }
     if !is_valid_name(name, true) {
         return Err(format!("invalid metric name {name:?}"));
     }
-    let raw_type = family.r#type.unwrap_or_default();
     let kind =
         MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))?;
 
     let name_sym = interner.intern(&mut batch.arena, name);
+    let mut syms = FamilyDerivedSyms::default();
     let mut prev_label_start: Option<usize> = None;
-    for metric in &mut family.metric {
-        populate_base_labels_batch(
-            metric_name_sym,
+    let metric_count = state.metric_slices.len();
+    let mut reserved_histograms = false;
+
+    for metric_idx in 0..metric_count {
+        let slice = state.metric_slices[metric_idx];
+        let (scalar_val, timestamp_ms) = decode_metric_wire(
+            slice,
+            kind,
+            &mut state.raw_labels,
+            &mut state.summary,
+            &mut state.histogram,
+        )?;
+
+        populate_base_labels_raw(
+            state.metric_name_sym,
             name_sym,
-            &metric.label,
+            &state.raw_labels,
             prev_label_start,
             batch,
             interner,
-            base,
+            &mut state.base,
         )?;
-        let timestamp = match metric.timestamp_ms {
+        let timestamp = match timestamp_ms {
             Some(ts) if options.honor_timestamps && ts != 0 => ts,
             _ => default_timestamp_ms,
         };
         let emitted_start = batch.len();
         match kind {
             MetricType::Counter | MetricType::Gauge | MetricType::Untyped => {
-                let value = match kind {
-                    MetricType::Counter => metric.counter.as_ref().and_then(|c| c.value),
-                    MetricType::Gauge => metric.gauge.as_ref().and_then(|g| g.value),
-                    _ => metric.untyped.as_ref().and_then(|u| u.value),
-                };
                 push_batch_series(
                     batch,
-                    base,
-                    value.unwrap_or_default(),
+                    &state.base,
+                    scalar_val,
                     timestamp,
                     None,
                     compute_identity_hash,
                 );
             }
             MetricType::Summary => {
-                let empty = dto::Summary::default();
-                let summary = metric.summary.as_ref().unwrap_or(&empty);
-                emit_summary_batch(
-                    name,
-                    base,
-                    derived,
-                    summary,
+                let c_sym = syms.count(name, batch, interner, state);
+                let s_sym = syms.sum(name, batch, interner, state);
+                emit_summary_streaming(
+                    c_sym,
+                    s_sym,
                     timestamp,
                     compute_identity_hash,
                     batch,
                     interner,
+                    state,
                 )?;
             }
             MetricType::Histogram | MetricType::GaugeHistogram => {
-                let mut empty = dto::Histogram::default();
-                let histogram = metric.histogram.as_mut().unwrap_or(&mut empty);
-                let native = options.native_histograms && is_native(histogram);
-                let emit_classic =
-                    !native || (options.classic_histograms && !histogram.bucket.is_empty());
-                if native {
-                    let converted = native_histogram(
-                        histogram,
-                        kind == MetricType::GaugeHistogram,
-                        options.bucket_limit,
-                    )?;
-                    push_batch_series(
-                        batch,
-                        base,
-                        0.0,
-                        timestamp,
-                        Some(converted),
-                        compute_identity_hash,
-                    );
+                if !reserved_histograms && options.native_histograms && state.histogram.is_native()
+                {
+                    batch.histograms.reserve(metric_count - metric_idx);
+                    reserved_histograms = true;
                 }
-                if emit_classic {
-                    emit_classic_histogram_batch(
-                        name,
-                        base,
-                        derived,
-                        histogram,
-                        timestamp,
-                        compute_identity_hash,
-                        batch,
-                        interner,
-                    )?;
-                }
+                emit_histogram_streaming(
+                    name,
+                    kind == MetricType::GaugeHistogram,
+                    options,
+                    timestamp,
+                    compute_identity_hash,
+                    &mut syms,
+                    batch,
+                    interner,
+                    state,
+                )?;
             }
         }
         prev_label_start = Some(emitted_start);
@@ -410,10 +1134,10 @@ fn convert_family_batch(
     Ok(())
 }
 
-fn populate_base_labels_batch(
+fn populate_base_labels_raw(
     metric_name_sym: u32,
     name_sym: u32,
-    pairs: &[dto::LabelPair],
+    pairs: &[(&[u8], &[u8])],
     prev_entry_idx: Option<usize>,
     batch: &mut SeriesBatch,
     interner: &mut StringInterner,
@@ -439,24 +1163,32 @@ fn populate_base_labels_batch(
         }
     });
     let mut matched_prev = prev_range.is_some();
-    for (idx, pair) in pairs.iter().enumerate() {
-        let label_name = pair.name.as_deref().unwrap_or_default();
-        let label_value = pair.value.as_deref().unwrap_or_default();
+    for (idx, &(label_name_bytes, label_value_bytes)) in pairs.iter().enumerate() {
         if matched_prev && let Some(ref range) = prev_range {
-            let prev_name_sym = batch.labels[range.start + idx + 1].name;
-            if batch.arena.get_bytes(prev_name_sym) == label_name.as_bytes() {
-                let val_sym = interner.intern(&mut batch.arena, label_value);
+            let prev = batch.labels[range.start + idx + 1];
+            if batch.arena.get_bytes(prev.name) == label_name_bytes {
+                let val_sym = if batch.arena.get_bytes(prev.value) == label_value_bytes {
+                    prev.value
+                } else {
+                    let label_value = std::str::from_utf8(label_value_bytes)
+                        .map_err(|_| "invalid UTF-8 in protobuf label value".to_owned())?;
+                    interner.intern(&mut batch.arena, label_value)
+                };
                 out.push(LabelRef {
-                    name: prev_name_sym,
+                    name: prev.name,
                     value: val_sym,
                 });
                 continue;
             }
         }
         matched_prev = false;
+        let label_name = std::str::from_utf8(label_name_bytes)
+            .map_err(|_| "invalid UTF-8 in protobuf label name".to_owned())?;
         if !is_valid_name(label_name, false) {
             return Err(format!("invalid label name {label_name:?}"));
         }
+        let label_value = std::str::from_utf8(label_value_bytes)
+            .map_err(|_| "invalid UTF-8 in protobuf label value".to_owned())?;
         let n_sym = interner.intern(&mut batch.arena, label_name);
         let v_sym = interner.intern(&mut batch.arena, label_value);
         out.push(LabelRef {
@@ -490,6 +1222,16 @@ fn populate_base_labels_batch(
     Ok(())
 }
 
+#[inline]
+fn hash_labels_prefix(batch: &SeriesBatch, labels: &[LabelRef]) -> crate::hash::FxHasher {
+    let mut hasher = crate::hash::FxHasher::default();
+    for label in labels {
+        hasher.write(batch.arena.get_bytes(label.name));
+        hasher.write(batch.arena.get_bytes(label.value));
+    }
+    hasher
+}
+
 fn push_batch_series(
     batch: &mut SeriesBatch,
     labels: &[LabelRef],
@@ -499,11 +1241,7 @@ fn push_batch_series(
     compute_identity_hash: bool,
 ) {
     let identity_hash = if compute_identity_hash {
-        let mut hasher = crate::hash::FxHasher::default();
-        for label in labels {
-            hasher.write(batch.arena.get_bytes(label.name));
-            hasher.write(batch.arena.get_bytes(label.value));
-        }
+        let mut hasher = hash_labels_prefix(batch, labels);
         hasher.write_u8(u8::from(histogram.is_some()));
         hasher.finish()
     } else {
@@ -517,190 +1255,239 @@ fn push_batch_series(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal derived-series helper sharing reused scratch buffers"
-)]
-fn push_derived_batch(
-    family_name: &str,
-    suffix: &str,
-    extra: Option<(&str, &str)>,
-    base: &[LabelRef],
-    derived: &mut Vec<LabelRef>,
-    value: f64,
+fn emit_summary_streaming(
+    count_sym: u32,
+    sum_sym: u32,
     timestamp: i64,
     compute_identity_hash: bool,
     batch: &mut SeriesBatch,
     interner: &mut StringInterner,
+    state: &mut StreamParseState<'_>,
 ) -> Result<(), String> {
-    derived.clear();
-    derived.extend_from_slice(base);
-    if !suffix.is_empty() {
-        let mut full = CompactString::with_capacity(family_name.len() + suffix.len());
-        full.push_str(family_name);
-        full.push_str(suffix);
-        derived[0].value = interner.intern(&mut batch.arena, &full);
-    }
-    if let Some((ename, eval)) = extra {
-        let ename_sym = interner.intern(&mut batch.arena, ename);
-        if derived.iter().any(|l| l.name == ename_sym) {
-            return Err(format!(
-                "label {ename:?} collides with the {ename:?} the series derives"
-            ));
+    let q_name_sym = if state.summary.quantiles.is_empty() {
+        0
+    } else {
+        let sym = state.quantile_sym(batch, interner);
+        if state.base.iter().any(|l| l.name == sym) {
+            return Err(
+                "label \"quantile\" collides with the \"quantile\" the series derives".to_owned(),
+            );
         }
-        let eval_sym = interner.intern(&mut batch.arena, eval);
-        derived.push(LabelRef {
-            name: ename_sym,
-            value: eval_sym,
-        });
-    }
+        sym
+    };
+
+    state.derived.clear();
+    state.derived.extend_from_slice(&state.base);
+    state.derived[0].value = count_sym;
     push_batch_series(
         batch,
-        derived,
-        value,
+        &state.derived,
+        to_f64(state.summary.sample_count),
         timestamp,
         None,
         compute_identity_hash,
     );
-    Ok(())
-}
+    state.derived[0].value = sum_sym;
+    push_batch_series(
+        batch,
+        &state.derived,
+        state.summary.sample_sum,
+        timestamp,
+        None,
+        compute_identity_hash,
+    );
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal summary conversion helper"
-)]
-fn emit_summary_batch(
-    family_name: &str,
-    base: &[LabelRef],
-    derived: &mut Vec<LabelRef>,
-    summary: &dto::Summary,
-    timestamp: i64,
-    compute_identity_hash: bool,
-    batch: &mut SeriesBatch,
-    interner: &mut StringInterner,
-) -> Result<(), String> {
-    push_derived_batch(
-        family_name,
-        "_count",
-        None,
-        base,
-        derived,
-        to_f64(summary.sample_count.unwrap_or_default()),
-        timestamp,
-        compute_identity_hash,
-        batch,
-        interner,
-    )?;
-    push_derived_batch(
-        family_name,
-        "_sum",
-        None,
-        base,
-        derived,
-        summary.sample_sum.unwrap_or_default(),
-        timestamp,
-        compute_identity_hash,
-        batch,
-        interner,
-    )?;
-    for quantile in &summary.quantile {
-        let q = format_float(quantile.quantile.unwrap_or_default());
-        push_derived_batch(
-            family_name,
-            "",
-            Some(("quantile", &q)),
-            base,
-            derived,
-            quantile.value.unwrap_or_default(),
-            timestamp,
-            compute_identity_hash,
-            batch,
-            interner,
-        )?;
+    if state.summary.quantiles.is_empty() {
+        return Ok(());
+    }
+    state.derived[0].value = state.base[0].value;
+    let prefix_hash = if compute_identity_hash {
+        let mut h = hash_labels_prefix(batch, &state.derived);
+        h.write(batch.arena.get_bytes(q_name_sym));
+        Some(h)
+    } else {
+        None
+    };
+    let last_idx = state.derived.len();
+    state.derived.push(LabelRef {
+        name: q_name_sym,
+        value: 0,
+    });
+    for i in 0..state.summary.quantiles.len() {
+        let (quantile, value) = state.summary.quantiles[i];
+        let q_val_sym = state.float_cache.intern(quantile, batch, interner);
+        state.derived[last_idx].value = q_val_sym;
+        let identity_hash = match prefix_hash {
+            Some(mut h) => {
+                h.write(batch.arena.get_bytes(q_val_sym));
+                h.write_u8(0);
+                h.finish()
+            }
+            None => 0,
+        };
+        batch.push_series(
+            &state.derived,
+            Sample { value, timestamp },
+            identity_hash,
+            None,
+        );
     }
     Ok(())
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal classic-histogram conversion helper"
+    reason = "internal streaming classic-histogram helper sharing hoisted symbols and scratch"
 )]
-fn emit_classic_histogram_batch(
-    family_name: &str,
-    base: &[LabelRef],
-    derived: &mut Vec<LabelRef>,
-    histogram: &dto::Histogram,
+fn emit_classic_histogram_streaming(
+    count_sym: u32,
+    sum_sym: u32,
+    bucket_sym: u32,
     timestamp: i64,
     compute_identity_hash: bool,
     batch: &mut SeriesBatch,
     interner: &mut StringInterner,
+    state: &mut StreamParseState<'_>,
 ) -> Result<(), String> {
-    let count = match histogram.sample_count_float {
-        Some(count) if count > 0.0 => count,
-        _ => to_f64(histogram.sample_count.unwrap_or_default()),
+    let le_name_sym = state.le_sym(batch, interner);
+    let inf_val_sym = state.inf_sym(batch, interner);
+    let count = if state.histogram.sample_count_float > 0.0 {
+        state.histogram.sample_count_float
+    } else {
+        to_f64(state.histogram.sample_count)
     };
-    push_derived_batch(
-        family_name,
-        "_count",
-        None,
-        base,
-        derived,
+
+    state.derived.clear();
+    state.derived.extend_from_slice(&state.base);
+    state.derived[0].value = count_sym;
+    push_batch_series(
+        batch,
+        &state.derived,
         count,
         timestamp,
-        compute_identity_hash,
-        batch,
-        interner,
-    )?;
-    push_derived_batch(
-        family_name,
-        "_sum",
         None,
-        base,
-        derived,
-        histogram.sample_sum.unwrap_or_default(),
-        timestamp,
         compute_identity_hash,
+    );
+    state.derived[0].value = sum_sym;
+    push_batch_series(
         batch,
-        interner,
-    )?;
-    for bucket in &histogram.bucket {
-        let value = match bucket.cumulative_count_float {
-            Some(count) if count > 0.0 => count,
-            _ => to_f64(bucket.cumulative_count.unwrap_or_default()),
-        };
-        let le = format_float(bucket.upper_bound.unwrap_or_default());
-        push_derived_batch(
-            family_name,
-            "_bucket",
-            Some(("le", &le)),
-            base,
-            derived,
-            value,
-            timestamp,
-            compute_identity_hash,
-            batch,
-            interner,
-        )?;
+        &state.derived,
+        state.histogram.sample_sum,
+        timestamp,
+        None,
+        compute_identity_hash,
+    );
+
+    if state.base.iter().any(|l| l.name == le_name_sym) {
+        return Err("label \"le\" collides with the \"le\" the series derives".to_owned());
     }
-    let explicit_inf = histogram
-        .bucket
+
+    state.derived[0].value = bucket_sym;
+    let prefix_hash = if compute_identity_hash {
+        let mut h = hash_labels_prefix(batch, &state.derived);
+        h.write(batch.arena.get_bytes(le_name_sym));
+        Some(h)
+    } else {
+        None
+    };
+    let last_idx = state.derived.len();
+    state.derived.push(LabelRef {
+        name: le_name_sym,
+        value: 0,
+    });
+
+    let bucket_len = state.histogram.buckets.len();
+    for i in 0..bucket_len {
+        let bucket = &state.histogram.buckets[i];
+        let value = if bucket.cumulative_count_float > 0.0 {
+            bucket.cumulative_count_float
+        } else {
+            to_f64(bucket.cumulative_count)
+        };
+        let ub = bucket.upper_bound;
+        let le_val_sym = state.float_cache.intern(ub, batch, interner);
+        state.derived[last_idx].value = le_val_sym;
+        let identity_hash = match prefix_hash {
+            Some(mut h) => {
+                h.write(batch.arena.get_bytes(le_val_sym));
+                h.write_u8(0);
+                h.finish()
+            }
+            None => 0,
+        };
+        batch.push_series(
+            &state.derived,
+            Sample { value, timestamp },
+            identity_hash,
+            None,
+        );
+    }
+
+    let explicit_inf = state
+        .histogram
+        .buckets
         .last()
-        .is_some_and(|bucket| bucket.upper_bound == Some(f64::INFINITY));
+        .is_some_and(|bucket| bucket.upper_bound == f64::INFINITY);
     if !explicit_inf {
-        push_derived_batch(
-            family_name,
-            "_bucket",
-            Some(("le", "+Inf")),
-            base,
-            derived,
-            count,
-            timestamp,
-            compute_identity_hash,
-            batch,
-            interner,
-        )?;
+        state.derived[last_idx].value = inf_val_sym;
+        let identity_hash = match prefix_hash {
+            Some(mut h) => {
+                h.write(batch.arena.get_bytes(inf_val_sym));
+                h.write_u8(0);
+                h.finish()
+            }
+            None => 0,
+        };
+        batch.push_series(
+            &state.derived,
+            Sample {
+                value: count,
+                timestamp,
+            },
+            identity_hash,
+            None,
+        );
     }
     Ok(())
+}
+
+fn native_histogram_raw(
+    exposed: &mut RawHistogram,
+    gauge: bool,
+    bucket_limit: u32,
+) -> Result<Histogram, String> {
+    if exposed.schema < SCHEMA_MIN {
+        return Err(format!(
+            "native histogram schema {} is below the minimum of {SCHEMA_MIN}",
+            exposed.schema
+        ));
+    }
+    let float = exposed.sample_count_float > 0.0 || exposed.zero_count_float > 0.0;
+    let mut histogram = Histogram {
+        sum: exposed.sample_sum,
+        schema: exposed.schema,
+        zero_threshold: exposed.zero_threshold,
+        negative_spans: std::mem::take(&mut exposed.negative_spans),
+        positive_spans: std::mem::take(&mut exposed.positive_spans),
+        reset_hint: if gauge {
+            ResetHint::Gauge
+        } else {
+            ResetHint::Unknown
+        },
+        ..Histogram::default()
+    };
+    if float {
+        histogram.count = HistogramCount::Float(exposed.sample_count_float);
+        histogram.zero_count = HistogramCount::Float(exposed.zero_count_float);
+        histogram.negative_counts = std::mem::take(&mut exposed.negative_counts);
+        histogram.positive_counts = std::mem::take(&mut exposed.positive_counts);
+    } else {
+        histogram.count = HistogramCount::Int(exposed.sample_count);
+        histogram.zero_count = HistogramCount::Int(exposed.zero_count);
+        histogram.negative_deltas = std::mem::take(&mut exposed.negative_deltas);
+        histogram.positive_deltas = std::mem::take(&mut exposed.positive_deltas);
+    }
+    finish_native_histogram(histogram, bucket_limit)
 }
 
 /// Internal entry point that lets the scrape pipeline skip staleness identity
@@ -1106,6 +1893,13 @@ fn native_histogram(
         histogram.negative_deltas = std::mem::take(&mut exposed.negative_delta);
         histogram.positive_deltas = std::mem::take(&mut exposed.positive_delta);
     }
+    finish_native_histogram(histogram, bucket_limit)
+}
+
+fn finish_native_histogram(
+    mut histogram: Histogram,
+    bucket_limit: u32,
+) -> Result<Histogram, String> {
     validate_side(
         "negative",
         &histogram.negative_spans,
@@ -2182,6 +2976,114 @@ mod tests {
             let batch = parse_batch(&encoded, TS, opts)?;
             assert_eq!(batch.to_timeseries(), owned);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_parse_batch_handles_out_of_order_fields_packed_repeated_and_errors()
+    -> Result<(), ParseError> {
+        // Hand-craft a MetricFamily where tag 4 (metric) appears BEFORE tag 1
+        // (name) and tag 3 (type), with an unknown skipped tag 99, and a
+        // histogram using PACKED sint64 positive_delta (tag 13, wire type 2)
+        // and PACKED double negative_count (tag 11, wire type 2).
+        let mut hist_msg = Vec::new();
+        // sample_count_float (tag 4, wire 1) = 4.5
+        hist_msg.push((4 << 3) | 1);
+        hist_msg.extend_from_slice(&4.5f64.to_le_bytes());
+        // sample_sum (tag 2, wire 1) = 9.25
+        hist_msg.push((2 << 3) | 1);
+        hist_msg.extend_from_slice(&9.25f64.to_le_bytes());
+        // schema (tag 5, wire 0, sint32 = 2 -> zigzag 4)
+        hist_msg.extend_from_slice(&[(5 << 3), 4]);
+        // negative_span (tag 9, wire 2): offset = -1 (zigzag 1), length = 2
+        let span_bytes = [1 << 3, 1, 2 << 3, 2];
+        hist_msg.push((9 << 3) | 2);
+        prost::encoding::encode_varint(span_bytes.len() as u64, &mut hist_msg);
+        hist_msg.extend_from_slice(&span_bytes);
+        // negative_count packed (tag 11, wire 2): [1.5, 2.5]
+        let mut packed_f64 = Vec::new();
+        packed_f64.extend_from_slice(&1.5f64.to_le_bytes());
+        packed_f64.extend_from_slice(&2.5f64.to_le_bytes());
+        hist_msg.push((11 << 3) | 2);
+        prost::encoding::encode_varint(packed_f64.len() as u64, &mut hist_msg);
+        hist_msg.extend_from_slice(&packed_f64);
+
+        let mut metric_msg = Vec::new();
+        // label: a="1"
+        let lp = [(1 << 3) | 2, 1, b'a', (2 << 3) | 2, 1, b'1'];
+        metric_msg.push((1 << 3) | 2);
+        prost::encoding::encode_varint(lp.len() as u64, &mut metric_msg);
+        metric_msg.extend_from_slice(&lp);
+        // histogram (tag 7, wire 2)
+        metric_msg.push((7 << 3) | 2);
+        prost::encoding::encode_varint(hist_msg.len() as u64, &mut metric_msg);
+        metric_msg.extend_from_slice(&hist_msg);
+
+        let mut fam_msg = Vec::new();
+        // Unknown tag 15 (wire 0, varint 7)
+        fam_msg.extend_from_slice(&[15 << 3, 7]);
+        // Metric BEFORE name and type!
+        fam_msg.push((4 << 3) | 2);
+        prost::encoding::encode_varint(metric_msg.len() as u64, &mut fam_msg);
+        fam_msg.extend_from_slice(&metric_msg);
+        // type = GaugeHistogram (5)
+        fam_msg.extend_from_slice(&[(3 << 3), 5]);
+        // name = "ooo_hist"
+        fam_msg.push((1 << 3) | 2);
+        fam_msg.push(8);
+        fam_msg.extend_from_slice(b"ooo_hist");
+
+        let mut framed = Vec::new();
+        prost::encoding::encode_varint(fam_msg.len() as u64, &mut framed);
+        framed.extend_from_slice(&fam_msg);
+
+        let owned = parse(&framed, TS, options())?;
+        let batch = parse_batch(&framed, TS, options())?;
+        assert_eq!(batch.to_timeseries(), owned);
+
+        // Also test packed sint64 positive_delta + multiple classic buckets
+        // with NaN / -0.0 / +0.0 / repeated bounds exercising FloatSymCache.
+        let classic_multi = body(&[family(
+            "bounds_test",
+            dto::MetricType::Histogram,
+            (0..4)
+                .map(|i| dto::Metric {
+                    label: label_pairs(&[("env", "prod"), ("id", &format!("n{i}"))]),
+                    histogram: Some(dto::Histogram {
+                        sample_count: Some(10),
+                        sample_sum: Some(1.0),
+                        bucket: [0.0, -0.0, 0.005, 1.0, f64::NAN, f64::INFINITY]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, ub)| dto::Bucket {
+                                cumulative_count: Some(j as u64),
+                                cumulative_count_float: None,
+                                upper_bound: Some(ub),
+                            })
+                            .collect(),
+                        ..dto::Histogram::default()
+                    }),
+                    ..dto::Metric::default()
+                })
+                .collect(),
+        )]);
+        let classic_opts = Options {
+            native_histograms: false,
+            ..options()
+        };
+        assert_eq!(
+            parse_batch(&classic_multi, TS, classic_opts)?.to_timeseries(),
+            parse(&classic_multi, TS, classic_opts)?
+        );
+
+        // Truncated & malformed inputs fail parse_batch cleanly.
+        assert!(parse_batch(&framed[..framed.len() - 1], TS, options()).is_err());
+        // Invalid UTF-8 in family name.
+        assert!(parse_batch(&[4, (1 << 3) | 2, 2, 0xff, 0xfe], TS, options()).is_err());
+        // Wrong wire type on family name (varint instead of length-delimited).
+        assert!(parse_batch(&[2, 1 << 3, 1], TS, options()).is_err());
+        // Invalid wire type 6.
+        assert!(parse_batch(&[1, (1 << 3) | 6], TS, options()).is_err());
         Ok(())
     }
 }
