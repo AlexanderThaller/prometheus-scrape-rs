@@ -139,4 +139,24 @@ Files: `src/batch.rs`, `src/relabel.rs`, `src/remote_write.rs`,
 | *`−41.6%`* (`1.71×`)
 |===
 
+=== 3. Bounded scrape body buffer pool (`BodyBufferPool` / `PooledBodyBuf`) — *done*
+
+File: `src/scrape.rs`.
+
+* *RAII pooled response-body buffers:*
+** `read_body` previously allocated a fresh `Vec<u8>` (64 KiB – 8 MiB) on every
+   scrape and freed it immediately after parsing (or after staleness
+   compression) so sleeping targets would not retain body buffers.
+** Added `BodyBufferPool` shared across all scrape loops in a `spawn_jobs`
+   generation, returning RAII `PooledBodyBuf` handles whose `Drop` impl returns
+   the backing `Vec<u8>` automatically on every exit path (normal parse, parse
+   error, `body_size_limit` error, or post-`SeriesTracker::advance`).
+** Bounded to at most `BODY_POOL_MAX_BUFFERS = 16` warm buffers with individual
+   capacity `<= BODY_POOL_MAX_BUFFER_CAPACITY = 2 MiB` (larger outlier bodies
+   are freed immediately rather than pinned), eliminating steady-state
+   page-fault and large-allocation churn while keeping idle RSS O(concurrency)
+   rather than O(targets).
+* Covered by `body_buffer_pool_reuses_caps_count_and_drops_oversized` and all
+  e2e scrape tests.
+
 == Verification

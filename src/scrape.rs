@@ -4,7 +4,11 @@
 use std::{
     fmt::Write as _,
     hash::Hasher as _,
-    sync::Arc,
+    ops::Deref,
+    sync::{
+        Arc,
+        Mutex,
+    },
     time::{
         Duration,
         SystemTime,
@@ -93,6 +97,7 @@ pub fn spawn_jobs(
         .map(|(name, value)| Label::new(name.clone(), value.clone()))
         .collect();
     let mut client_pool = crate::auth::ClientPool::default();
+    let body_pool = Arc::new(BodyBufferPool::default());
 
     let mut handles = Vec::with_capacity(config.scrape_configs.len());
     for job in &config.scrape_configs {
@@ -108,10 +113,12 @@ pub fn spawn_jobs(
         let remote_write = remote_write.clone();
         let shutdown = shutdown.clone();
         let external_labels = Arc::clone(&external_labels);
+        let body_pool = Arc::clone(&body_pool);
         handles.push(tokio::spawn(run_job(
             job,
             global,
             client,
+            body_pool,
             external_labels,
             remote_write,
             shutdown,
@@ -131,10 +138,15 @@ pub fn spawn_jobs(
 const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
     reqwest::header::HeaderName::from_static("x-prometheus-scrape-timeout-seconds");
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-job task owns shared pools, client, config and shutdown handles"
+)]
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
     client: reqwest::Client,
+    body_pool: Arc<BodyBufferPool>,
     external_labels: Arc<[Label]>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
@@ -209,6 +221,7 @@ async fn run_job(
                     Arc::new(target),
                     client.clone(),
                     Arc::clone(&http),
+                    Arc::clone(&body_pool),
                     remote_write.clone(),
                     shutdown.clone(),
                     removed_rx,
@@ -254,6 +267,109 @@ const DEFAULT_BODY_CAPACITY: u64 = 64 * 1024;
 /// Upper bound on what a single announced `Content-Length` may pre-allocate;
 /// beyond it the buffer grows as the body actually arrives.
 const MAX_PREALLOCATED_BODY: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of warm scrape-body buffers retained in [`BodyBufferPool`]
+/// across all active scrape loops (bounds idle RSS to concurrency rather than
+/// target count).
+const BODY_POOL_MAX_BUFFERS: usize = 16;
+
+/// Largest individual buffer capacity returned to [`BodyBufferPool`]; larger
+/// outlier responses are freed immediately so one huge exporter cannot pin
+/// memory in the pool.
+const BODY_POOL_MAX_BUFFER_CAPACITY: usize = 2 * 1024 * 1024;
+
+/// Shared bounded pool of scrape-body `Vec<u8>` buffers checked out during
+/// `fetch` + `parse` and automatically returned on [`PooledBodyBuf::drop`].
+#[derive(Debug, Default)]
+struct BodyBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BodyBufferPool {
+    fn checkout(self: &Arc<Self>, capacity: usize) -> PooledBodyBuf {
+        let mut buf = {
+            let mut guard = self
+                .buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Pick the smallest cached buffer that already fits `capacity`, or
+            // pop the largest cached buffer and grow it once.
+            if let Some((idx, _)) = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() >= capacity)
+                .min_by_key(|(_, b)| b.capacity())
+            {
+                guard.swap_remove(idx)
+            } else if let Some((idx, _)) =
+                guard.iter().enumerate().max_by_key(|(_, b)| b.capacity())
+            {
+                guard.swap_remove(idx)
+            } else {
+                Vec::new()
+            }
+        };
+        buf.clear();
+        if buf.capacity() < capacity {
+            buf.reserve(capacity);
+        }
+        PooledBodyBuf {
+            buf,
+            pool: Some(Arc::clone(self)),
+        }
+    }
+
+    fn return_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > BODY_POOL_MAX_BUFFER_CAPACITY {
+            return;
+        }
+        buf.clear();
+        let mut guard = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < BODY_POOL_MAX_BUFFERS {
+            guard.push(buf);
+        }
+    }
+}
+
+/// Owned scrape body buffer that returns its backing `Vec<u8>` to
+/// [`BodyBufferPool`] on drop.
+#[derive(Debug)]
+struct PooledBodyBuf {
+    buf: Vec<u8>,
+    pool: Option<Arc<BodyBufferPool>>,
+}
+
+impl PooledBodyBuf {
+    #[cfg(test)]
+    fn from_vec(buf: Vec<u8>) -> Self {
+        Self { buf, pool: None }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, slice: &[u8]) {
+        self.buf.extend_from_slice(slice);
+    }
+}
+
+impl Deref for PooledBodyBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBodyBuf {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.return_buf(std::mem::take(&mut self.buf));
+        }
+    }
+}
 
 /// A fully resolved scrape target.
 #[derive(Debug)]
@@ -632,9 +748,9 @@ impl BodyFormat {
 }
 
 /// A fetched scrape body and the format it is in.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ScrapeBody {
-    bytes: Vec<u8>,
+    bytes: PooledBodyBuf,
     format: BodyFormat,
 }
 
@@ -712,6 +828,7 @@ async fn scrape_loop(
     target: Arc<Target>,
     client: reqwest::Client,
     http: Arc<JobHttpConfig>,
+    body_pool: Arc<BodyBufferPool>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
@@ -763,7 +880,7 @@ async fn scrape_loop(
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &http, &mut scratch).await;
+        let outcome = scrape_once(&target, &client, &http, &body_pool, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -1276,11 +1393,12 @@ async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
     http: &JobHttpConfig,
+    body_pool: &Arc<BodyBufferPool>,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, http, scratch.last_body_len).await;
+    let result = fetch(target, client, http, body_pool, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -1393,6 +1511,7 @@ async fn fetch(
     target: &Target,
     client: &reqwest::Client,
     http: &JobHttpConfig,
+    body_pool: &Arc<BodyBufferPool>,
     last_body_len: usize,
 ) -> anyhow::Result<ScrapeBody> {
     let mut builder = if let Some(url) = &target.request_url {
@@ -1422,7 +1541,13 @@ async fn fetch(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     )?;
-    let bytes = read_body(&mut response, target.body_size_limit, last_body_len).await?;
+    let bytes = read_body(
+        &mut response,
+        target.body_size_limit,
+        last_body_len,
+        body_pool,
+    )
+    .await?;
     Ok(ScrapeBody { bytes, format })
 }
 
@@ -1434,15 +1559,16 @@ async fn fetch(
 /// only a running count of the decoded bytes bounds what a hostile or broken
 /// target can make the agent allocate.
 ///
-/// When `Content-Length` is absent (every gzipped/chunked response),
-/// `last_body_len` (+ 6.25% headroom) sizes the initial `Vec<u8>` to the
-/// target's steady-state body size in one allocation — avoiding 64 KiB →
-/// 128 KiB → … doubling reallocations while freeing the buffer between scrapes.
+/// Buffers are checked out from `body_pool` sized to the announced length or
+/// `last_body_len` (+ 6.25% headroom) and returned automatically on drop,
+/// eliminating steady-state allocation/page-fault churn while bounding idle
+/// RSS to active scrape concurrency rather than target count.
 async fn read_body(
     response: &mut reqwest::Response,
     limit: u64,
     last_body_len: usize,
-) -> anyhow::Result<Vec<u8>> {
+    body_pool: &Arc<BodyBufferPool>,
+) -> anyhow::Result<PooledBodyBuf> {
     let announced = response.content_length();
     if limit > 0
         && let Some(length) = announced
@@ -1460,7 +1586,7 @@ async fn read_body(
         .unwrap_or(hint)
         .min(if limit == 0 { u64::MAX } else { limit })
         .min(MAX_PREALLOCATED_BODY);
-    let mut body = Vec::with_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+    let mut body = body_pool.checkout(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
         if limit > 0 && body.len() as u64 + chunk.len() as u64 > limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
@@ -1867,7 +1993,7 @@ mod tests {
     /// A scrape body as the tracker receives it from `fetch`.
     fn retained(body: &str) -> ScrapeBody {
         ScrapeBody {
-            bytes: body.as_bytes().to_vec(),
+            bytes: PooledBodyBuf::from_vec(body.as_bytes().to_vec()),
             format: BodyFormat::Text,
         }
     }
@@ -2195,7 +2321,7 @@ relabel_configs:
                 .expect("Vec grows as needed");
         }
         ScrapeBody {
-            bytes,
+            bytes: PooledBodyBuf::from_vec(bytes),
             format: BodyFormat::Protobuf,
         }
     }
@@ -2252,7 +2378,7 @@ relabel_configs:
         let target = test_target();
         let mut tracker = SeriesTracker::default();
         let text_body = |s: &str| ScrapeBody {
-            bytes: s.as_bytes().to_vec(),
+            bytes: PooledBodyBuf::from_vec(s.as_bytes().to_vec()),
             format: BodyFormat::Text,
         };
 
@@ -2431,6 +2557,39 @@ relabel_configs:
         assert!(
             !targets[0].labels.iter().any(|l| l.name == "empty_label"),
             "empty-valued labels must still be stripped"
+        );
+    }
+
+    #[test]
+    fn body_buffer_pool_reuses_caps_count_and_drops_oversized() {
+        let pool = Arc::new(BodyBufferPool::default());
+
+        // Checkout + drop returns buffer to pool and subsequent checkout reuses
+        // it.
+        let ptr_first = {
+            let mut b = pool.checkout(64 * 1024);
+            b.extend_from_slice(b"hello");
+            b.buf.as_ptr()
+        };
+        assert_eq!(pool.buffers.lock().expect("lock").len(), 1);
+        let b2 = pool.checkout(32 * 1024);
+        assert_eq!(b2.len(), 0);
+        assert_eq!(b2.buf.as_ptr(), ptr_first);
+        drop(b2);
+
+        // Oversized buffer (> BODY_POOL_MAX_BUFFER_CAPACITY) is not retained.
+        let oversized = pool.checkout(BODY_POOL_MAX_BUFFER_CAPACITY + 1024);
+        drop(oversized);
+        assert_eq!(pool.buffers.lock().expect("lock").len(), 0);
+
+        // Pool count is capped at BODY_POOL_MAX_BUFFERS.
+        let held: Vec<_> = (0..BODY_POOL_MAX_BUFFERS + 5)
+            .map(|_| pool.checkout(1024))
+            .collect();
+        drop(held);
+        assert_eq!(
+            pool.buffers.lock().expect("lock").len(),
+            BODY_POOL_MAX_BUFFERS
         );
     }
 }
