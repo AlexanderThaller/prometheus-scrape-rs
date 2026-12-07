@@ -1145,7 +1145,83 @@ fn bench_sd_k8s(c: &mut Criterion) {
         });
     });
 
+    bench_sd_k8s_build_targets(&mut group, &services, &pods, &slices);
     group.finish();
+}
+
+fn bench_sd_k8s_build_targets(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    services: &[std::sync::Arc<k8s_openapi::api::core::v1::Service>],
+    pods: &[std::sync::Arc<k8s_openapi::api::core::v1::Pod>],
+    slices: &[std::sync::Arc<k8s_openapi::api::discovery::v1::EndpointSlice>],
+) {
+    use std::{
+        collections::HashMap,
+        sync::Arc,
+    };
+
+    use k8s_openapi::api::core::v1::{
+        Node,
+        Pod,
+        Service,
+    };
+
+    // Realistic prometheus-operator ServiceMonitor target relabeling: 400
+    // target groups from 50 services, keeping 1 service's 4 pods.
+    let mut svc_map: HashMap<(&str, &str), &Arc<Service>> = HashMap::with_capacity(services.len());
+    for s in services {
+        if let (Some(ns), Some(name)) =
+            (s.metadata.namespace.as_deref(), s.metadata.name.as_deref())
+        {
+            svc_map.insert((ns, name), s);
+        }
+    }
+    let mut pod_map: HashMap<(&str, &str), &Arc<Pod>> = HashMap::with_capacity(pods.len());
+    for p in pods {
+        if let (Some(ns), Some(name)) =
+            (p.metadata.namespace.as_deref(), p.metadata.name.as_deref())
+        {
+            pod_map.insert((ns, name), p);
+        }
+    }
+    let built_groups = prometheus_scrape_rs::sd_k8s::targets::endpointslice_target_groups(
+        slices,
+        &svc_map,
+        &pod_map,
+        None::<&HashMap<&str, &Arc<Node>>>,
+    );
+    let sm_relabel: Vec<RelabelConfig> = serde_saphyr::from_str(
+        r"
+- source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_name]
+  regex: app-25
+  action: keep
+- source_labels: [__meta_kubernetes_endpointslice_port_name]
+  regex: http
+  action: keep
+- source_labels: [__meta_kubernetes_namespace]
+  target_label: namespace
+- source_labels: [__meta_kubernetes_pod_name]
+  target_label: pod
+",
+    )
+    .expect("valid yaml");
+    let sm_job = prometheus_scrape_rs::config::ScrapeConfig {
+        job_name: "serviceMonitor/ns-0/app-25/0".to_owned(),
+        relabel_configs: sm_relabel,
+        ..Default::default()
+    };
+    let global = prometheus_scrape_rs::config::GlobalConfig::default();
+
+    group.throughput(Throughput::Elements(built_groups.len() as u64));
+    group.bench_function("build_targets_400_groups_filtered", |b| {
+        b.iter(|| {
+            black_box(prometheus_scrape_rs::scrape::bench_build_targets(
+                black_box(&sm_job),
+                &global,
+                black_box(&built_groups),
+            ))
+        });
+    });
 }
 
 criterion_group!(

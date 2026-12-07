@@ -1,0 +1,99 @@
+= Performance improvements, round 10
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the tenth optimization round (2026-12-08), built on top
+of round 9 (`c45eed2`, see `perf-improvements-8.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, zero new crate
+dependencies (leaving `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock`
+untouched), and byte-identical wire and parser outputs.
+
+== Baseline (`round10-base`, commit `c45eed2`)
+
+Measured on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`), `mimalloc`,
+Criterion baseline saved as `round10-base` at `c45eed2`:
+
+[cols="3,2,2",options="header"]
+|===
+| Benchmark | Time (median) | Throughput
+
+| `batch/parse_1000_series`
+| `43.08 µs`
+| `1.484 GiB/s`
+
+| `batch/parse_10000_series`
+| `459.16 µs`
+| `1.433 GiB/s`
+
+| `batch/protobuf_parse_mixed_metrics`
+| `69.73 µs`
+| `521.9 MiB/s`
+
+| `batch/rw2_cilium_encode_only`
+| `46.80 µs`
+| `42.82 Melem/s`
+
+| `batch/rw2_cilium_snappy`
+| `96.99 µs`
+| `20.66 Melem/s`
+
+| `batch/rw1_2000_series_snappy`
+| `111.53 µs`
+| `17.93 Melem/s`
+
+| `pipeline/owned_cilium_rw2_snappy`
+| `1.157 ms`
+| `192.9 MiB/s`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `431.44 µs`
+| `517.5 MiB/s`
+
+| `sd_k8s/endpointslice_build_200_pods`
+| `1.044 ms`
+| `191.5 Kelem/s`
+
+| `sd_k8s/pod_build_200_pods`
+| `633.64 µs`
+| `315.6 Kelem/s`
+|===
+
+== Changes
+
+=== 1. Shared Kubernetes target-group snapshots (`DiscoveryCache`), zero-clone `Arc<[TargetGroup]>` & pre-filtered `build_targets` — *done, 22.2 µs / 18.0 Melem/s across 400 filtered groups (+ N→1 shared `build()`)*
+
+Files: `src/config.rs`, `src/sd_k8s.rs`, `src/sd.rs`, `src/scrape.rs`,
+`benches/benchmarks.rs`.
+
+* *Shared `TargetGroup` snapshot producer (`DiscoveryCache`):*
+** Even after sharing Kubernetes reflectors in round 9, every scrape job still
+   ran its own debounced `sd_k8s::build(...)` on every pod/endpoint change.
+** Added weak-referenced `DiscoveryCache` keyed by
+   `DiscoveryKey { role, namespaces (sorted/deduped), attach_node }` behind a
+   process-wide `DISCOVERIES`. Jobs sharing the same role/namespaces/node-attach
+   now share a single debounced `build()` producer and receive the same
+   `Arc<[TargetGroup]>` snapshot; `SharedDiscovery::drop` aborts the producer
+   when the last subscribing job stops.
+* *Zero-clone `Arc<[TargetGroup]>` across `sd.rs` → `scrape::run_job`:*
+** Changed `sd::watch` and `sd_k8s::run` to pass `Arc<[TargetGroup]>`. On the
+   common single-dynamic-source path (`static_configs` empty and 1 K8s source —
+   every ServiceMonitor/PodMonitor job), `sd.rs` forwards the `Arc` directly
+   with zero `TargetGroup`/`BTreeMap` cloning, and `scrape::run_job` clones the
+   `Arc` in O(1).
+* *Zero-alloc leading `keep`/`drop` pre-filter & O(L) label seeding in `build_targets`:*
+** Evaluates leading non-mutating `keep`/`drop` rules directly against
+   `group.labels` (and `__address__`) before allocating `Vec<Label>`, skipping
+   95–99% of non-matching cluster targets in a prometheus-operator config with
+   zero heap allocations.
+** Replaced the O(L²) `set_label` loop over `group.labels` (whose `BTreeMap`
+   keys are already unique) with direct O(L) `labels.push(...)`, hoisted
+   `__param_*` key formatting outside the target loop, and reused one
+   `relabel::Scratch` via `relabel::process_with_scratch`.
+* Covered by `discovery_cache_shares_snapshots_and_aborts_on_last_drop` and
+  `build_targets_prefilter_matches_full_relabel_semantics`.
+* Measured `sd_k8s/build_targets_400_groups_filtered`: *`22.19 µs`*
+  (`18.03 Melem/s`, ~55 ns per target group; exact before/after vs `origin/main`
+  captured in the final sweep below).
+
+== Verification
