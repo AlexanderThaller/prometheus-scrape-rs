@@ -104,6 +104,12 @@ impl Config {
                 );
             }
         }
+        let mut seen_remote_write_names = std::collections::HashSet::new();
+        for name in self.remote_write.iter().filter_map(|rw| rw.name.as_deref()) {
+            if !name.is_empty() && !seen_remote_write_names.insert(name) {
+                anyhow::bail!("found multiple remote_write configs with name {name:?}");
+            }
+        }
         for remote_write in &self.remote_write {
             remote_write.validate()?;
         }
@@ -406,6 +412,19 @@ impl ScrapeConfig {
             self.bearer_token_file.as_ref(),
         )
         .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        for static_config in &self.static_configs {
+            for target in &static_config.targets {
+                // A target is a `host:port` address; a URL here would be
+                // scraped as a nonsensical host. Same check as Prometheus.
+                if target.contains('/') {
+                    anyhow::bail!(
+                        "scrape config {:?}: static target {target:?} is not a valid hostname \
+                         (targets are host:port; set scheme and metrics_path separately)",
+                        self.job_name
+                    );
+                }
+            }
+        }
         for file_sd in &self.file_sd_configs {
             validate_positive_duration(
                 "file_sd_configs.refresh_interval",
@@ -551,6 +570,29 @@ pub struct TlsConfig {
     pub key_file: Option<PathBuf>,
 }
 
+/// Headers a `remote_write.headers` entry must not set (lowercase): the
+/// protocol and transport own them. Same list as Prometheus'
+/// `reservedHeaders`; `authorization` is rejected separately because it has
+/// dedicated auth fields.
+pub(crate) const RESERVED_REMOTE_WRITE_HEADERS: &[&str] = &[
+    "host",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "user-agent",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "www-authenticate",
+    "accept-encoding",
+    "x-prometheus-remote-write-version",
+    "x-prometheus-remote-read-version",
+    "x-amz-date",
+    "x-amz-security-token",
+    "x-amz-content-sha256",
+];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RemoteWriteConfig {
@@ -603,6 +645,22 @@ impl Default for RemoteWriteConfig {
 
 impl RemoteWriteConfig {
     fn validate(&self) -> anyhow::Result<()> {
+        for name in self.headers.keys() {
+            let lower = name.to_lowercase();
+            if lower == "authorization" {
+                anyhow::bail!(
+                    "remote_write {:?}: the authorization header must be set via the basic_auth, \
+                     authorization or bearer_token parameter",
+                    self.url
+                );
+            }
+            if RESERVED_REMOTE_WRITE_HEADERS.contains(&lower.as_str()) {
+                anyhow::bail!(
+                    "remote_write {:?}: {name} is a reserved header and must not be changed",
+                    self.url
+                );
+            }
+        }
         validate_url(&self.url)
             .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
         validate_positive_duration("remote_timeout", self.remote_timeout.as_duration())
@@ -777,14 +835,14 @@ fn validate_url(url: &str) -> anyhow::Result<()> {
 /// is a few MB) and far below what would exhaust a scraping agent.
 const DEFAULT_BODY_SIZE_LIMIT: u64 = 128 * 1024 * 1024;
 
-/// A Prometheus-style byte size, e.g. `100MB`, `64MiB`, `1.5GiB`, `1048576`,
-/// `0`.
+/// A Prometheus-style byte size, e.g. `100MB`, `64MiB`, `1.5GiB`, `0`.
 ///
 /// Mirrors the `units.Base2Bytes` syntax Prometheus accepts for
 /// `body_size_limit`: every unit suffix is a power of 1024, so `1KB` and
 /// `1KiB` both mean 1024 bytes; values may be fractional (`1.5MiB`) and
-/// components may be concatenated (`1MiB512KiB`, summed). A bare number is
-/// bytes, and `0` means "no limit".
+/// components may be concatenated (`1MiB512KiB`, summed). Every component
+/// needs a unit (`1048576B`, not `1048576`), except the bare `0`, which means
+/// "no limit".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromSize(u64);
 
@@ -826,13 +884,13 @@ impl PromSize {
         if input.is_empty() {
             return Err(PromSizeError::Empty);
         }
-        // A bare byte count (`0`, `1048576`) carries no unit component and so
-        // does not go through the loop below.
+        // `units.ParseUnit` special-cases `0`; any other number needs a
+        // unit, so a bare `100` is rejected rather than read as bytes.
+        if input == "0" {
+            return Ok(Self(0));
+        }
         if input.bytes().all(|byte| byte.is_ascii_digit()) {
-            return input
-                .parse()
-                .map(Self)
-                .map_err(|_err| PromSizeError::NumberOverflow(input.to_owned()));
+            return Err(PromSizeError::MissingUnit(input.to_owned()));
         }
 
         // `units.ParseUnit`'s grammar, which is a *sequence* of
@@ -905,6 +963,8 @@ pub enum PromSizeError {
     InvalidFormat(String),
     #[error("unknown unit in size: {0:?}")]
     UnknownUnit(String),
+    #[error("size {0:?} needs a unit, e.g. B, KiB or MiB (only 0 may be bare)")]
+    MissingUnit(String),
     #[error("size number overflow: {0:?}")]
     NumberOverflow(String),
 }
@@ -920,19 +980,24 @@ impl<'de> Deserialize<'de> for PromSize {
             type Value = PromSize;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a byte size such as 100MB, 64MiB or a plain byte count")
+                formatter.write_str("a byte size such as 100MB, 64MiB or 0")
             }
 
-            // A bare `body_size_limit: 0` (or any plain count) arrives as an
-            // integer, not a string.
+            // A bare `body_size_limit: 0` arrives as an integer, not a
+            // string; any other bare number lacks a unit.
             fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(PromSize(value))
+                if value == 0 {
+                    Ok(PromSize(0))
+                } else {
+                    Err(E::custom(PromSizeError::MissingUnit(value.to_string())))
+                }
             }
 
             fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                u64::try_from(value)
-                    .map(PromSize)
-                    .map_err(|_err| E::custom(format!("size must not be negative: {value}")))
+                match u64::try_from(value) {
+                    Ok(value) => self.visit_u64(value),
+                    Err(_err) => Err(E::custom(format!("size must not be negative: {value}"))),
+                }
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -1103,7 +1168,7 @@ global:
     fn parses_body_size_limit() {
         for (input, want) in [
             ("0", 0),
-            ("1024", 1024),
+            ("1024B", 1024),
             ("100MB", 100 * 1024 * 1024),
             ("64MiB", 64 * 1024 * 1024),
             ("1GB", 1024 * 1024 * 1024),
@@ -1125,6 +1190,83 @@ global:
             serde_saphyr::from_str::<ScrapeConfig>(&yaml)
                 .expect_err(&format!("{input:?} must be rejected"));
         }
+    }
+
+    #[test]
+    fn body_size_limit_requires_a_unit_except_zero() {
+        // Prometheus rejects `body_size_limit: 100` ("unknown unit"), both as
+        // a YAML integer and as a string; only `0` may be bare.
+        for yaml in [
+            "job_name: j\nbody_size_limit: 100\n",
+            "job_name: j\nbody_size_limit: \"100\"\n",
+            "job_name: j\nbody_size_limit: 1048576\n",
+        ] {
+            let err = serde_saphyr::from_str::<ScrapeConfig>(yaml)
+                .expect_err(&format!("{yaml:?} must be rejected"))
+                .to_string();
+            assert!(err.contains("needs a unit"), "{err}");
+        }
+        for yaml in [
+            "job_name: j\nbody_size_limit: 0\n",
+            "job_name: j\nbody_size_limit: \"0\"\n",
+        ] {
+            let config: ScrapeConfig = serde_saphyr::from_str(yaml).expect("must parse");
+            assert_eq!(config.body_size_limit.as_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn rejects_url_as_static_target() {
+        let yaml = "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: \
+                    ['ok:9100', 'http://bad/metrics']\n";
+        let err = parse_yaml(yaml).expect_err("must be rejected").to_string();
+        assert!(err.contains("not a valid hostname"), "{err}");
+        parse_yaml(
+            "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: ['ok:9100', \
+             '[::1]:9100']\n",
+        )
+        .expect("host:port targets must be accepted");
+    }
+
+    #[test]
+    fn rejects_reserved_and_authorization_remote_write_headers() {
+        for header in [
+            "x-prometheus-remote-write-version",
+            "Content-Type",
+            "User-Agent",
+            "Host",
+        ] {
+            let yaml = format!(
+                "remote_write:\n  - url: http://rw/api/v1/write\n    headers:\n      {header}: x\n"
+            );
+            let err = parse_yaml(&yaml).expect_err("must be rejected").to_string();
+            assert!(err.contains("reserved header"), "{header}: {err}");
+        }
+        let err = parse_yaml(
+            "remote_write:\n  - url: http://rw/api/v1/write\n    headers:\n      Authorization: \
+             Basic eA==\n",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("authorization header"), "{err}");
+        parse_yaml(
+            "remote_write:\n  - url: http://rw/api/v1/write\n    headers:\n      X-Scope-OrgID: \
+             tenant\n",
+        )
+        .expect("custom headers must be accepted");
+    }
+
+    #[test]
+    fn rejects_duplicate_remote_write_names() {
+        let err = parse_yaml(
+            "remote_write:\n  - url: http://a/w\n    name: q\n  - url: http://b/w\n    name: q\n",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("multiple remote_write configs"), "{err}");
+        // Unnamed endpoints never collide.
+        parse_yaml("remote_write:\n  - url: http://a/w\n  - url: http://b/w\n")
+            .expect("unnamed endpoints must be accepted");
     }
 
     #[test]

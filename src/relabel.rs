@@ -246,7 +246,65 @@ impl RelabelConfig {
             | Action::LabelDrop
             | Action::LabelKeep => {}
         }
+
+        // Fields an action ignores must be left at their defaults, so a rule
+        // that silently does something other than what it says is rejected
+        // at load time, as in Prometheus.
+        let defaults = Self::default();
+        let replacement_set = self.replacement != defaults.replacement;
+        match self.action {
+            Action::Lowercase | Action::Uppercase if replacement_set => {
+                return Err(format!(
+                    "'replacement' can not be set for {} action",
+                    self.action.name()
+                ));
+            }
+            Action::KeepEqual | Action::DropEqual
+                if self.regex.source != defaults.regex.source
+                    || self.modulus != defaults.modulus
+                    || self.separator != defaults.separator
+                    || replacement_set =>
+            {
+                return Err(format!(
+                    "{} action requires only 'source_labels' and 'target_label', and no other \
+                     fields",
+                    self.action.name()
+                ));
+            }
+            Action::LabelDrop | Action::LabelKeep
+                if !self.source_labels.is_empty()
+                    || self.target_label != defaults.target_label
+                    || self.modulus != defaults.modulus
+                    || self.separator != defaults.separator
+                    || replacement_set =>
+            {
+                return Err(format!(
+                    "{} action requires only 'regex', and no other fields",
+                    self.action.name()
+                ));
+            }
+            _ => {}
+        }
         Ok(())
+    }
+}
+
+impl Action {
+    /// The action's name as written in the configuration.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Keep => "keep",
+            Self::Drop => "drop",
+            Self::KeepEqual => "keepequal",
+            Self::DropEqual => "dropequal",
+            Self::HashMod => "hashmod",
+            Self::LabelMap => "labelmap",
+            Self::LabelDrop => "labeldrop",
+            Self::LabelKeep => "labelkeep",
+            Self::Lowercase => "lowercase",
+            Self::Uppercase => "uppercase",
+        }
     }
 }
 
@@ -2416,6 +2474,103 @@ mod tests {
             ..config(Action::Replace)
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_labeldrop_labelkeep_accept_only_regex() -> Result<(), String> {
+        for action in [Action::LabelDrop, Action::LabelKeep] {
+            RelabelConfig {
+                regex: AnchoredRegex::new("tmp_.*").map_err(|err| err.to_string())?,
+                ..config(action)
+            }
+            .validate()?;
+            let stray_fields = [
+                RelabelConfig {
+                    source_labels: vec!["a".to_owned()],
+                    ..config(action)
+                },
+                RelabelConfig {
+                    target_label: "a".to_owned(),
+                    ..config(action)
+                },
+                RelabelConfig {
+                    separator: ",".to_owned(),
+                    ..config(action)
+                },
+                RelabelConfig {
+                    modulus: 8,
+                    ..config(action)
+                },
+                RelabelConfig {
+                    replacement: "x".to_owned(),
+                    ..config(action)
+                },
+            ];
+            for cfg in stray_fields {
+                let err = cfg
+                    .validate()
+                    .expect_err(&format!("{cfg:?} must be rejected"));
+                assert!(err.contains("requires only 'regex'"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_keepequal_dropequal_accept_only_source_and_target() -> Result<(), String> {
+        for action in [Action::KeepEqual, Action::DropEqual] {
+            let base = RelabelConfig {
+                source_labels: vec!["a".to_owned()],
+                target_label: "b".to_owned(),
+                ..config(action)
+            };
+            base.validate()?;
+            let stray_fields = [
+                RelabelConfig {
+                    regex: AnchoredRegex::new("foo").map_err(|err| err.to_string())?,
+                    ..base.clone()
+                },
+                RelabelConfig {
+                    separator: ",".to_owned(),
+                    ..base.clone()
+                },
+                RelabelConfig {
+                    modulus: 8,
+                    ..base.clone()
+                },
+                RelabelConfig {
+                    replacement: "x".to_owned(),
+                    ..base.clone()
+                },
+            ];
+            for cfg in stray_fields {
+                let err = cfg
+                    .validate()
+                    .expect_err(&format!("{cfg:?} must be rejected"));
+                assert!(err.contains("requires only 'source_labels'"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_case_actions_reject_replacement() -> Result<(), String> {
+        for action in [Action::Lowercase, Action::Uppercase] {
+            let base = RelabelConfig {
+                source_labels: vec!["a".to_owned()],
+                target_label: "b".to_owned(),
+                ..config(action)
+            };
+            base.validate()?;
+            let err = RelabelConfig {
+                replacement: "x".to_owned(),
+                ..base
+            }
+            .validate()
+            .expect_err("replacement must be rejected");
+            assert!(err.contains("'replacement' can not be set"), "{err}");
+        }
+        Ok(())
     }
 
     fn run_batch_relabel_cases(
