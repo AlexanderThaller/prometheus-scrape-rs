@@ -54,7 +54,8 @@ The agent-mode subset of the Prometheus configuration format:
   symbol table — ~40-60% smaller payloads, supported by Mimir >= 2.17),
   `send_native_histograms` (default `false`)
 
-`body_size_limit` (`100MB`, `64MiB`, a plain byte count, or `0` to disable)
+`body_size_limit` (`100MB`, `64MiB`, `1048576B`, or `0` to disable; as in
+Prometheus, any other number needs a unit)
 caps the decoded response a target may return; the body is streamed and the
 scrape fails once the cap is passed. Unlike Prometheus, which defaults to no
 limit, the default here is 128MiB, so a compromised or broken target cannot
@@ -236,3 +237,9 @@ single panic strategy across the whole crate graph and libtest needs unwinding,
 so the test target cannot build under `panic=abort`. `cargo test --profile
 deploy` fails the same way. Note the container image adds PGO on top of the
 profile, which the Bazel build does not replicate.
+
+## License
+
+MIT, see [`LICENSE`](LICENSE). The upstream Prometheus test fixtures vendored
+under [`tests/upstream/`](tests/upstream/) are Apache-2.0; see the `LICENSE`
+and `NOTICE` files there.

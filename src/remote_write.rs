@@ -301,13 +301,6 @@ struct Endpoint {
     remote_timeout: Duration,
 }
 
-/// Reserved headers must not be overridden per the spec.
-const RESERVED_HEADERS: &[&str] = &[
-    "content-encoding",
-    "content-type",
-    "x-prometheus-remote-write-version",
-];
-
 const HEADER_RW_VERSION: reqwest::header::HeaderName =
     reqwest::header::HeaderName::from_static("x-prometheus-remote-write-version");
 const HEADER_SAMPLES_WRITTEN: reqwest::header::HeaderName =
@@ -330,7 +323,7 @@ impl Endpoint {
 
         let mut default_headers = reqwest::header::HeaderMap::new();
         for (key, value) in &config.headers {
-            if RESERVED_HEADERS.contains(&key.to_lowercase().as_str()) {
+            if crate::config::RESERVED_REMOTE_WRITE_HEADERS.contains(&key.to_lowercase().as_str()) {
                 warn!(
                     endpoint = name,
                     header = key,
