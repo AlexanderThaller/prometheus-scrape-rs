@@ -1,5 +1,9 @@
-//! Parser for the Prometheus text exposition format (version 0.0.4) with
-//! pragmatic `OpenMetrics` tolerance.
+//! Parser for the Prometheus text exposition formats (0.0.4 and 1.0.0) and
+//! `OpenMetrics` 1.0 text ([`TextFormat`]).
+//!
+//! The two share their syntax; `OpenMetrics` differs in what the parser has
+//! to know: timestamps are seconds rather than milliseconds, and the body
+//! must end with `# EOF`. Exemplars are skipped in both.
 //!
 //! The parser is single-pass and operates directly on the input bytes. It
 //! allocates only the output `String`s (metric names, label names, label
@@ -88,7 +92,93 @@ pub fn parse(
     default_timestamp_ms: i64,
     honor_timestamps: bool,
 ) -> Result<Vec<TimeSeries>, ParseError> {
-    parse_with_options(body, default_timestamp_ms, honor_timestamps, true)
+    parse_with_options(
+        body,
+        default_timestamp_ms,
+        honor_timestamps,
+        true,
+        TextFormat::Prometheus,
+    )
+}
+
+/// Like [`parse`], for an `OpenMetrics` 1.0 text body.
+pub fn parse_openmetrics(
+    body: &str,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+) -> Result<Vec<TimeSeries>, ParseError> {
+    parse_with_options(
+        body,
+        default_timestamp_ms,
+        honor_timestamps,
+        true,
+        TextFormat::OpenMetrics,
+    )
+}
+
+/// Which text exposition format a body is in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextFormat {
+    /// The Prometheus text format, 0.0.4 or 1.0.0: timestamps in
+    /// milliseconds.
+    #[default]
+    Prometheus,
+    /// `OpenMetrics` 1.0 (and 0.0.1): timestamps in seconds, possibly
+    /// fractional, and a mandatory `# EOF` as the last line.
+    OpenMetrics,
+}
+
+/// How a line's timestamp is read.
+#[derive(Clone, Copy)]
+struct Timestamps {
+    /// Use an exposed timestamp; otherwise it is only validated.
+    honor: bool,
+    /// `OpenMetrics`: the token counts seconds.
+    seconds: bool,
+}
+
+impl Timestamps {
+    fn new(honor: bool, format: TextFormat) -> Self {
+        Self {
+            honor,
+            seconds: format == TextFormat::OpenMetrics,
+        }
+    }
+}
+
+/// The `OpenMetrics` terminator line.
+const OPENMETRICS_EOF: &[u8] = b"# EOF";
+
+/// `OpenMetrics` only: `line` (a comment line) is the `# EOF` terminator.
+/// Errors if anything follows it in the body.
+#[cold]
+fn is_openmetrics_eof(
+    line: &[u8],
+    next_line_start: usize,
+    body_len: usize,
+    line_no: usize,
+) -> Result<bool, ParseError> {
+    if line != OPENMETRICS_EOF {
+        return Ok(false);
+    }
+    if next_line_start < body_len {
+        return Err(ParseError::new(line_no, "unexpected data after # EOF"));
+    }
+    Ok(true)
+}
+
+/// `OpenMetrics` only: a non-empty body must have ended with `# EOF`.
+/// (An empty body is an empty scrape, as in Prometheus.)
+fn check_openmetrics_end(
+    format: TextFormat,
+    seen_eof: bool,
+    body_len: usize,
+    line_no: usize,
+) -> Result<(), ParseError> {
+    if format == TextFormat::OpenMetrics && !seen_eof && body_len > 0 {
+        return Err(ParseError::new(line_no, "data does not end with # EOF"));
+    }
+    Ok(())
 }
 
 /// Lightweight schema hint carried from the previous parsed line so
@@ -123,6 +213,24 @@ pub fn parse_batch(
     )
 }
 
+/// Like [`parse_batch`], for an `OpenMetrics` 1.0 text body.
+pub fn parse_batch_openmetrics(
+    body: &str,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+) -> Result<SeriesBatch, ParseError> {
+    let mut interner = StringInterner::default();
+    parse_batch_with_labels(
+        body,
+        default_timestamp_ms,
+        honor_timestamps,
+        true,
+        &mut interner,
+        Vec::new(),
+        TextFormat::OpenMetrics,
+    )
+}
+
 /// Internal entry point reusing `interner` across scrapes and skipping
 /// staleness identity hashing when staleness tracking is disabled.
 #[doc(hidden)]
@@ -141,6 +249,7 @@ pub fn parse_batch_with_options(
         compute_identity_hash,
         interner,
         Vec::new(),
+        TextFormat::Prometheus,
     )
 }
 
@@ -156,8 +265,11 @@ pub fn parse_batch_with_labels(
     compute_identity_hash: bool,
     interner: &mut StringInterner,
     labels_buf: Vec<LabelRef>,
+    format: TextFormat,
 ) -> Result<SeriesBatch, ParseError> {
     let bytes = body.as_bytes();
+    let timestamps = Timestamps::new(honor_timestamps, format);
+    let mut seen_eof = false;
     let estimate = (bytes.len() / 96).saturating_add(1).min(1 << 16);
     let mut batch = SeriesBatch::with_capacity_and_labels(
         estimate,
@@ -206,6 +318,11 @@ pub fn parse_batch_with_labels(
             end -= 1;
         }
         if line_start >= end || bytes[line_start] == b'#' {
+            if format == TextFormat::OpenMetrics
+                && is_openmetrics_eof(&bytes[line_start..end], pos, len, line_no)?
+            {
+                seen_eof = true;
+            }
             continue;
         }
 
@@ -213,7 +330,7 @@ pub fn parse_batch_with_labels(
             body,
             line_no,
             default_timestamp_ms,
-            honor_timestamps,
+            timestamps,
             compute_identity_hash,
             metric_name_sym,
             batch: &mut batch,
@@ -244,6 +361,7 @@ pub fn parse_batch_with_labels(
             batch.may_have_non_legacy_names |= parsed.quoted;
         }
     }
+    check_openmetrics_end(format, seen_eof, len, line_no)?;
 
     Ok(batch)
 }
@@ -263,7 +381,7 @@ struct BatchLineCtx<'a, 'b> {
     body: &'a str,
     line_no: usize,
     default_timestamp_ms: i64,
-    honor_timestamps: bool,
+    timestamps: Timestamps,
     compute_identity_hash: bool,
     metric_name_sym: u32,
     batch: &'b mut SeriesBatch,
@@ -331,7 +449,7 @@ fn parse_line_into_batch<'a>(
             end,
             ctx.line_no,
             ctx.default_timestamp_ms,
-            ctx.honor_timestamps,
+            ctx.timestamps,
         )?
     } else {
         (ctx.default_timestamp_ms, false)
@@ -1031,8 +1149,11 @@ pub(crate) fn parse_with_options(
     default_timestamp_ms: i64,
     honor_timestamps: bool,
     compute_identity_hash: bool,
+    format: TextFormat,
 ) -> Result<Vec<TimeSeries>, ParseError> {
     let bytes = body.as_bytes();
+    let timestamps = Timestamps::new(honor_timestamps, format);
+    let mut seen_eof = false;
     // O(1) capacity heuristic (~96 bytes per series across real exposition
     // bodies): avoids scanning the entire body twice before parsing line 1
     // (which evicts the head of multi-MB bodies from L1/L2 cache).
@@ -1066,6 +1187,14 @@ pub(crate) fn parse_with_options(
             end -= 1;
         }
 
+        if format == TextFormat::OpenMetrics
+            && bytes.get(line_start) == Some(&b'#')
+            && is_openmetrics_eof(&bytes[line_start..end], pos, len, line_no)?
+        {
+            seen_eof = true;
+            continue;
+        }
+
         let prev_labels = out.last().map_or(&[][..], |s| s.labels.as_slice());
         if let Some((series, next_prev)) = parse_line(
             body,
@@ -1073,7 +1202,7 @@ pub(crate) fn parse_with_options(
             end,
             line_no,
             default_timestamp_ms,
-            honor_timestamps,
+            timestamps,
             compute_identity_hash,
             &prev,
             prev_labels,
@@ -1082,6 +1211,7 @@ pub(crate) fn parse_with_options(
             out.push(series);
         }
     }
+    check_openmetrics_end(format, seen_eof, len, line_no)?;
 
     Ok(out)
 }
@@ -1421,7 +1551,7 @@ fn parse_trailing(
     end: usize,
     line_no: usize,
     default_timestamp_ms: i64,
-    honor_timestamps: bool,
+    timestamps: Timestamps,
 ) -> Result<(i64, bool), ParseError> {
     let bytes = body.as_bytes();
     while i < end && is_space(bytes[i]) {
@@ -1435,9 +1565,13 @@ fn parse_trailing(
             i += 1;
         }
         let ts_tok = str_from(body, ts_start, i);
-        let parsed = parse_timestamp(ts_tok)
-            .ok_or_else(|| ParseError::new(line_no, format!("invalid timestamp: {ts_tok:?}")))?;
-        if honor_timestamps {
+        let parsed = if timestamps.seconds {
+            parse_timestamp_seconds(ts_tok)
+        } else {
+            parse_timestamp(ts_tok)
+        }
+        .ok_or_else(|| ParseError::new(line_no, format!("invalid timestamp: {ts_tok:?}")))?;
+        if timestamps.honor {
             timestamp = parsed;
             has_explicit_timestamp = true;
         }
@@ -1468,7 +1602,7 @@ fn parse_line<'a>(
     end: usize,
     line_no: usize,
     default_timestamp_ms: i64,
-    honor_timestamps: bool,
+    timestamps: Timestamps,
     compute_identity_hash: bool,
     prev: &PrevLine<'a>,
     prev_labels: &[Label],
@@ -1507,7 +1641,7 @@ fn parse_line<'a>(
                     end,
                     line_no,
                     default_timestamp_ms,
-                    honor_timestamps,
+                    timestamps,
                     compute_identity_hash,
                 );
             }
@@ -1578,7 +1712,7 @@ fn parse_line<'a>(
         },
         line_no,
         default_timestamp_ms,
-        honor_timestamps,
+        timestamps,
         compute_identity_hash,
     )?;
     Ok(Some((
@@ -1612,7 +1746,7 @@ fn finish_line(
     span: LineSpan,
     line_no: usize,
     default_timestamp_ms: i64,
-    honor_timestamps: bool,
+    timestamps: Timestamps,
     compute_identity_hash: bool,
 ) -> Result<TimeSeries, ParseError> {
     let LineSpan {
@@ -1630,14 +1764,7 @@ fn finish_line(
     // --- optional timestamp / exemplar (rare: most lines end right after
     // value) ---
     let (timestamp, _) = if i < end {
-        parse_trailing(
-            body,
-            i,
-            end,
-            line_no,
-            default_timestamp_ms,
-            honor_timestamps,
-        )?
+        parse_trailing(body, i, end, line_no, default_timestamp_ms, timestamps)?
     } else {
         (default_timestamp_ms, false)
     };
@@ -1669,7 +1796,7 @@ fn parse_quoted_metric_line(
     end: usize,
     line_no: usize,
     default_timestamp_ms: i64,
-    honor_timestamps: bool,
+    timestamps: Timestamps,
     compute_identity_hash: bool,
 ) -> Result<Option<(TimeSeries, PrevLine<'_>)>, ParseError> {
     let bytes = body.as_bytes();
@@ -1719,7 +1846,7 @@ fn parse_quoted_metric_line(
         },
         line_no,
         default_timestamp_ms,
-        honor_timestamps,
+        timestamps,
         compute_identity_hash,
     )?;
     Ok(Some((
@@ -2168,6 +2295,27 @@ fn parse_value_slow(tok: &str) -> Option<f64> {
         return Some(v);
     }
     None
+}
+
+/// Parse an `OpenMetrics` timestamp token, seconds since the epoch (integer
+/// or fractional), into milliseconds. Like Prometheus, the milliseconds are
+/// truncated, not rounded.
+fn parse_timestamp_seconds(tok: &str) -> Option<i64> {
+    if tok.is_empty()
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+    {
+        return None;
+    }
+    let ms = (tok.parse::<f64>().ok()? * 1000.0).trunc();
+    // `i64::MAX` rounds up to `2^63` in `f64`, so use `<` on the upper bound.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "range is checked before the cast; `< i64::MAX as f64` rejects 2^63"
+    )]
+    (ms.is_finite() && ms >= i64::MIN as f64 && ms < i64::MAX as f64).then_some(ms as i64)
 }
 
 /// Parse a timestamp token into milliseconds since the epoch.
@@ -2733,6 +2881,234 @@ metric{a="back\\slash",b="quote\"here",c="other",empty=""} 2.5
         let quoted = batch.may_have_non_legacy_names;
         assert_eq!(batch.to_timeseries(), owned, "batch and owned paths differ");
         (owned, quoted)
+    }
+
+    /// [`parse_openmetrics`] and the batch path, which must agree.
+    fn parse_both_openmetrics(body: &str) -> Result<Vec<TimeSeries>, ParseError> {
+        let owned = parse_openmetrics(body, TS, true);
+        let batch = parse_batch_openmetrics(body, TS, true).map(|batch| batch.to_timeseries());
+        // Debug output, so NaN samples compare equal.
+        let as_strings = |r: &Result<Vec<TimeSeries>, ParseError>| {
+            r.as_ref()
+                .map(|series| format!("{series:?}"))
+                .map_err(ToString::to_string)
+        };
+        assert_eq!(
+            as_strings(&batch),
+            as_strings(&owned),
+            "batch and owned paths differ"
+        );
+        owned
+    }
+
+    fn find<'a>(series: &'a [TimeSeries], name: &str, labels: &[(&str, &str)]) -> &'a TimeSeries {
+        series
+            .iter()
+            .find(|s| {
+                metric(s) == name
+                    && labels.iter().all(|(n, v)| label(s, n) == Some(*v))
+                    && s.labels.len() == labels.len() + 1
+            })
+            .unwrap_or_else(|| panic!("no series {name} {labels:?}"))
+    }
+
+    /// Upstream's `TestOpenMetricsParse` body
+    /// (`model/textparse/openmetricsparse_test.go`). Upstream also normalizes
+    /// `le`/`quantile` values (`quantile="1.0"` becomes "1"), which this
+    /// parser does for neither format.
+    /// The body of upstream's `TestOpenMetricsParse`, but for the lines
+    /// [`upstream_openmetrics_body`] appends.
+    const UPSTREAM_OPENMETRICS_BODY: &str = r#"# HELP go_gc_duration_seconds A summary of the GC invocation durations.
+# TYPE go_gc_duration_seconds summary
+# UNIT go_gc_duration_seconds seconds
+go_gc_duration_seconds{quantile="0"} 4.9351e-05
+go_gc_duration_seconds{quantile="0.25"} 7.424100000000001e-05
+go_gc_duration_seconds{quantile="0.5",a="b"} 8.3835e-05
+# HELP nohelp1 
+# HELP help2 escape \ \n \\ \" \x chars
+# UNIT nounit 
+go_gc_duration_seconds{quantile="1.0",a="b"} 8.3835e-05
+go_gc_duration_seconds_count 99
+some:aggregate:rate5m{a_b="c"} 1
+# HELP go_goroutines Number of goroutines that currently exist.
+# TYPE go_goroutines gauge
+go_goroutines 33 123.123
+# TYPE hh histogram
+hh_bucket{le="+Inf"} 1
+# TYPE gh gaugehistogram
+gh_bucket{le="+Inf"} 1
+# TYPE hhh histogram
+hhh_bucket{le="+Inf"} 1 # {id="histogram-bucket-test"} 4
+hhh_count 1 # {id="histogram-count-test"} 4
+# TYPE ggh gaugehistogram
+ggh_bucket{le="+Inf"} 1 # {id="gaugehistogram-bucket-test",xx="yy"} 4 123.123
+ggh_count 1 # {id="gaugehistogram-count-test",xx="yy"} 4 123.123
+# TYPE smr_seconds summary
+smr_seconds_count 2.0 # {id="summary-count-test"} 1 123.321
+smr_seconds_sum 42.0 # {id="summary-sum-test"} 1 123.321
+# TYPE ii info
+ii{foo="bar"} 1
+# TYPE ss stateset
+ss{ss="foo"} 1
+ss{ss="bar"} 0
+ss{A="a"} 0
+# TYPE un unknown
+_metric_starting_with_underscore 1
+testmetric{_label_starting_with_underscore="foo"} 1
+testmetric{label="\"bar\""} 1
+# HELP foo Counter with and without labels to certify ST is parsed for both cases
+# TYPE foo counter
+foo_total 17.0 1520879607.789 # {id="counter-test"} 5
+foo_created 1520872607.123
+foo_total{a="b"} 17.0 1520879607.789 # {id="counter-test"} 5
+foo_created{a="b"} 1520872607.123
+foo_total{le="c"} 21.0
+foo_created{le="c"} 1520872621.123
+foo_total{le="1"} 10.0
+# HELP bar Summary with ST at the end, making sure we find ST even if it's multiple lines a far
+# TYPE bar summary
+bar_count 17.0
+bar_sum 324789.3
+bar{quantile="0.95"} 123.7
+bar{quantile="0.99"} 150.0
+bar_created 1520872608.124
+# HELP baz Histogram with the same objective as above's summary
+# TYPE baz histogram
+baz_bucket{le="0.0"} 0
+baz_bucket{le="+Inf"} 17
+baz_count 17
+baz_sum 324789.3
+baz_created 1520872609.125
+# HELP fizz_created Gauge which shouldn't be parsed as ST
+# TYPE fizz_created gauge
+fizz_created 17.0
+# HELP something Histogram with _created between buckets and summary
+# TYPE something histogram
+something_count 18
+something_sum 324789.4
+something_created 1520430001
+something_bucket{le="0.0"} 1
+something_bucket{le="1"} 2
+something_bucket{le="+Inf"} 18
+# HELP yum Summary with _created between sum and quantiles
+# TYPE yum summary
+yum_count 20
+yum_sum 324789.5
+yum_created 1520430003
+yum{quantile="0.95"} 123.7
+yum{quantile="0.99"} 150.0
+# HELP foobar Summary with _created as the first line
+# TYPE foobar summary
+foobar_count 21
+foobar_created 1520430004
+foobar_sum 324789.6
+foobar{quantile="0.95"} 123.8
+foobar{quantile="0.99"} 150.1
+# HELP nansum Summary with NaN value
+# TYPE nansum summary
+nansum_count 0
+nansum_sum 0.0
+nansum{quantile="0.95"} nan
+nansum{quantile="0.99"} NaN"#;
+
+    fn upstream_openmetrics_body() -> String {
+        let mut body = UPSTREAM_OPENMETRICS_BODY.to_owned();
+        body.push_str("\n# HELP metric foo\x00bar");
+        body.push_str("\nnull_byte_metric{a=\"abc\x00\"} 1");
+        body.push_str("\n# TYPE esc_ex counter");
+        body.push_str(
+            "\nesc_ex_total 3 # {trace_id=\"a\\nb\\\"c\\\\d\",\"trace\\\"_id\"=\"a\"} 1.5 \
+             1699999999.0",
+        );
+        body.push_str("\nesc_ex_created 1699999900.0");
+        body.push_str("\n# EOF\n");
+        body
+    }
+
+    #[test]
+    fn openmetrics_upstream_example() {
+        let body = upstream_openmetrics_body();
+        let series = parse_both_openmetrics(&body).expect("parses");
+        // One series per sample line: exemplars are skipped, and `_created`
+        // lines are ordinary series, as in Prometheus by default.
+        let sample_lines = body.lines().filter(|l| !l.starts_with('#')).count();
+        assert_eq!(series.len(), sample_lines);
+
+        // Timestamps are seconds.
+        let goroutines = find(&series, "go_goroutines", &[]);
+        assert_eq!(goroutines.sample.timestamp, 123_123);
+        assert!((goroutines.sample.value - 33.0).abs() < f64::EPSILON);
+        let counter = find(&series, "foo_total", &[("a", "b")]);
+        assert_eq!(counter.sample.timestamp, 1_520_879_607_789);
+        assert!((counter.sample.value - 17.0).abs() < f64::EPSILON);
+        // An exemplar's own timestamp does not become the sample's.
+        assert_eq!(find(&series, "ggh_count", &[]).sample.timestamp, TS);
+
+        let created = find(&series, "foo_created", &[]);
+        assert!((created.sample.value - 1_520_872_607.123).abs() < 1e-3);
+        assert_eq!(created.sample.timestamp, TS);
+        assert!(
+            find(&series, "nansum", &[("quantile", "0.95")])
+                .sample
+                .value
+                .is_nan()
+        );
+        assert_eq!(
+            label(find(&series, "null_byte_metric", &[("a", "abc\0")]), "a"),
+            Some("abc\0")
+        );
+        assert!((find(&series, "esc_ex_total", &[]).sample.value - 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn openmetrics_timestamps_are_seconds() {
+        for (ts, expected) in [
+            ("1520879607", 1_520_879_607_000),
+            ("1520879607.789", 1_520_879_607_789),
+            // Truncated like Prometheus' `int64(ts * 1000)`, not rounded.
+            ("1.0009", 1_000),
+            ("-1.5", -1_500),
+            ("1.5e3", 1_500_000),
+            ("0", 0),
+        ] {
+            let series = parse_both_openmetrics(&format!("m 1 {ts}\n# EOF\n")).expect(ts);
+            assert_eq!(series[0].sample.timestamp, expected, "{ts}");
+        }
+        for bad in ["NaN", "+Inf", "inf", "0x10", "1_000", "1e400", "abc"] {
+            let err = parse_both_openmetrics(&format!("m 1 {bad}\n# EOF\n")).expect_err(bad);
+            assert!(err.message().contains("invalid timestamp"), "{bad}: {err}");
+        }
+        // The Prometheus text format keeps reading integers as milliseconds.
+        assert_eq!(
+            parse("m 1 1520879607\n", TS, true).expect("parses")[0]
+                .sample
+                .timestamp,
+            1_520_879_607
+        );
+    }
+
+    #[test]
+    fn openmetrics_requires_eof_last() {
+        // Present, with or without a final newline: fine. An empty body is
+        // an empty scrape, as in Prometheus.
+        for ok in ["m 1\n# EOF\n", "m 1\n# EOF", "# EOF\n", ""] {
+            parse_both_openmetrics(ok).unwrap_or_else(|err| panic!("{ok:?}: {err}"));
+        }
+        for (body, expected) in [
+            ("m 1\n", "data does not end with # EOF"),
+            ("m 1\n# EOF \n", "data does not end with # EOF"),
+            ("m 1\n# EOF\nn 2\n", "unexpected data after # EOF"),
+            ("m 1\n# EOF\n\n", "unexpected data after # EOF"),
+            ("# EOF\n# EOF\n", "unexpected data after # EOF"),
+        ] {
+            let err = parse_both_openmetrics(body).expect_err(body);
+            assert!(err.message().contains(expected), "{body:?}: {err}");
+        }
+        // Not a terminator in the Prometheus text format.
+        assert_eq!(
+            parse("m 1\n# EOF\nn 2\n", TS, true).expect("parses").len(),
+            2
+        );
     }
 
     fn label_pairs(ts: &TimeSeries) -> Vec<(&str, &str)> {

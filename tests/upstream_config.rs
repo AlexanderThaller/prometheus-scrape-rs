@@ -13,7 +13,10 @@ use std::{
 };
 
 use prometheus_scrape_rs::{
-    config,
+    config::{
+        self,
+        ScrapeProtocol,
+    },
     model::{
         NameEscapingScheme,
         NameValidationScheme,
@@ -167,6 +170,10 @@ const BAD: &[(&str, &str)] = &[
         "unknown variant `prometheusproto`",
     ),
     (
+        "scrape_config_files_scrape_protocols2.bad.yml",
+        "scrape_protocols: duplicate OpenMetricsText1_0_0",
+    ),
+    (
         "scrape_config_utf8_conflicting.bad.yml",
         "allow-utf-8 requires metric_name_validation_scheme utf8",
     ),
@@ -295,5 +302,60 @@ fn upstream_name_scheme_resolution() {
         let job = &config.scrape_configs[0];
         assert_eq!(job.name_validation(&config.global), validation, "{name}");
         assert_eq!(job.name_escaping(&config.global), escaping, "{name}");
+    }
+}
+
+/// The native-histogram cases of upstream's `TestGetScrapeConfigs`: the
+/// effective `scrape_protocols` of the first job, which follow upstream's
+/// `DefaultScrapeProtocols` and `DefaultProtoFirstScrapeProtocols`.
+#[test]
+fn upstream_scrape_protocol_resolution() {
+    use ScrapeProtocol::{
+        OpenMetricsText0_0_1,
+        OpenMetricsText1_0_0,
+        PrometheusProto,
+        PrometheusText0_0_4,
+        PrometheusText1_0_0,
+    };
+    let default = [
+        OpenMetricsText1_0_0,
+        OpenMetricsText0_0_1,
+        PrometheusText1_0_0,
+        PrometheusText0_0_4,
+    ];
+    let proto_first = [
+        PrometheusProto,
+        OpenMetricsText1_0_0,
+        OpenMetricsText0_0_1,
+        PrometheusText1_0_0,
+        PrometheusText0_0_4,
+    ];
+    for (name, expected) in [
+        (
+            "global_enable_scrape_native_hist.good.yml",
+            &proto_first[..],
+        ),
+        (
+            "global_enable_scrape_native_hist_and_scrape_protocols.good.yml",
+            &[PrometheusText0_0_4],
+        ),
+        ("local_enable_scrape_native_hist.good.yml", &proto_first),
+        (
+            "local_enable_scrape_native_hist_and_scrape_protocols.good.yml",
+            &[PrometheusText0_0_4],
+        ),
+        ("local_disable_scrape_native_hist.good.yml", &default),
+        (
+            "global_scrape_protocols_and_local_disable_scrape_native_hist.good.yml",
+            &[PrometheusText0_0_4],
+        ),
+    ] {
+        let config =
+            config::parse_yaml(&read(name)).unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        assert_eq!(
+            config.scrape_configs[0].protocols(&config.global),
+            expected,
+            "{name}"
+        );
     }
 }

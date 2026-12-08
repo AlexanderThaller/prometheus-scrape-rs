@@ -72,9 +72,21 @@ fn expand_env_vars(raw: &str) -> String {
         .into_owned()
 }
 
+/// Deserialize a YAML null (a key without a value) as `T::default()`.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// An empty `global:` key (YAML null) means the defaults, as in
+    /// Prometheus.
+    #[serde(deserialize_with = "null_as_default")]
     pub global: GlobalConfig,
     pub scrape_configs: Vec<ScrapeConfig>,
     pub remote_write: Vec<RemoteWriteConfig>,
@@ -192,11 +204,8 @@ impl Default for GlobalConfig {
 }
 
 /// An exposition format a target may be asked for (`scrape_protocols`),
-/// spelled as in the Prometheus configuration.
-///
-/// All Prometheus values parse, so a config written for Prometheus gets a
-/// precise error instead of a generic one; validation then admits only the
-/// formats this agent's parsers handle (see [`ScrapeProtocol::is_supported`]).
+/// spelled as in the Prometheus configuration. `OpenMetrics` 2.0, still
+/// behind a feature flag in Prometheus, is not supported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum ScrapeProtocol {
     /// Length-delimited `io.prometheus.client.MetricFamily` protobuf
@@ -228,18 +237,6 @@ impl ScrapeProtocol {
             Self::OpenMetricsText1_0_0 => "application/openmetrics-text;version=1.0.0",
         }
     }
-
-    /// Whether this agent can parse the format. The text parser speaks
-    /// 0.0.4 and 1.0.0 (0.0.4 plus quoted UTF-8 names); `OpenMetrics`
-    /// (`_created` semantics, units, `# EOF`) would be accepted from targets
-    /// and then mis-parsed, so it is refused at config load instead.
-    #[must_use]
-    pub fn is_supported(self) -> bool {
-        matches!(
-            self,
-            Self::PrometheusProto | Self::PrometheusText0_0_4 | Self::PrometheusText1_0_0
-        )
-    }
 }
 
 fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> Result<(), String> {
@@ -247,12 +244,6 @@ fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> Result<(), String>
         return Err("scrape_protocols must not be empty".to_owned());
     }
     for (i, protocol) in protocols.iter().enumerate() {
-        if !protocol.is_supported() {
-            return Err(format!(
-                "scrape_protocols: {protocol:?} is not supported (supported: PrometheusProto, \
-                 PrometheusText1.0.0, PrometheusText0.0.4)"
-            ));
-        }
         if protocols[..i].contains(protocol) {
             return Err(format!("scrape_protocols: duplicate {protocol:?}"));
         }
@@ -432,10 +423,9 @@ impl ScrapeConfig {
     }
 
     /// Effective exposition formats, most preferred first: the job's list,
-    /// else the global one, else — like Prometheus, minus the `OpenMetrics`
-    /// formats this agent does not parse — protobuf first when native
-    /// histograms are on (only protobuf carries them), then text 1.0.0 and
-    /// 0.0.4.
+    /// else the global one, else Prometheus' defaults: protobuf first when
+    /// native histograms are on (only protobuf carries them), then
+    /// `OpenMetrics` 1.0.0 and 0.0.1, then text 1.0.0 and 0.0.4.
     #[must_use]
     pub fn protocols(&self, global: &GlobalConfig) -> Vec<ScrapeProtocol> {
         if let Some(protocols) = self
@@ -448,11 +438,15 @@ impl ScrapeConfig {
         if self.native_histograms(global) {
             vec![
                 ScrapeProtocol::PrometheusProto,
+                ScrapeProtocol::OpenMetricsText1_0_0,
+                ScrapeProtocol::OpenMetricsText0_0_1,
                 ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4,
             ]
         } else {
             vec![
+                ScrapeProtocol::OpenMetricsText1_0_0,
+                ScrapeProtocol::OpenMetricsText0_0_1,
                 ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4,
             ]
@@ -1985,6 +1979,8 @@ scrape_configs:
             inherits.protocols(global),
             [
                 ScrapeProtocol::PrometheusProto,
+                ScrapeProtocol::OpenMetricsText1_0_0,
+                ScrapeProtocol::OpenMetricsText0_0_1,
                 ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4
             ],
@@ -1997,6 +1993,8 @@ scrape_configs:
         assert_eq!(
             overrides.protocols(global),
             [
+                ScrapeProtocol::OpenMetricsText1_0_0,
+                ScrapeProtocol::OpenMetricsText0_0_1,
                 ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4
             ]
@@ -2012,7 +2010,7 @@ scrape_configs:
     }
 
     #[test]
-    fn defaults_scrape_text_only() {
+    fn defaults_scrape_text_formats_only() {
         let config: Config =
             serde_saphyr::from_str("scrape_configs:\n  - job_name: a\n").expect("must parse");
         let job = &config.scrape_configs[0];
@@ -2020,6 +2018,8 @@ scrape_configs:
         assert_eq!(
             job.protocols(&config.global),
             [
+                ScrapeProtocol::OpenMetricsText1_0_0,
+                ScrapeProtocol::OpenMetricsText0_0_1,
                 ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4
             ]
@@ -2027,16 +2027,8 @@ scrape_configs:
     }
 
     #[test]
-    fn rejects_unsupported_scrape_protocols() {
+    fn rejects_invalid_scrape_protocols() {
         for (yaml, expected) in [
-            (
-                "global:\n  scrape_protocols: [OpenMetricsText1.0.0]\n",
-                "not supported",
-            ),
-            (
-                "scrape_configs:\n  - job_name: a\n    scrape_protocols: [OpenMetricsText0.0.1]\n",
-                "not supported",
-            ),
             (
                 "scrape_configs:\n  - job_name: a\n    scrape_protocols: []\n",
                 "must not be empty",
