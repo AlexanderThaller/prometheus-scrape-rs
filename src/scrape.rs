@@ -727,13 +727,18 @@ fn build_report_labels(target_labels: &[Label], external_labels: &[Label]) -> (V
 /// the `escaping` parameter telling the target how to spell names that are
 /// not legacy-valid.
 fn accept_header(protocols: &[ScrapeProtocol], escaping: NameEscapingScheme) -> String {
-    // Prometheus starts at one above its number of known protocols (5), so
-    // the values match its header for the same list.
-    let mut weight = 6usize;
+    // Prometheus starts at one above its number of known protocols (7,
+    // counting `OpenMetrics` 2.0), so the values match its header for the
+    // same list.
+    let mut weight = 8usize;
     let mut header = String::new();
     for protocol in protocols {
         header.push_str(protocol.media_type());
-        if *protocol == ScrapeProtocol::PrometheusText1_0_0 {
+        // Only the newer text formats take the escaping parameter.
+        if matches!(
+            protocol,
+            ScrapeProtocol::PrometheusText1_0_0 | ScrapeProtocol::OpenMetricsText1_0_0
+        ) {
             let _ = write!(header, ";escaping={}", escaping.as_str());
         }
         let _ = write!(header, ";q=0.{weight},");
@@ -743,12 +748,16 @@ fn accept_header(protocols: &[ScrapeProtocol], escaping: NameEscapingScheme) -> 
     header
 }
 
+const OPENMETRICS_MEDIA_TYPE: &str = "application/openmetrics-text";
+
 /// Wire format of a scrape body, from the response's `Content-Type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyFormat {
     /// Text exposition format; also assumed when the type is missing or
     /// unknown, as before protobuf support.
     Text,
+    /// `OpenMetrics` text (`application/openmetrics-text`, any version).
+    OpenMetrics,
     /// Delimited `io.prometheus.client.MetricFamily` messages.
     Protobuf,
 }
@@ -759,8 +768,11 @@ impl BodyFormat {
             return Ok(Self::Text);
         };
         let mut parts = content_type.split(';');
-        let media_type = parts.next().unwrap_or_default().trim();
-        if media_type.to_lowercase() != crate::protobuf::MEDIA_TYPE {
+        let media_type = parts.next().unwrap_or_default().trim().to_lowercase();
+        if media_type == OPENMETRICS_MEDIA_TYPE {
+            return Ok(Self::OpenMetrics);
+        }
+        if media_type != crate::protobuf::MEDIA_TYPE {
             return Ok(Self::Text);
         }
         let mut proto = "";
@@ -839,12 +851,17 @@ fn parse_body(
     labels_buf: Vec<LabelRef>,
 ) -> Result<SeriesBatch, String> {
     match format {
-        BodyFormat::Text => {
+        BodyFormat::Text | BodyFormat::OpenMetrics => {
             // Validation instead of a lossy conversion: no full-body copy
             // per scrape, and a body Prometheus could not have parsed
             // anyway becomes a scrape error, not mojibake.
             let text = std::str::from_utf8(body)
                 .map_err(|err| format!("scrape body is not valid UTF-8: {err}"))?;
+            let text_format = if format == BodyFormat::OpenMetrics {
+                crate::parser::TextFormat::OpenMetrics
+            } else {
+                crate::parser::TextFormat::Prometheus
+            };
             crate::parser::parse_batch_with_labels(
                 text,
                 default_timestamp_ms,
@@ -852,6 +869,7 @@ fn parse_body(
                 false,
                 interner,
                 labels_buf,
+                text_format,
             )
             .map_err(|err| format!("scrape body failed to parse: {err}"))
         }
@@ -2610,41 +2628,85 @@ relabel_configs:
 
     #[test]
     fn accept_header_matches_prometheus() {
-        let utf8 = NameEscapingScheme::AllowUtf8;
-        assert_eq!(
-            accept_header(&[ScrapeProtocol::PrometheusText0_0_4], utf8),
-            "text/plain;version=0.0.4;q=0.6,*/*;q=0.5"
-        );
+        // The default lists with the headers Prometheus' scrape tests expect
+        // for them (`TestAcceptHeader`).
+        let config: crate::config::Config =
+            serde_saphyr::from_str("scrape_configs:\n  - job_name: a\n").expect("must parse");
+        let global = &config.global;
+        let text = config.scrape_configs[0].protocols(global);
+        let native: crate::config::Config = serde_saphyr::from_str(
+            "global:\n  scrape_native_histograms: true\nscrape_configs:\n  - job_name: a\n",
+        )
+        .expect("must parse");
+        let proto_first = native.scrape_configs[0].protocols(&native.global);
+        for (protocols, escaping, expected) in [
+            (
+                &text,
+                NameEscapingScheme::Underscores,
+                "application/openmetrics-text;version=1.0.0;escaping=underscores;q=0.8,\
+                 application/openmetrics-text;version=0.0.1;q=0.7,text/plain;version=1.0.0;\
+                 escaping=underscores;q=0.6,text/plain;version=0.0.4;q=0.5,*/*;q=0.4",
+            ),
+            (
+                &proto_first,
+                NameEscapingScheme::Dots,
+                "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;\
+                 encoding=delimited;q=0.8,application/openmetrics-text;version=1.0.0;\
+                 escaping=dots;q=0.7,application/openmetrics-text;version=0.0.1;q=0.6,text/plain;\
+                 version=1.0.0;escaping=dots;q=0.5,text/plain;version=0.0.4;q=0.4,*/*;q=0.3",
+            ),
+            (
+                &text,
+                NameEscapingScheme::AllowUtf8,
+                "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.8,\
+                 application/openmetrics-text;version=0.0.1;q=0.7,text/plain;version=1.0.0;\
+                 escaping=allow-utf-8;q=0.6,text/plain;version=0.0.4;q=0.5,*/*;q=0.4",
+            ),
+            (
+                &proto_first,
+                NameEscapingScheme::AllowUtf8,
+                "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;\
+                 encoding=delimited;q=0.8,application/openmetrics-text;version=1.0.0;\
+                 escaping=allow-utf-8;q=0.7,application/openmetrics-text;version=0.0.1;q=0.6,text/\
+                 plain;version=1.0.0;escaping=allow-utf-8;q=0.5,text/plain;version=0.0.4;q=0.4,*/*\
+                 ;q=0.3",
+            ),
+        ] {
+            assert_eq!(accept_header(protocols, escaping), expected);
+        }
         assert_eq!(
             accept_header(
-                &[
-                    ScrapeProtocol::PrometheusProto,
-                    ScrapeProtocol::PrometheusText0_0_4,
-                ],
-                utf8
+                &[ScrapeProtocol::PrometheusText0_0_4],
+                NameEscapingScheme::AllowUtf8
             ),
-            "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;\
-             encoding=delimited;q=0.6,text/plain;version=0.0.4;q=0.5,*/*;q=0.4"
+            "text/plain;version=0.0.4;q=0.8,*/*;q=0.7"
         );
-        // Only text 1.0.0 carries the escaping parameter, as in Prometheus.
-        assert_eq!(
-            accept_header(
-                &[
-                    ScrapeProtocol::PrometheusText1_0_0,
-                    ScrapeProtocol::PrometheusText0_0_4,
-                ],
-                utf8
-            ),
-            "text/plain;version=1.0.0;escaping=allow-utf-8;q=0.6,text/plain;version=0.0.4;q=0.5,*/\
-             *;q=0.4"
-        );
-        assert_eq!(
-            accept_header(
-                &[ScrapeProtocol::PrometheusText1_0_0],
-                NameEscapingScheme::Underscores
-            ),
-            "text/plain;version=1.0.0;escaping=underscores;q=0.6,*/*;q=0.5"
-        );
+    }
+
+    /// An `OpenMetrics` response is parsed as such: seconds timestamps, and
+    /// a missing `# EOF` fails the scrape.
+    #[test]
+    fn openmetrics_bodies_use_openmetrics_rules() {
+        let target = test_target();
+        let parse = |text: &str, format| {
+            parse_body(
+                &target,
+                text.as_bytes(),
+                format,
+                1_000,
+                &mut StringInterner::default(),
+                Vec::new(),
+            )
+            .map(|batch| batch.to_timeseries())
+        };
+        let body = "m 1 1520879607.5\n# EOF\n";
+        let series = parse(body, BodyFormat::OpenMetrics).expect("parses");
+        assert_eq!(series[0].sample.timestamp, 1_520_879_607_500);
+        let err = parse("m 1\n", BodyFormat::OpenMetrics).expect_err("no # EOF");
+        assert!(err.contains("# EOF"), "{err}");
+        // The same lines as Prometheus text keep millisecond timestamps.
+        let series = parse("m 1 1520879607\n", BodyFormat::Text).expect("parses");
+        assert_eq!(series[0].sample.timestamp, 1_520_879_607);
     }
 
     #[test]
@@ -2655,7 +2717,14 @@ relabel_configs:
                 Some("text/plain; version=0.0.4; charset=utf-8"),
                 BodyFormat::Text,
             ),
-            (Some("application/openmetrics-text"), BodyFormat::Text),
+            (
+                Some("application/openmetrics-text"),
+                BodyFormat::OpenMetrics,
+            ),
+            (
+                Some("Application/OpenMetrics-Text; version=1.0.0; charset=utf-8"),
+                BodyFormat::OpenMetrics,
+            ),
             (
                 Some(
                     "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; \

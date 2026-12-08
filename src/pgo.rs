@@ -189,6 +189,7 @@ fn process_pgo_body(
         true,
         &mut state.interner,
         raw_labels,
+        crate::parser::TextFormat::Prometheus,
     )?;
     state.target_refs.clear();
     state

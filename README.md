@@ -100,22 +100,31 @@ drops native histograms; set both to ship them. Also as in Prometheus:
 - Staleness markers for vanished native histograms are float stale-NaN
   samples, as in Prometheus.
 
-`scrape_protocols` accepts `PrometheusProto`, `PrometheusText1.0.0` and
-`PrometheusText0.0.4`; the default is Prometheus' minus OpenMetrics
-(`PrometheusText1.0.0`, `PrometheusText0.0.4`, with `PrometheusProto` first
-when native histograms are on). `OpenMetricsText*` is rejected at startup:
-its semantics differ from the text formats, so the agent must not offer a
-format it would mis-parse. The response's `Content-Type` decides which
-parser runs; a missing or unknown type is parsed as text, as before. There
-is no `fallback_scrape_protocol`.
+`scrape_protocols` accepts `PrometheusProto`, `OpenMetricsText1.0.0`,
+`OpenMetricsText0.0.1`, `PrometheusText1.0.0` and `PrometheusText0.0.4`
+(not Prometheus' feature-flagged `OpenMetricsText2.0.0`). The default is
+Prometheus': `OpenMetricsText1.0.0`, `OpenMetricsText0.0.1`,
+`PrometheusText1.0.0`, `PrometheusText0.0.4`, with `PrometheusProto` first
+when native histograms are on. The response's `Content-Type` decides which
+parser runs; a missing or unknown type is parsed as Prometheus text, as
+before. There is no `fallback_scrape_protocol`.
+
+OpenMetrics bodies follow Prometheus' OpenMetrics parser where it changes
+the samples: timestamps are seconds (milliseconds truncated), a body must end
+with `# EOF`, and `_created` lines are kept as ordinary series, which is
+Prometheus' default without `created-timestamp-zero-ingestion`. Exemplars are
+skipped, as in every format here. Targets that offer OpenMetrics, as many
+client libraries do, now answer in it instead of Prometheus text; put the
+Prometheus text formats first in `scrape_protocols` to keep the previous
+behaviour, `_created` series included.
 
 ### UTF-8 metric and label names
 
 As in Prometheus 3, `metric_name_validation_scheme` defaults to `utf8`: any
 non-empty UTF-8 metric or label name is valid. Text format 1.0.0 spells such
 names as quoted strings (`{"http.server.duration", "url.scheme"="https"}`),
-and the `Accept` header asks targets for them with
-`escaping=allow-utf-8` (`metric_name_escaping_scheme`; `underscores`, `dots`
+as does OpenMetrics as Prometheus parses it, and the `Accept` header asks
+targets for them on both 1.0.0 formats with `escaping=allow-utf-8` (`metric_name_escaping_scheme`; `underscores`, `dots`
 and `values` ask the target to escape instead). Both settings exist globally
 and per job and resolve like Prometheus' (a job that only sets `legacy`
 validation escapes with `underscores`).
@@ -174,9 +183,9 @@ ships for Prometheus itself.
   the exposition parsers emit series directly, so a sample goes scrape body → `TimeSeries` → snappy
   compressed `WriteRequest` with no intermediate metric model.
 - **Parser** (`src/parser.rs`): single-pass, byte-level, regex-free parser
-  for the text exposition formats 0.0.4 and 1.0.0 (quoted UTF-8 names) with
-  pragmatic OpenMetrics tolerance (`# EOF`, exemplars ignored, float-second
-  timestamps converted).
+  for the text exposition formats 0.0.4 and 1.0.0 (quoted UTF-8 names)
+  and OpenMetrics 1.0 (timestamps in seconds, `# EOF` required); exemplars
+  are skipped in all of them.
 - **Protobuf parser** (`src/protobuf.rs`): decodes delimited
   `MetricFamily` messages with `prost` and converts them like Prometheus'
   protobuf parser (summaries and classic histograms expanded, native

@@ -569,6 +569,7 @@ fn run_batch_cilium_relabel(
         true,
         &mut s.interner,
         raw_labels,
+        parser::TextFormat::Prometheus,
     )
     .expect("parses");
     s.target_refs.clear();

@@ -636,13 +636,23 @@ proptest! {
         lines in prop_vec(arb_text_line(), 1..=16),
         eof in prop::bool::ANY,
         honor_ts in prop::bool::ANY,
+        openmetrics in prop::bool::ANY,
     ) {
         let mut body = lines.concat();
         if eof {
             body.push_str("# EOF\n");
         }
-        let owned = parser::parse(&body, 1_700_000_000_000, honor_ts);
-        let batch = parser::parse_batch(&body, 1_700_000_000_000, honor_ts);
+        let (owned, batch) = if openmetrics {
+            (
+                parser::parse_openmetrics(&body, 1_700_000_000_000, honor_ts),
+                parser::parse_batch_openmetrics(&body, 1_700_000_000_000, honor_ts),
+            )
+        } else {
+            (
+                parser::parse(&body, 1_700_000_000_000, honor_ts),
+                parser::parse_batch(&body, 1_700_000_000_000, honor_ts),
+            )
+        };
         match (owned, batch) {
             (Ok(left), Ok(right)) => {
                 assert_series_eq(&left, &right.to_timeseries())?;

@@ -21,7 +21,8 @@ OTLP, TSDB storage, `scrape_config_files`, service discovery other than
 static/file/Kubernetes, Kubernetes `api_server`/`selectors`/`kubeconfig_file`,
 …): they fail on an unknown field, which says nothing about our validation.
 The `scrape_config_*_validation_mode` and `*_infer_escaping` fixtures also
-check the resolved name schemes against upstream's expectations.
+check the resolved name schemes against upstream's expectations, and the
+`*_scrape_native_hist*` fixtures the resolved `scrape_protocols`.
 
 To update, copy the files again from a newer upstream commit, bump the commit
 above, and keep the edits out: if a fixture does not fit, leave it out rather
