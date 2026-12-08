@@ -1642,6 +1642,15 @@ fn emit_classic_histogram_streaming(
     Ok(())
 }
 
+fn validate_optional_float_count(field: &str, value: Option<f64>) -> Result<(), String> {
+    if let Some(v) = value
+        && (v.is_nan() || v < 0.0)
+    {
+        return Err(format!("native histogram {field} {v} must be non-negative"));
+    }
+    Ok(())
+}
+
 fn native_histogram_raw(
     exposed: &mut RawHistogram,
     gauge: bool,
@@ -1653,8 +1662,10 @@ fn native_histogram_raw(
             exposed.schema
         ));
     }
-    let float = exposed.sample_count_float.is_some()
-        || exposed.zero_count_float.is_some()
+    validate_optional_float_count("sample_count_float", exposed.sample_count_float)?;
+    validate_optional_float_count("zero_count_float", exposed.zero_count_float)?;
+    let float = exposed.sample_count_float.is_some_and(|v| v > 0.0)
+        || exposed.zero_count_float.is_some_and(|v| v > 0.0)
         || !exposed.negative_counts.is_empty()
         || !exposed.positive_counts.is_empty();
     let mut histogram = Histogram {
@@ -2059,10 +2070,14 @@ fn native_histogram(
             })
             .collect()
     };
-    // Any present float count or float bucket marks a float histogram, whose
-    // buckets are absolute counts instead of deltas.
-    let float = exposed.sample_count_float.is_some()
-        || exposed.zero_count_float.is_some()
+    // Mirrors Prometheus `isFloatHistogram`: positive float counts or any
+    // float bucket marks a float histogram, whose buckets are absolute counts
+    // instead of deltas. Explicitly-zero optional float counts preserve
+    // integer counts and side-bucket deltas.
+    validate_optional_float_count("sample_count_float", exposed.sample_count_float)?;
+    validate_optional_float_count("zero_count_float", exposed.zero_count_float)?;
+    let float = exposed.sample_count_float.is_some_and(|v| v > 0.0)
+        || exposed.zero_count_float.is_some_and(|v| v > 0.0)
         || !exposed.negative_count.is_empty()
         || !exposed.positive_count.is_empty();
     let mut histogram = Histogram {
@@ -3483,5 +3498,39 @@ mod tests {
             assert!(parse(&wire, TS, options()).is_err());
             assert!(parse_batch(&wire, TS, options()).is_err());
         }
+    }
+
+    #[test]
+    fn explicit_zero_float_counts_preserve_integer_native_histogram() {
+        let wire = body(&[family(
+            "int_with_zero_float_fields",
+            dto::MetricType::Histogram,
+            vec![dto::Metric {
+                histogram: Some(dto::Histogram {
+                    schema: Some(0),
+                    sample_count: Some(5),
+                    sample_count_float: Some(0.0),
+                    zero_count: Some(2),
+                    zero_count_float: Some(0.0),
+                    zero_threshold: Some(0.001),
+                    positive_span: vec![dto::BucketSpan {
+                        offset: Some(0),
+                        length: Some(1),
+                    }],
+                    positive_delta: vec![3],
+                    ..dto::Histogram::default()
+                }),
+                ..dto::Metric::default()
+            }],
+        )]);
+        let owned = parse(&wire, TS, options()).expect("integer histogram with zero float counts");
+        let batch =
+            parse_batch(&wire, TS, options()).expect("batch integer histogram with zero float");
+        assert_eq!(batch.to_timeseries(), owned);
+        let hist = owned[0].histogram.as_ref().expect("native histogram");
+        assert_eq!(hist.count, HistogramCount::Int(5));
+        assert_eq!(hist.zero_count, HistogramCount::Int(2));
+        assert_eq!(hist.positive_deltas, vec![3]);
+        assert_eq!(hist.positive_counts, [] as [f64; 0]);
     }
 }

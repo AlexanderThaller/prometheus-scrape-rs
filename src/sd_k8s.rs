@@ -524,25 +524,37 @@ fn build(
 
 /// Resolve the namespaces to watch; `None` means all namespaces.
 ///
-/// Mirrors upstream Prometheus `discovery/kubernetes`: explicit
-/// `namespaces.names` takes precedence over `own_namespace`; an empty string
+/// Mirrors upstream Prometheus `discovery/kubernetes`: `own_namespace` is
+/// combined with any explicit `namespaces.names`; an explicit empty string
 /// `""` represents all namespaces (`None`).
 fn namespaces(config: &KubernetesSdConfig) -> anyhow::Result<Vec<Option<String>>> {
-    let mut names: Vec<Option<String>> = if !config.namespaces.names.is_empty() {
-        config
-            .namespaces
-            .names
-            .iter()
-            .map(|n| (!n.is_empty()).then(|| n.clone()))
-            .collect()
-    } else if config.namespaces.own_namespace {
-        let own = std::fs::read_to_string(SERVICE_ACCOUNT_NAMESPACE_FILE)
-            .map_err(|err| anyhow::anyhow!("reading {SERVICE_ACCOUNT_NAMESPACE_FILE}: {err}"))?;
+    namespaces_with(config, || {
+        std::fs::read_to_string(SERVICE_ACCOUNT_NAMESPACE_FILE)
+            .map_err(|err| anyhow::anyhow!("reading {SERVICE_ACCOUNT_NAMESPACE_FILE}: {err}"))
+    })
+}
+
+fn namespaces_with(
+    config: &KubernetesSdConfig,
+    read_own: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<Option<String>>> {
+    if config.namespaces.names.is_empty() && !config.namespaces.own_namespace {
+        return Ok(vec![None]);
+    }
+    let mut names: Vec<Option<String>> = config
+        .namespaces
+        .names
+        .iter()
+        .map(|n| (!n.is_empty()).then(|| n.clone()))
+        .collect();
+    if config.namespaces.own_namespace {
+        let own = read_own()?;
         let trimmed = own.trim();
-        vec![(!trimmed.is_empty()).then(|| trimmed.to_owned())]
-    } else {
-        vec![None]
-    };
+        if trimmed.is_empty() {
+            return Err(anyhow::anyhow!("{SERVICE_ACCOUNT_NAMESPACE_FILE} is empty"));
+        }
+        names.push(Some(trimmed.to_owned()));
+    }
     if names.iter().any(Option::is_none) {
         return Ok(vec![None]);
     }
@@ -1062,11 +1074,11 @@ mod tests {
     }
 
     #[test]
-    fn namespaces_prefers_explicit_names_over_own_namespace_and_maps_empty_to_all() {
+    fn namespaces_combines_explicit_names_with_own_namespace_and_validates_file() {
         use crate::config::NamespaceDiscovery;
 
-        // Explicit `names` takes precedence over `own_namespace` (does not fail
-        // reading serviceaccount file outside a cluster).
+        // `own_namespace` is resolved independently of explicit `names`,
+        // combined, sorted, and deduplicated.
         let cfg = KubernetesSdConfig {
             role: KubernetesRole::Pod,
             namespaces: NamespaceDiscovery {
@@ -1076,11 +1088,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            namespaces(&cfg).expect("explicit names ignore own_namespace"),
+            namespaces_with(&cfg, || Ok("monitoring\n".to_owned()))
+                .expect("combines explicit names and own_namespace"),
+            vec![
+                Some("monitoring".to_owned()),
+                Some("prod".to_owned()),
+                Some("staging".to_owned()),
+            ]
+        );
+        assert_eq!(
+            namespaces_with(&cfg, || Ok("prod\n".to_owned()))
+                .expect("deduplicates own_namespace matching explicit name"),
             vec![Some("prod".to_owned()), Some("staging".to_owned())]
         );
 
-        // Empty string `""` in `names` means all namespaces (`None`).
+        // An empty or whitespace-only service-account namespace file errors
+        // instead of silently widening to all namespaces.
+        let cfg_own_only = KubernetesSdConfig {
+            role: KubernetesRole::Pod,
+            namespaces: NamespaceDiscovery {
+                own_namespace: true,
+                names: Vec::new(),
+            },
+            ..Default::default()
+        };
+        assert!(namespaces_with(&cfg_own_only, || Ok("  \n\t ".to_owned())).is_err());
+
+        // Explicit empty string `""` in `names` still means all namespaces
+        // (`None`).
         let cfg_all = KubernetesSdConfig {
             role: KubernetesRole::Pod,
             namespaces: NamespaceDiscovery {

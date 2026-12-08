@@ -1374,7 +1374,17 @@ proptest! {
         let nodes_opt = attach_node.then_some(&node_map);
 
         let rev_pods: Vec<_> = pods.iter().rev().cloned().collect();
-        let rev_slices: Vec<_> = slices.iter().rev().cloned().collect();
+        let rev_slices: Vec<_> = slices
+            .iter()
+            .rev()
+            .map(|slice| {
+                let mut cloned = (**slice).clone();
+                if let Some(endpoints) = &mut cloned.endpoints {
+                    endpoints.reverse();
+                }
+                Arc::new(cloned)
+            })
+            .collect();
 
         let pods_fwd = crate::sd_k8s::targets::pod_target_groups(&pods, nodes_opt);
         let pods_rev = crate::sd_k8s::targets::pod_target_groups(&rev_pods, nodes_opt);
@@ -1576,7 +1586,7 @@ fn build_k8s_fixtures(
         apimachinery::pkg::apis::meta::v1::ObjectMeta,
     };
 
-    let (pods, endpoints): (Vec<_>, Vec<_>) = pod_specs
+    let (pods, mut endpoints): (Vec<_>, Vec<_>) = pod_specs
         .iter()
         .enumerate()
         .map(|(i, &(ip, node, port, extra))| build_k8s_pod_and_endpoint(i, ip, node, port, extra))
@@ -1589,25 +1599,36 @@ fn build_k8s_fixtures(
         },
         ..Default::default()
     })];
-    let slices = vec![Arc::new(EndpointSlice {
-        metadata: ObjectMeta {
-            name: Some("svc-slice".to_owned()),
-            namespace: Some("default".to_owned()),
-            labels: Some(BTreeMap::from([(
-                "kubernetes.io/service-name".to_owned(),
-                "svc".to_owned(),
-            )])),
-            ..Default::default()
-        },
-        address_type: "IPv4".to_owned(),
-        endpoints: Some(endpoints),
-        ports: Some(vec![EndpointPort {
-            name: Some("http".to_owned()),
-            port: Some(8080),
-            protocol: Some("TCP".to_owned()),
-            ..Default::default()
-        }]),
-    })];
+    let make_slice = |name: &str, eps| {
+        Arc::new(EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                namespace: Some("default".to_owned()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".to_owned(),
+                    "svc".to_owned(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".to_owned(),
+            endpoints: Some(eps),
+            ports: Some(vec![EndpointPort {
+                name: Some("http".to_owned()),
+                port: Some(8080),
+                protocol: Some("TCP".to_owned()),
+                ..Default::default()
+            }]),
+        })
+    };
+    let tail = endpoints.split_off(endpoints.len() / 2);
+    let slices = if endpoints.is_empty() {
+        vec![make_slice("svc-slice-0", tail)]
+    } else {
+        vec![
+            make_slice("svc-slice-0", endpoints),
+            make_slice("svc-slice-1", tail),
+        ]
+    };
     let nodes = ["node-a", "node-b"]
         .into_iter()
         .map(|name| {

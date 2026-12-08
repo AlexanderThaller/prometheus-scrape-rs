@@ -2,6 +2,7 @@
 //! one jittered scrape loop per target.
 
 use std::{
+    collections::HashSet,
     fmt::Write as _,
     hash::Hasher as _,
     ops::Deref,
@@ -1168,13 +1169,16 @@ impl SeriesTracker {
             added += curr.count();
             // Do not emit StaleNaN for a previously-tracked series that is
             // still live in this scrape carrying an explicit timestamp.
-            if !vanished.is_empty() && batch.series.iter().any(|e| e.has_explicit_timestamp) {
-                vanished.retain(|&h| {
-                    !batch
-                        .series
-                        .iter()
-                        .any(|e| e.has_explicit_timestamp && e.identity_hash == h)
-                });
+            if !vanished.is_empty() {
+                let explicit_hashes: HashSet<u64> = batch
+                    .series
+                    .iter()
+                    .filter(|e| e.has_explicit_timestamp)
+                    .map(|e| e.identity_hash)
+                    .collect();
+                if !explicit_hashes.is_empty() {
+                    vanished.retain(|h| !explicit_hashes.contains(h));
+                }
             }
             let markers = if vanished.is_empty() {
                 SeriesBatch::default()
