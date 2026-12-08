@@ -39,16 +39,20 @@ build:x86-64-v3 --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-cpu=x86-6
 # x86_64-unknown-linux-musl target, built with the hermetic @llvm clang so
 # ring and libmimalloc-sys link statically too. This is the Containerfile's
 # rust:1-alpine build, minus PGO (image/bazel.sh adds it).
-build:image --config=deploy
-build:image --config=x86-64-v3
-build:image --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl
+#
+# image-target holds what the image build and the PGO instrumented build
+# share; each then sets its own --platform_suffix. That gives each its own
+# output directory (bazel-out/k8-opt-image, -pgo-generate): extra_rustc_flag
+# does not change the output path, so without it both builds and a plain
+# -c opt build would write to bazel-out/k8-opt and evict each other, and
+# every alternation between image/bazel.sh's two steps recompiled the graph.
+build:image-target --config=deploy
+build:image-target --config=x86-64-v3
+build:image-target --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl
 # Feeds the revision/version image labels; only read under --stamp.
-build:image --workspace_status_command=tools/workspace_status.sh
-# Own output directory (bazel-out/k8-opt-image). extra_rustc_flag does not
-# change the output path, so without this the image build, the PGO
-# instrumented build and a plain -c opt build would all write to
-# bazel-out/k8-opt and evict each other: every alternation between
-# image/bazel.sh's two steps recompiled the whole graph.
+build:image-target --workspace_status_command=tools/workspace_status.sh
+
+build:image --config=image-target
 build:image --platform_suffix=image
 
 # PGO step 1: the image binary instrumented with -Cprofile-generate (no path:
@@ -56,9 +60,15 @@ build:image --platform_suffix=image
 # Build //image:pgo_profile with this; step 2 is --config=image plus
 #   --@rules_rust//rust/settings:extra_rustc_flag=-Cprofile-use=<profile>
 # image/bazel.sh runs both steps.
-build:pgo-generate --config=image
+build:pgo-generate --config=image-target
 build:pgo-generate --@rules_rust//rust/settings:extra_rustc_flag=-Cprofile-generate
 build:pgo-generate --platform_suffix=pgo-generate
+
+# Mirrors for upstream archives whose only URL is a server that CI runners
+# cannot always reach (musl.libc.org timed out on a GitHub runner). Bazel
+# still checks each archive's pinned hash, so a mirror cannot change what is
+# built. See the file for the list.
+common --downloader_config=tools/bazel_downloader.cfg
 
 # Lint and format configuration, set unconditionally rather than under a
 # --config.
