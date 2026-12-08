@@ -3,8 +3,16 @@ name: Bazel
 on:
   push:
     branches: [ "main" ]
+    # Publish semver tags as releases. Tags in this repo have no `v` prefix.
+    tags: [ '*.*.*' ]
   pull_request:
     branches: [ "main" ]
+  # Nightly image, tagged `nightly`, so it picks up new dependencies' fixes
+  # and the CA bundle without waiting for a push.
+  schedule:
+    - cron: '44 18 * * *'
+  release:
+    types: [ "published" ]
 
 permissions:
   contents: read
@@ -52,3 +60,101 @@ jobs:
       # committed lockfile is caught here instead of drifting.
       - name: Build, test, clippy and rustfmt
         run: bazel test --lockfile_mode=error //...
+
+  # The container image, built by the same Bazel setup as the job above (see
+  # image/BUILD.bazel and image/bazel.sh). It runs in parallel rather than as a
+  # step of that job: the image is a different configuration (musl, deploy
+  # profile, PGO), so the two share no action outputs and would only queue
+  # behind each other. Its own disk-cache key keeps the two caches from
+  # evicting each other's entries.
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # This is used to complete the identity challenge
+      # with sigstore/fulcio when running outside of PRs.
+      id-token: write
+
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # Full history and tags so `git describe` (version label and the
+          # describe tag below) finds the nearest tag instead of just falling
+          # back to the short commit.
+          fetch-depth: 0
+
+      - name: Set up Bazel with caching
+        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          external-cache: true
+          disk-cache: ${{ github.workflow }}-image
+          cache-save: ${{ github.event_name != 'pull_request' }}
+
+      # PGO step 1 (instrumented build + training) and step 2 (optimized build
+      # + image). Pull requests stop here; the image is built but not pushed.
+      - name: Build image
+        run: image/bazel.sh build --lockfile_mode=error --stamp //image:image //image:image.digest
+
+      # Install the cosign tool except on PR
+      # https://github.com/sigstore/cosign-installer
+      - name: Install cosign
+        if: env.PUSH == 'true'
+        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 #v3.5.0
+        with:
+          cosign-release: 'v2.2.4'
+
+      - name: Log into ghcr.io
+        if: env.PUSH == 'true'
+        uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags, as docker/metadata-action produced them before:
+      #   schedule        -> nightly
+      #   branch push     -> branch name (main)
+      #   tag / release   -> the tag, e.g. 0.1.1
+      # plus the exact `git describe`, e.g. 0.1.1-3-g1a2b3c4, so a specific
+      # build can be pulled without waiting for a release.
+      - name: Push image
+        if: env.PUSH == 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tags=("$(git describe --always --tags)")
+          case "$EVENT" in
+            schedule) tags+=(nightly) ;;
+            *) tags+=("$REF_NAME") ;;
+          esac
+          args=()
+          for t in "${tags[@]}"; do
+            # Docker tags allow [A-Za-z0-9_.-], max 128 chars; branch names
+            # can contain `/`.
+            t=${t//[^A-Za-z0-9_.-]/-}
+            args+=(--tag "${t:0:128}")
+          done
+          image/bazel.sh run --lockfile_mode=error --stamp //image:push -- "${args[@]}"
+          # cquery through the wrapper so it resolves the same configuration
+          # (and so the same output path) as the build above.
+          digest_file=$(image/bazel.sh cquery --stamp --output=files //image:image.digest 2>/dev/null)
+          echo "DIGEST=$(cat "$digest_file")" >> "$GITHUB_ENV"
+
+      # Sign the resulting image digest except on PRs. This will only write to
+      # the public Rekor transparency log when the repository is public to
+      # avoid leaking data. If you would like to publish transparency data even
+      # for private images, pass --force to cosign below.
+      # https://github.com/sigstore/cosign
+      - name: Sign the published image
+        if: env.PUSH == 'true'
+        # This step uses the identity token to provision an ephemeral
+        # certificate against the sigstore community Fulcio instance.
+        run: cosign sign --yes "ghcr.io/alexanderthaller/prometheus-scrape-rs@${DIGEST}"

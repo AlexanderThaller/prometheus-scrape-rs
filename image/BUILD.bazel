@@ -1,0 +1,94 @@
+# The container image: a static x86_64-unknown-linux-musl binary, trained with
+# PGO, in an otherwise empty image next to a CA bundle. This replaces the
+# Containerfile; image/bazel.sh drives the two Bazel invocations PGO needs.
+#
+# Every target here is `manual`: they only make sense under --config=image (or
+# --config=pgo-generate for :pgo_profile), so `bazel test //...` leaves them
+# alone instead of building a second, host-platform copy of the binary.
+
+load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
+load("@tar.bzl", "tar")
+load(":pgo.bzl", "pgo_profile")
+
+# PGO step 1. Under --config=pgo-generate //:prometheus-scrape-rs is the
+# instrumented build; this runs its training workload over the committed corpus
+# and merges the result into bazel-bin/image/pgo_profile.profdata.
+pgo_profile(
+    name = "pgo_profile",
+    binary = "//:prometheus-scrape-rs",
+    corpus = ["//:pgo_corpus"],
+    tags = ["manual"],
+)
+
+# Hand-written mtree so ownership, modes and mtimes are fixed: the layer is
+# byte-for-byte reproducible, and so is the image digest. The ./ prefixes
+# matter: in mtree a bare name after a `type=dir` line is relative to that
+# directory, which put the binary at /etc/prometheus-scrape-rs.
+tar(
+    name = "layer",
+    srcs = [
+        "//:prometheus-scrape-rs",
+        "@ca_certificates//file",
+    ],
+    compress = "gzip",
+    mtree = [
+        "./etc uid=0 gid=0 mode=0755 time=0 type=dir",
+        "./etc/ssl uid=0 gid=0 mode=0755 time=0 type=dir",
+        "./etc/ssl/certs uid=0 gid=0 mode=0755 time=0 type=dir",
+        "./etc/ssl/certs/ca-certificates.crt uid=0 gid=0 mode=0644 time=0 type=file content=$(execpath @ca_certificates//file)",
+        "./prometheus-scrape-rs uid=0 gid=0 mode=0755 time=0 type=file content=$(execpath //:prometheus-scrape-rs)",
+    ],
+    tags = ["manual"],
+)
+
+# The same labels docker/metadata-action used to attach. Revision and version
+# come from tools/workspace_status.sh and are only filled in under --stamp, so
+# unstamped local builds keep a stable digest and stay cached.
+expand_template(
+    name = "labels",
+    out = "labels.txt",
+    stamp_substitutions = {
+        "0000000": "{{STABLE_GIT_COMMIT}}",
+        "0.0.0-unstamped": "{{STABLE_GIT_DESCRIBE}}",
+    },
+    tags = ["manual"],
+    template = [
+        "org.opencontainers.image.title=prometheus-scrape-rs",
+        "org.opencontainers.image.description=A lightweight Prometheus scraping agent in Rust.",
+        "org.opencontainers.image.source=https://github.com/AlexanderThaller/prometheus-scrape-rs",
+        "org.opencontainers.image.url=https://github.com/AlexanderThaller/prometheus-scrape-rs",
+        "org.opencontainers.image.revision=0000000",
+        "org.opencontainers.image.version=0.0.0-unstamped",
+    ],
+)
+
+oci_image(
+    name = "image",
+    architecture = "amd64",
+    entrypoint = ["/prometheus-scrape-rs"],
+    exposed_ports = ["9090/tcp"],
+    labels = ":labels",
+    os = "linux",
+    tags = ["manual"],
+    tars = [":layer"],
+    user = "65534:65534",
+)
+
+# Local replacement for `docker build`:
+#   image/bazel.sh && bazel run --config=image <same flags> //image:load
+# or just `bazel run --config=image //image:load` for an image without PGO.
+oci_load(
+    name = "load",
+    image = ":image",
+    repo_tags = ["prometheus-scrape-rs:latest"],
+    tags = ["manual"],
+)
+
+# CI passes one --tag per tag at run time.
+oci_push(
+    name = "push",
+    image = ":image",
+    repository = "ghcr.io/alexanderthaller/prometheus-scrape-rs",
+    tags = ["manual"],
+)
