@@ -3324,6 +3324,29 @@ mod tests {
             assert_eq!(batch.to_timeseries(), owned);
             let hist = owned[0].histogram.as_ref().expect("native histogram");
             assert_eq!(hist.schema, SCHEMA_MAX);
+            // Input indices -2, -1, 0 (counts 1, 1, 2) collapse to bucket 0
+            // (count 4), and index 1 (count 1) lands in bucket 1 (count 1).
+            assert_eq!(
+                hist.positive_spans,
+                vec![BucketSpan {
+                    offset: 0,
+                    length: 2,
+                }]
+            );
+            assert_eq!(hist.positive_deltas, vec![4, -3]);
+            let mut reduced_buckets = Vec::new();
+            let mut idx = 0i32;
+            let mut acc = 0i64;
+            let mut deltas = hist.positive_deltas.iter();
+            for span in &hist.positive_spans {
+                idx += span.offset;
+                for _ in 0..span.length {
+                    acc += *deltas.next().expect("delta for bucket");
+                    reduced_buckets.push((idx, acc));
+                    idx += 1;
+                }
+            }
+            assert_eq!(reduced_buckets, vec![(0, 4), (1, 1)]);
         }
 
         // Two adjacent buckets with i64::MAX count merging at schema 9 -> 8

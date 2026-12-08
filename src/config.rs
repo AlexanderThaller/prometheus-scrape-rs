@@ -307,12 +307,15 @@ impl ScrapeConfig {
             .as_duration()
     }
 
-    /// Effective scrape timeout, falling back to the global default when unset.
+    /// Effective scrape timeout, falling back to the global default clamped to
+    /// the effective scrape interval when unset.
     #[must_use]
     pub fn timeout(&self, global: &GlobalConfig) -> Duration {
-        self.scrape_timeout
-            .unwrap_or(global.scrape_timeout)
-            .as_duration()
+        let interval = self.interval(global);
+        match self.scrape_timeout {
+            Some(timeout) => timeout.as_duration(),
+            None => global.scrape_timeout.as_duration().min(interval),
+        }
     }
 
     /// Whether native histograms are ingested, falling back to the global
@@ -365,15 +368,15 @@ impl ScrapeConfig {
         if let Some(timeout) = self.scrape_timeout {
             validate_positive_duration("scrape_timeout", timeout.as_duration())
                 .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-            if timeout.as_duration() > self.interval(global) {
-                anyhow::bail!(
-                    "scrape config {:?}: scrape_timeout ({:?}) must not exceed scrape_interval \
-                     ({:?})",
-                    self.job_name,
-                    timeout.as_duration(),
-                    self.interval(global)
-                );
-            }
+        }
+        let effective_timeout = self.timeout(global);
+        let effective_interval = self.interval(global);
+        if effective_timeout > effective_interval {
+            anyhow::bail!(
+                "scrape config {:?}: scrape_timeout ({effective_timeout:?}) must not exceed \
+                 scrape_interval ({effective_interval:?})",
+                self.job_name
+            );
         }
         if let Some(protocols) = &self.scrape_protocols {
             validate_scrape_protocols(protocols)
@@ -1776,5 +1779,30 @@ scrape_configs:
             let err = config.validate().expect_err(expected).to_string();
             assert!(err.contains(expected), "{err} vs {expected} for {yaml}");
         }
+
+        // Inherited global.scrape_timeout (default 10s) clamps to a shorter job
+        // scrape_interval so effective timeout never exceeds interval, while an
+        // explicit shorter timeout is preserved.
+        let yaml = r"
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+scrape_configs:
+  - job_name: inherited_clamped
+    scrape_interval: 3s
+  - job_name: explicit_shorter
+    scrape_interval: 5s
+    scrape_timeout: 2s
+";
+        let config: Config = serde_saphyr::from_str(yaml).expect("must parse");
+        config.validate().expect("must validate");
+        assert_eq!(
+            config.scrape_configs[0].timeout(&config.global),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            config.scrape_configs[1].timeout(&config.global),
+            Duration::from_secs(2)
+        );
     }
 }

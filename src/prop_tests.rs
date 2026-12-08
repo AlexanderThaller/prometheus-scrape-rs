@@ -885,9 +885,46 @@ proptest! {
         ];
         let mut s_fast = BenchWriteRelabelScratch::default();
         let mut s_gen = BenchWriteRelabelScratch::default();
-        let fast_len = remote_write::bench_write_relabel_v2(&taken, &configs, &mut s_fast, false);
-        let gen_len = remote_write::bench_write_relabel_v2(&taken, &configs, &mut s_gen, true);
-        prop_assert_eq!(fast_len, gen_len);
+        let _ = remote_write::bench_write_relabel_v2(&taken, &configs, &mut s_fast, false);
+        let _ = remote_write::bench_write_relabel_v2(&taken, &configs, &mut s_gen, true);
+        prop_assert_eq!(s_fast.encoded_bytes(), s_gen.encoded_bytes());
+    }
+
+    #[test]
+    fn prop_write_relabel_same_batch_two_ranges_distinct_values_byte_exact(
+        labels in arb_label_set().prop_map(|mut ls| {
+            ls.sort_by(|a, b| a.name.cmp(&b.name));
+            ls
+        }),
+        ts in arb_timestamp(),
+        v1 in arb_f64_interesting(),
+        v2 in arb_f64_interesting(),
+        configs in prop_vec(arb_relabel_rule(true), 1..=3),
+    ) {
+        // Two series with identical labels and timestamps but distinct values,
+        // selected as two separate ranges from the same batch: lengths alone
+        // would match even if values were swapped or duplicated.
+        let series = vec![
+            TimeSeries {
+                labels: labels.clone(),
+                sample: Sample { value: v1, timestamp: ts },
+                identity_hash: 0,
+                histogram: None,
+            },
+            TimeSeries {
+                labels,
+                sample: Sample { value: v2, timestamp: ts },
+                identity_hash: 0,
+                histogram: None,
+            },
+        ];
+        let batch = Arc::new(SeriesBatch::from_timeseries(&series));
+        let taken = vec![(Arc::clone(&batch), 0..1), (Arc::clone(&batch), 1..2)];
+        let mut s_fast = BenchWriteRelabelScratch::default();
+        let mut s_gen = BenchWriteRelabelScratch::default();
+        let _ = remote_write::bench_write_relabel_v2(&taken, &configs, &mut s_fast, false);
+        let _ = remote_write::bench_write_relabel_v2(&taken, &configs, &mut s_gen, true);
+        prop_assert_eq!(s_fast.encoded_bytes(), s_gen.encoded_bytes());
     }
 
     #[test]

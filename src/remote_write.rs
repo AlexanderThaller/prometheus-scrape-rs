@@ -67,6 +67,10 @@ pub struct RemoteWriteHandle {
     senders: Vec<mpsc::Sender<Arc<SeriesBatch>>>,
     /// Total series dropped because an endpoint queue was full.
     dropped: Arc<AtomicU64>,
+    /// Closed automatically when the last handle clone drops so endpoints whose
+    /// `rx.recv()` branch is paused at capacity still wake immediately and
+    /// begin their bounded shutdown drain.
+    _close: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl RemoteWriteHandle {
@@ -139,16 +143,18 @@ pub fn spawn(
 ) -> anyhow::Result<(RemoteWriteHandle, Vec<JoinHandle<()>>)> {
     let mut senders = Vec::with_capacity(configs.len());
     let mut tasks = Vec::with_capacity(configs.len());
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
     for config in configs {
         let endpoint = Endpoint::new(config)?;
         let (tx, rx) = mpsc::channel(queue_slots(config));
         senders.push(tx);
-        tasks.push(tokio::spawn(endpoint.run(rx)));
+        tasks.push(tokio::spawn(endpoint.run(rx, close_rx.clone())));
     }
     Ok((
         RemoteWriteHandle {
             senders,
             dropped: Arc::new(AtomicU64::new(0)),
+            _close: Arc::new(close_tx),
         },
         tasks,
     ))
@@ -281,6 +287,7 @@ struct Endpoint {
     max_in_flight: usize,
     max_samples_per_send: usize,
     batch_send_deadline: Duration,
+    remote_timeout: Duration,
 }
 
 /// Reserved headers must not be overridden per the spec.
@@ -380,6 +387,7 @@ impl Endpoint {
                 .batch_send_deadline
                 .as_duration()
                 .max(Duration::from_millis(1)),
+            remote_timeout: config.remote_timeout.as_duration(),
         })
     }
 
@@ -436,7 +444,11 @@ impl Endpoint {
         dispatched_any
     }
 
-    async fn run(self, mut rx: mpsc::Receiver<Arc<SeriesBatch>>) {
+    async fn run(
+        self,
+        mut rx: mpsc::Receiver<Arc<SeriesBatch>>,
+        mut close_rx: tokio::sync::watch::Receiver<()>,
+    ) {
         info!(
             endpoint = self.sender.name,
             max_in_flight = self.max_in_flight,
@@ -454,7 +466,7 @@ impl Endpoint {
         let mut deadline_due = false;
 
         loop {
-            let accept_more = pending.is_empty() || pending.len() < self.capacity || rx.is_closed();
+            let accept_more = pending.is_empty() || pending.len() < self.capacity;
             let arm_deadline = !pending.is_empty() && !deadline_due;
             tokio::select! {
                 biased;
@@ -495,6 +507,18 @@ impl Endpoint {
                     }
                     None => break,
                 },
+                // When `pending` is at capacity (`!accept_more`), `rx.recv()` is
+                // disabled; watching `close_rx` wakes immediately on handle drop
+                // so shutdown enters the bounded drain without waiting for a
+                // stuck in-flight delivery to finish.
+                _ = close_rx.changed(), if !accept_more => {
+                    while let Ok(batch) = rx.try_recv() {
+                        if let Some(batch) = self.filter_for_endpoint(batch) {
+                            pending.push(batch);
+                        }
+                    }
+                    break;
+                }
                 _ = deadline.tick(), if arm_deadline => {
                     deadline_due = true;
                     if self.dispatch_ready(
@@ -511,12 +535,20 @@ impl Endpoint {
         }
 
         // Clean shutdown: flush every queued sample and wait for all in-flight
-        // deliveries to finish before exiting.
+        // deliveries to finish before exiting (aborting if delivery stalls).
         self.drain_on_shutdown(&mut pending, &mut taken, &mut state, &mut in_flight)
             .await;
         info!(endpoint = self.sender.name, "remote-write sender stopped");
     }
 
+    /// Flush queued batches and await in-flight deliveries on shutdown.
+    ///
+    /// Uses a progress-based stall timeout (`remote_timeout.max(10s)`) that
+    /// resets whenever any delivery task completes: healthy queues making
+    /// steady progress (and slow healthy requests within `remote_timeout`)
+    /// finish draining cleanly, while unreachable or persistently retrying
+    /// endpoints that stop making progress are aborted instead of deadlocking
+    /// shutdown or config reload.
     async fn drain_on_shutdown(
         &self,
         pending: &mut PendingQueue,
@@ -524,49 +556,42 @@ impl Endpoint {
         state: &mut SenderScratch,
         in_flight: &mut JoinSet<()>,
     ) {
-        /// Maximum time shutdown/reload waits for stuck retries before aborting
-        /// remaining in-flight deliveries so unreachable endpoints cannot
-        /// deadlock shutdown or config reload.
-        const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+        const MIN_SHUTDOWN_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+        let stall_timeout = self.remote_timeout.max(MIN_SHUTDOWN_STALL_TIMEOUT);
 
-        let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-            while !pending.is_empty() {
+        while !pending.is_empty() || !in_flight.is_empty() {
+            if !pending.is_empty() {
                 let mut deadline_due = true;
-                let dispatched =
-                    self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due);
-                if !pending.is_empty()
-                    && !dispatched
-                    && let Some(Err(err)) = in_flight.join_next().await
-                {
+                if self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due) {
+                    continue;
+                }
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+            match tokio::time::timeout(stall_timeout, in_flight.join_next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(err))) => {
                     error!(
                         endpoint = self.sender.name,
                         %err,
                         "remote-write delivery task panicked"
                     );
                 }
-            }
-            while let Some(joined) = in_flight.join_next().await {
-                if let Err(err) = joined {
-                    error!(
+                Ok(None) => break,
+                Err(_) => {
+                    warn!(
                         endpoint = self.sender.name,
-                        %err,
-                        "remote-write delivery task panicked"
+                        pending_series = pending.len(),
+                        in_flight = in_flight.len(),
+                        stall_timeout_secs = stall_timeout.as_secs(),
+                        "remote-write shutdown drain stalled; aborting remaining deliveries"
                     );
+                    in_flight.abort_all();
+                    while in_flight.join_next().await.is_some() {}
+                    return;
                 }
             }
-        })
-        .await;
-
-        if drained.is_err() {
-            warn!(
-                endpoint = self.sender.name,
-                pending_series = pending.len(),
-                in_flight = in_flight.len(),
-                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
-                "remote-write shutdown drain timed out; aborting remaining deliveries"
-            );
-            in_flight.abort_all();
-            while in_flight.join_next().await.is_some() {}
         }
     }
 
@@ -1002,6 +1027,13 @@ fn relabel_taken_segments(
 #[doc(hidden)]
 #[derive(Default)]
 pub struct BenchWriteRelabelScratch(SenderScratch);
+
+#[cfg(test)]
+impl BenchWriteRelabelScratch {
+    pub(crate) fn encoded_bytes(&self) -> &[u8] {
+        &self.0.proto_buf
+    }
+}
 
 impl std::fmt::Debug for BenchWriteRelabelScratch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1914,9 +1946,11 @@ mod tests {
     fn send_batch_fans_out_zero_copy_arc_to_multiple_endpoints() {
         let (tx1, mut rx1) = mpsc::channel(4);
         let (tx2, mut rx2) = mpsc::channel(4);
+        let (close_tx, _close_rx) = tokio::sync::watch::channel(());
         let handle = RemoteWriteHandle {
             senders: vec![tx1, tx2],
             dropped: Arc::new(AtomicU64::new(0)),
+            _close: Arc::new(close_tx),
         };
         let batch = SeriesBatch::from_timeseries(&[series("up", 1), series("down", 2)]);
         handle.send_batch(batch);
