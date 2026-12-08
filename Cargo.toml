@@ -81,6 +81,7 @@ panic = "unwind"
 
 [dev-dependencies]
 criterion = "0.8"
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "benchmarks"
