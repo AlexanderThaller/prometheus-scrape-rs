@@ -98,6 +98,9 @@ pub fn parse(
 struct PrevLine<'a> {
     metric_name: &'a [u8],
     unescaped_mask: u64,
+    /// The line spelled a name as a quoted string, so its decoded label names
+    /// must not be matched against the next line's raw bytes.
+    quoted: bool,
 }
 
 /// Parse a scrape body directly into a flat, arena-backed [`SeriesBatch`].
@@ -180,6 +183,10 @@ pub fn parse_batch_with_labels(
     // `_sum{...}` -> `_count{...}` and sibling metrics with identical label
     // sets copy all labels with one `memcmp` + `extend_from_within`.
     let mut prev_brace: &[u8] = &[];
+    // Whether the previous line spelled a name as a quoted string. Its
+    // decoded names then differ from their raw bytes, so the next line must
+    // not match them against raw input by name.
+    let mut prev_quoted = false;
 
     let mut line_no: usize = 0;
     let mut pos: usize = 0;
@@ -220,6 +227,10 @@ pub fn parse_batch_with_labels(
             prev_unescaped,
             prev_prefix,
             prev_brace,
+            quoted: QuotedNames {
+                prev: prev_quoted,
+                line: false,
+            },
         };
         if let Some(parsed) = parse_line_into_batch(&mut ctx, line_start, end)? {
             prev_label_start = parsed.label_start;
@@ -229,6 +240,8 @@ pub fn parse_batch_with_labels(
             prev_unescaped = parsed.unescaped_mask;
             prev_prefix = parsed.prefix_bytes;
             prev_brace = parsed.brace_bytes;
+            prev_quoted = parsed.quoted;
+            batch.has_quoted_names |= parsed.quoted;
         }
     }
 
@@ -243,6 +256,7 @@ struct ParsedBatchLine<'a> {
     unescaped_mask: u64,
     prefix_bytes: &'a [u8],
     brace_bytes: &'a [u8],
+    quoted: bool,
 }
 
 struct BatchLineCtx<'a, 'b> {
@@ -263,6 +277,17 @@ struct BatchLineCtx<'a, 'b> {
     prev_unescaped: u64,
     prev_prefix: &'a [u8],
     prev_brace: &'a [u8],
+    quoted: QuotedNames,
+}
+
+/// Whether lines spell names as quoted strings (text format 1.0.0).
+#[derive(Clone, Copy, Default)]
+struct QuotedNames {
+    /// The previous line did, so its decoded names must not be matched
+    /// against this line's raw bytes.
+    prev: bool,
+    /// This line does (or copied such names from the previous line).
+    line: bool,
 }
 
 fn parse_line_into_batch<'a>(
@@ -335,6 +360,7 @@ fn parse_line_into_batch<'a>(
         unescaped_mask: parsed.unescaped_mask,
         prefix_bytes: parsed.prefix_bytes,
         brace_bytes: parsed.brace_bytes,
+        quoted: ctx.quoted.line,
     }))
 }
 
@@ -346,6 +372,8 @@ fn parse_prefixed_labels_into_batch<'a>(
     prefix_len: usize,
 ) -> Result<ParsedMetricLabels<'a>, ParseError> {
     let bytes = ctx.body.as_bytes();
+    // The copied labels carry over any quoted names of the previous line.
+    ctx.quoted.line |= ctx.quoted.prev;
     let prev_start = ctx.prev_label_start;
     let last_idx = ctx.prev_label_len - 1;
     let last_name_sym = ctx.batch.labels[prev_start + last_idx].name;
@@ -396,13 +424,17 @@ fn parse_prefixed_labels_into_batch<'a>(
             }
         }
     }
+    // A quoted metric name lives inside the braces (`prev_metric` is empty
+    // then), so the braces are not a label set another metric could reuse.
     let brace_offset = ctx.prev_metric.len();
-    let brace_bytes =
-        if name_start + brace_offset < identity_end && bytes[name_start + brace_offset] == b'{' {
-            &bytes[name_start + brace_offset..identity_end]
-        } else {
-            &[]
-        };
+    let brace_bytes = if brace_offset > 0
+        && name_start + brace_offset < identity_end
+        && bytes[name_start + brace_offset] == b'{'
+    {
+        &bytes[name_start + brace_offset..identity_end]
+    } else {
+        &[]
+    };
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
@@ -444,6 +476,9 @@ fn parse_metric_and_labels_into_batch<'a>(
         ctx.prev_metric_sym
     } else {
         if !is_name_start(bytes[i], true) {
+            if bytes[i] == b'{' {
+                return parse_quoted_metric_into_batch(ctx, name_start, end);
+            }
             return Err(ParseError::new(
                 ctx.line_no,
                 format!("invalid start of metric name: {:?}", bytes[i] as char),
@@ -478,6 +513,7 @@ fn parse_metric_and_labels_into_batch<'a>(
             ctx.batch.labels.extend_from_within(
                 ctx.prev_label_start + 1..ctx.prev_label_start + ctx.prev_label_len,
             );
+            ctx.quoted.line |= ctx.quoted.prev;
             i = brace_start + prev_brace_len;
             unescaped_mask = ctx.prev_unescaped;
             identity_end = i;
@@ -572,7 +608,7 @@ fn parse_labels_into_batch(
     debug_assert_eq!(bytes[open], b'{');
     let mut i = open + 1;
     let mut seen: Option<HashSet<u32>> = None;
-    let mut matched_prev_names = true;
+    let mut matched_prev_names = !ctx.quoted.prev;
     let mut unescaped_mask = 0u64;
     let mut last_quote_pos: Option<usize> = None;
 
@@ -685,16 +721,21 @@ fn parse_new_batch_label(
     seen: &mut Option<HashSet<u32>>,
 ) -> Result<(usize, bool, usize), ParseError> {
     let bytes = ctx.body.as_bytes();
-    if !is_name_start(bytes[i], false) {
+    let name_sym = if is_name_start(bytes[i], false) {
+        let name_start = i;
+        i = scan_name_continue(bytes, i + 1, end, false);
+        let name = str_from(ctx.body, name_start, i);
+        ctx.interner.intern(&mut ctx.batch.arena, name)
+    } else if bytes[i] == b'"' {
+        let (sym, next) = parse_quoted_batch_name(ctx, i, end, "label")?;
+        i = next;
+        sym
+    } else {
         return Err(ParseError::new(
             ctx.line_no,
             format!("invalid start of label name: {:?}", bytes[i] as char),
         ));
-    }
-    let name_start = i;
-    i = scan_name_continue(bytes, i + 1, end, false);
-    let name = str_from(ctx.body, name_start, i);
-    let name_sym = ctx.interner.intern(&mut ctx.batch.arena, name);
+    };
 
     let line_labels = &ctx.batch.labels[ctx.label_start..];
     let duplicate = match seen {
@@ -710,7 +751,7 @@ fn parse_new_batch_label(
         }
         return Err(ParseError::new(
             ctx.line_no,
-            format!("duplicate label name: {name:?}"),
+            format!("duplicate label name: {:?}", ctx.batch.arena.get(name_sym)),
         ));
     }
     if line_labels.len() >= MAX_LABELS_PER_SERIES {
@@ -726,7 +767,10 @@ fn parse_new_batch_label(
     if i >= end || bytes[i] != b'=' {
         return Err(ParseError::new(
             ctx.line_no,
-            format!("expected '=' after label name {name:?}"),
+            format!(
+                "expected '=' after label name {:?}",
+                ctx.batch.arena.get(name_sym)
+            ),
         ));
     }
     i += 1;
@@ -736,7 +780,10 @@ fn parse_new_batch_label(
     if i >= end || bytes[i] != b'"' {
         return Err(ParseError::new(
             ctx.line_no,
-            format!("expected '\"' to start value of label {name:?}"),
+            format!(
+                "expected '\"' to start value of label {:?}",
+                ctx.batch.arena.get(name_sym)
+            ),
         ));
     }
 
@@ -770,6 +817,104 @@ fn parse_new_batch_label(
         None => {}
     }
     Ok((next, unescaped, quote_pos))
+}
+
+/// Parse a quoted metric or label name (text format 1.0.0) starting at the
+/// opening `"` at `bytes[open]`. Names use the same escapes as label values
+/// and may hold any UTF-8 but must not be empty. Returns the name's symbol and
+/// the index past the closing quote.
+#[cold]
+#[inline(never)]
+fn parse_quoted_batch_name(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    open: usize,
+    end: usize,
+    kind: &str,
+) -> Result<(u32, usize), ParseError> {
+    let (sym, next, _) = parse_label_value_interned(
+        ctx.body,
+        open,
+        end,
+        ctx.line_no,
+        &mut ctx.batch.arena,
+        ctx.interner,
+        ctx.unescape_buf,
+    )?;
+    if ctx.batch.arena.get(sym).is_empty() {
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!("{kind} name must not be empty"),
+        ));
+    }
+    ctx.quoted.line = true;
+    Ok((sym, next))
+}
+
+/// Parse a line whose metric name is quoted inside the braces, as in
+/// `{"my.metric", label="v"} 1` (text format 1.0.0), from the `{` at
+/// `name_start`. Of the previous-line hints it leaves only the raw prefix:
+/// that one compares bytes, so it holds for quoted names too, and it carries
+/// histogram buckets and label families, where repetition is.
+#[cold]
+#[inline(never)]
+fn parse_quoted_metric_into_batch<'a>(
+    ctx: &mut BatchLineCtx<'a, '_>,
+    name_start: usize,
+    end: usize,
+) -> Result<ParsedMetricLabels<'a>, ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let mut i = name_start + 1;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] != b'"' {
+        return Err(ParseError::new(ctx.line_no, "metric name not set"));
+    }
+    let (metric_sym, next) = parse_quoted_batch_name(ctx, i, end, "metric")?;
+    i = next;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i < end && bytes[i] == b'=' {
+        // `{"label"="value"}`: the first quoted name names a label, so the
+        // series has no metric name.
+        return Err(ParseError::new(ctx.line_no, "metric name not set"));
+    }
+    ctx.batch.labels.push(LabelRef {
+        name: ctx.metric_name_sym,
+        value: metric_sym,
+    });
+    let mut prefix_bytes: &'a [u8] = &[];
+    let (mut i, unescaped_mask) = if i < end && bytes[i] == b'}' {
+        (i + 1, 0)
+    } else {
+        let after_delim = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+        if bytes[after_delim - 1] == b'}' {
+            (after_delim, 0)
+        } else {
+            let (next, mask, last_quote_pos) =
+                parse_remaining_labels_into_batch(ctx, after_delim, end, 0)?;
+            if let Some(quote_pos) = last_quote_pos
+                && ctx.batch.labels.len() - ctx.label_start <= DUPLICATE_SCAN_LINEAR_LIMIT
+            {
+                prefix_bytes = &bytes[name_start..=quote_pos];
+            }
+            (next, mask)
+        }
+    };
+    let identity_end = i;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    Ok(ParsedMetricLabels {
+        metric_bytes: &[],
+        metric_sym,
+        unescaped_mask,
+        prefix_bytes,
+        brace_bytes: &[],
+        identity_end,
+        next_i: i,
+    })
 }
 
 #[inline]
@@ -900,6 +1045,7 @@ pub(crate) fn parse_with_options(
     let mut prev = PrevLine {
         metric_name: &[],
         unescaped_mask: 0,
+        quoted: false,
     };
 
     while pos < len {
@@ -1354,6 +1500,17 @@ fn parse_line<'a>(
         i += prev_len;
     } else {
         if !is_name_start(bytes[i], true) {
+            if bytes[i] == b'{' {
+                return parse_quoted_metric_line(
+                    body,
+                    name_start,
+                    end,
+                    line_no,
+                    default_timestamp_ms,
+                    honor_timestamps,
+                    compute_identity_hash,
+                );
+            }
             return Err(ParseError::new(
                 line_no,
                 format!("invalid start of metric name: {:?}", bytes[i] as char),
@@ -1381,18 +1538,21 @@ fn parse_line<'a>(
 
     // --- optional label set ---
     let mut unescaped_mask = 0u64;
+    let mut quoted = false;
     if i < end && bytes[i] == b'{' {
-        let (next, mask) = parse_labels(
+        let (next, mask, line_quoted) = parse_labels(
             body,
-            i,
+            i + 1,
             end,
             line_no,
             &mut labels,
             prev_labels,
             prev.unescaped_mask,
+            prev.quoted,
         )?;
         i = next;
         unescaped_mask = mask;
+        quoted = line_quoted;
         identity_end = i;
         while i < end && is_space(bytes[i]) {
             i += 1;
@@ -1407,12 +1567,65 @@ fn parse_line<'a>(
         ));
     }
 
+    let series = finish_line(
+        body,
+        labels,
+        LineSpan {
+            name_start,
+            identity_end,
+            value_start: i,
+            end,
+        },
+        line_no,
+        default_timestamp_ms,
+        honor_timestamps,
+        compute_identity_hash,
+    )?;
+    Ok(Some((
+        series,
+        PrevLine {
+            metric_name: metric_name_bytes,
+            unescaped_mask,
+            quoted,
+        },
+    )))
+}
+
+/// Byte offsets of a sample line, for [`finish_line`].
+#[derive(Clone, Copy)]
+struct LineSpan {
+    /// Start of the series' raw identity bytes (metric name or `{`).
+    name_start: usize,
+    /// End of the identity bytes (past the name or the closing `}`).
+    identity_end: usize,
+    /// Start of the value (leading whitespace already skipped).
+    value_start: usize,
+    end: usize,
+}
+
+/// Parse a sample line's value and optional timestamp after its labels, and
+/// assemble the series.
+#[inline]
+fn finish_line(
+    body: &str,
+    labels: Vec<Label>,
+    span: LineSpan,
+    line_no: usize,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+    compute_identity_hash: bool,
+) -> Result<TimeSeries, ParseError> {
+    let LineSpan {
+        name_start,
+        identity_end,
+        value_start,
+        end,
+    } = span;
     // --- value ---
-    if i >= end {
+    if value_start >= end {
         return Err(ParseError::new(line_no, "missing value"));
     }
-    let (value, next_i) = scan_and_parse_value(body, i, end, line_no)?;
-    i = next_i;
+    let (value, i) = scan_and_parse_value(body, value_start, end, line_no)?;
 
     // --- optional timestamp / exemplar (rare: most lines end right after
     // value) ---
@@ -1433,23 +1646,156 @@ fn parse_line<'a>(
     // identity bytes (metric name through the closing '}'), computed here
     // where they sit in L1. Skipped completely when staleness tracking is off.
     let identity_hash = if compute_identity_hash {
-        crate::hash::hash_bytes(&bytes[name_start..identity_end])
+        crate::hash::hash_bytes(&body.as_bytes()[name_start..identity_end])
     } else {
         0
     };
 
-    Ok(Some((
-        TimeSeries {
-            labels,
-            sample: Sample { value, timestamp },
-            identity_hash,
-            histogram: None,
+    Ok(TimeSeries {
+        labels,
+        sample: Sample { value, timestamp },
+        identity_hash,
+        histogram: None,
+    })
+}
+
+/// Owned-path counterpart of [`parse_quoted_metric_into_batch`]: a line
+/// whose metric name is quoted inside the braces (`{"my.metric", l="v"} 1`).
+#[cold]
+#[inline(never)]
+fn parse_quoted_metric_line(
+    body: &str,
+    name_start: usize,
+    end: usize,
+    line_no: usize,
+    default_timestamp_ms: i64,
+    honor_timestamps: bool,
+    compute_identity_hash: bool,
+) -> Result<Option<(TimeSeries, PrevLine<'_>)>, ParseError> {
+    let bytes = body.as_bytes();
+    let mut i = name_start + 1;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] != b'"' {
+        return Err(ParseError::new(line_no, "metric name not set"));
+    }
+    let (metric_name, next) = parse_quoted_name(body, i, end, line_no, "metric")?;
+    i = next;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i < end && bytes[i] == b'=' {
+        return Err(ParseError::new(line_no, "metric name not set"));
+    }
+    let mut labels: Vec<Label> = Vec::with_capacity(12);
+    labels.push(Label {
+        name: CompactString::const_new(METRIC_NAME_LABEL),
+        value: metric_name,
+    });
+    let mut unescaped_mask = 0;
+    if i < end && bytes[i] == b'}' {
+        i += 1;
+    } else {
+        i = finish_label_delimiter(bytes, i, end, line_no)?;
+        if bytes[i - 1] != b'}' {
+            let (next, mask, _) = parse_labels(body, i, end, line_no, &mut labels, &[], 0, true)?;
+            i = next;
+            unescaped_mask = mask;
+        }
+    }
+    let identity_end = i;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    let series = finish_line(
+        body,
+        labels,
+        LineSpan {
+            name_start,
+            identity_end,
+            value_start: i,
+            end,
         },
+        line_no,
+        default_timestamp_ms,
+        honor_timestamps,
+        compute_identity_hash,
+    )?;
+    Ok(Some((
+        series,
         PrevLine {
-            metric_name: metric_name_bytes,
+            metric_name: &[],
             unescaped_mask,
+            quoted: true,
         },
     )))
+}
+
+/// Parse a whole label whose name is quoted (`"my.label"="value"`) at the
+/// opening `"` in `bytes[open]`, append it to `labels`, and return the index
+/// past the `,` or `}` that follows it. Kept out of [`parse_labels`]' loop so
+/// the unquoted path compiles exactly as before.
+#[cold]
+#[inline(never)]
+fn parse_quoted_label(
+    body: &str,
+    open: usize,
+    end: usize,
+    line_no: usize,
+    labels: &mut Vec<Label>,
+    seen: &mut Option<HashSet<CompactString>>,
+) -> Result<usize, ParseError> {
+    let bytes = body.as_bytes();
+    let (name, mut i) = parse_quoted_name(body, open, end, line_no, "label")?;
+    check_label_name(&name, line_no, labels, seen.as_ref())?;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] != b'=' {
+        return Err(ParseError::new(
+            line_no,
+            format!("expected '=' after label name {name:?}"),
+        ));
+    }
+    i += 1;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    if i >= end || bytes[i] != b'"' {
+        return Err(ParseError::new(
+            line_no,
+            format!("expected '\"' to start value of label {name:?}"),
+        ));
+    }
+    let (value, next, _) = parse_label_value(body, i, end, line_no)?;
+    labels.push(Label {
+        name: name.clone(),
+        value,
+    });
+    record_label_name(&name, labels, seen);
+    finish_label_delimiter(bytes, next, end, line_no)
+}
+
+/// Parse a quoted name (text format 1.0.0) at the opening `"` in
+/// `bytes[open]`: label-value escapes, any UTF-8, not empty.
+#[cold]
+#[inline(never)]
+fn parse_quoted_name(
+    body: &str,
+    open: usize,
+    end: usize,
+    line_no: usize,
+    kind: &str,
+) -> Result<(CompactString, usize), ParseError> {
+    let (name, next, _) = parse_label_value(body, open, end, line_no)?;
+    if name.is_empty() {
+        return Err(ParseError::new(
+            line_no,
+            format!("{kind} name must not be empty"),
+        ));
+    }
+    Ok((name, next))
 }
 
 /// Reject a label name that repeats one already parsed (including `__name__`,
@@ -1551,25 +1897,31 @@ fn try_parse_prev_label(
     Ok(Some((next, unescaped)))
 }
 
-/// Parse the label set starting at `bytes[open]` (which must be `{`). Returns
-/// `(index_past_close_brace, unescaped_value_bitmask)`.
+/// Parse the labels of a label set from `bytes[start]`, just past the `{` (or
+/// past the `,` after a quoted metric name). Returns `(index_past_close_brace,
+/// unescaped_value_bitmask, saw_quoted_name)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal parser hot-path helper taking borrowed line/previous-line context"
+)]
 fn parse_labels(
     body: &str,
-    open: usize,
+    start: usize,
     end: usize,
     line_no: usize,
     labels: &mut Vec<Label>,
     prev_labels: &[Label],
     prev_unescaped: u64,
-) -> Result<(usize, u64), ParseError> {
+    prev_quoted: bool,
+) -> Result<(usize, u64, bool), ParseError> {
     let bytes = body.as_bytes();
-    debug_assert_eq!(bytes[open], b'{');
-    let mut i = open + 1;
+    let mut i = start;
     // Duplicate-name index, built only once a line carries more labels than
     // `DUPLICATE_SCAN_LINEAR_LIMIT`; below that the linear scan is cheaper.
     let mut seen: Option<HashSet<CompactString>> = None;
-    let mut matched_prev_names = true;
+    let mut matched_prev_names = !prev_quoted;
     let mut unescaped_mask = 0u64;
+    let mut quoted = false;
 
     loop {
         // Skip whitespace.
@@ -1584,7 +1936,7 @@ fn parse_labels(
         }
         // Closing brace (possibly after a trailing comma or empty set).
         if bytes[i] == b'}' {
-            return Ok((i + 1, unescaped_mask));
+            return Ok((i + 1, unescaped_mask, quoted));
         }
 
         let k = labels.len();
@@ -1614,11 +1966,11 @@ fn parse_labels(
                 continue;
             }
             if i < end && bytes[i] == b'}' {
-                return Ok((i + 1, unescaped_mask));
+                return Ok((i + 1, unescaped_mask, quoted));
             }
             i = finish_label_delimiter(bytes, i, end, line_no)?;
             if bytes[i - 1] == b'}' {
-                return Ok((i, unescaped_mask));
+                return Ok((i, unescaped_mask, quoted));
             }
             continue;
         }
@@ -1626,6 +1978,14 @@ fn parse_labels(
 
         // --- label name ---
         if !is_name_start(bytes[i], false) {
+            if bytes[i] == b'"' {
+                quoted = true;
+                i = parse_quoted_label(body, i, end, line_no, labels, &mut seen)?;
+                if bytes[i - 1] == b'}' {
+                    return Ok((i, unescaped_mask, quoted));
+                }
+                continue;
+            }
             return Err(ParseError::new(
                 line_no,
                 format!("invalid start of label name: {:?}", bytes[i] as char),
@@ -1671,7 +2031,7 @@ fn parse_labels(
 
         i = finish_label_delimiter(bytes, i, end, line_no)?;
         if bytes[i - 1] == b'}' {
-            return Ok((i, unescaped_mask));
+            return Ok((i, unescaped_mask, quoted));
         }
     }
 }
@@ -2363,6 +2723,171 @@ metric{a="back\\slash",b="quote\"here",c="other",empty=""} 2.5
                 .to_timeseries(),
             parse(escapes, TS, true).expect("parses")
         );
+    }
+
+    /// Parse `body` through both paths, check they agree, and return the
+    /// owned series plus the batch's `has_quoted_names`.
+    fn parse_both(body: &str) -> (Vec<TimeSeries>, bool) {
+        let owned = parse(body, TS, true).expect("owned parses");
+        let batch = parse_batch(body, TS, true).expect("batch parses");
+        let quoted = batch.has_quoted_names;
+        assert_eq!(batch.to_timeseries(), owned, "batch and owned paths differ");
+        (owned, quoted)
+    }
+
+    fn label_pairs(ts: &TimeSeries) -> Vec<(&str, &str)> {
+        ts.labels
+            .iter()
+            .map(|l| (l.name.as_str(), l.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn quoted_utf8_names_upstream_example() {
+        // Upstream's TestUTF8PromParse body
+        // (model/textparse/promparse_test.go). Upstream additionally normalizes
+        // `quantile="0"` to "0.0"; that is a separate feature this parser does
+        // not have.
+        let body = r#"# HELP "go.gc_duration_seconds" A summary of the GC invocation durations.
+# 	TYPE "go.gc_duration_seconds" summary
+{"go.gc_duration_seconds",quantile="0"} 4.9351e-05
+{"go.gc_duration_seconds",quantile="0.25",} 7.424100000000001e-05
+{"go.gc_duration_seconds",quantile="0.5",a="b"} 8.3835e-05
+{"go.gc_duration_seconds",quantile="0.8", a="b"} 8.3835e-05
+{"go.gc_duration_seconds", quantile="0.9", a="b"} 8.3835e-05
+{"go.gc_duration_seconds", quantile="1.0", a="b" } 8.3835e-05
+{ "go.gc_duration_seconds", quantile="1.0", a="b" } 8.3835e-05
+{ "go.gc_duration_seconds", quantile= "1.0", a= "b", } 8.3835e-05
+{ "go.gc_duration_seconds", quantile = "1.0", a = "b" } 8.3835e-05
+{"go.gc_duration_seconds_count"} 99
+{"Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}","strange©™\n'quoted' \"name\""="6"} 10.0"#;
+        let (series, quoted) = parse_both(body);
+        assert!(quoted);
+        let name = "go.gc_duration_seconds";
+        let want: Vec<Vec<(&str, &str)>> = vec![
+            vec![("__name__", name), ("quantile", "0")],
+            vec![("__name__", name), ("quantile", "0.25")],
+            vec![("__name__", name), ("quantile", "0.5"), ("a", "b")],
+            vec![("__name__", name), ("quantile", "0.8"), ("a", "b")],
+            vec![("__name__", name), ("quantile", "0.9"), ("a", "b")],
+            vec![("__name__", name), ("quantile", "1.0"), ("a", "b")],
+            vec![("__name__", name), ("quantile", "1.0"), ("a", "b")],
+            vec![("__name__", name), ("quantile", "1.0"), ("a", "b")],
+            vec![("__name__", name), ("quantile", "1.0"), ("a", "b")],
+            vec![("__name__", "go.gc_duration_seconds_count")],
+            vec![
+                (
+                    "__name__",
+                    "Heizölrückstoßabdämpfung 10€ metric with \"interesting\" {character\nchoices}",
+                ),
+                ("strange©™\n'quoted' \"name\"", "6"),
+            ],
+        ];
+        assert_eq!(series.iter().map(label_pairs).collect::<Vec<_>>(), want);
+        assert_eq!(series[9].sample.value, 99.0);
+    }
+
+    #[test]
+    fn quoted_label_names_through_fast_paths() {
+        // Prefix and brace `memcmp` fast paths over raw bytes that hold
+        // quoted names, then unquoted lines after quoted ones.
+        let body = r#"m{"a.b"="1",c="2"} 1
+m{"a.b"="1",c="3"} 2
+m{"a.b"="1",c="3"} 3
+m_sum{"a.b"="1",c="3"} 4
+m{a="1",c="3"} 5
+m{a="1",c="4"} 6
+"#;
+        let (series, quoted) = parse_both(body);
+        assert!(quoted);
+        assert_eq!(
+            label_pairs(&series[3]),
+            [("__name__", "m_sum"), ("a.b", "1"), ("c", "3")]
+        );
+        assert_eq!(
+            label_pairs(&series[4]),
+            [("__name__", "m"), ("a", "1"), ("c", "3")]
+        );
+
+        // The previous line's decoded name `"a` must not be matched against
+        // the raw `"a=` of the quoted name `a=` on the next line.
+        let tricky = "m{\"\\\"a\"=\"x\"} 1\nm{\"a=\"=\"v\"} 2\n";
+        let (series, _) = parse_both(tricky);
+        assert_eq!(label_pairs(&series[0]), [("__name__", "m"), ("\"a", "x")]);
+        assert_eq!(label_pairs(&series[1]), [("__name__", "m"), ("a=", "v")]);
+
+        // A line that copies a quoted line's labels via the prefix path keeps
+        // name matching off for the line after it.
+        let inherited =
+            "m{\"\\\"a\"=\"x\",le=\"1\"} 1\nm{\"\\\"a\"=\"x\",le=\"2\"} 2\nm{\"a=\"=\"v\"} 3\n";
+        let (series, _) = parse_both(inherited);
+        assert_eq!(label_pairs(&series[2]), [("__name__", "m"), ("a=", "v")]);
+
+        // Quoted-metric lines take the raw prefix path (histogram buckets)...
+        let buckets = r#"{"a.b","x.y"="1",le="1"} 1
+{"a.b","x.y"="1",le="2"} 2
+{"a.b","x.y"="1",le="+Inf",extra="e"} 3
+"#;
+        let (series, _) = parse_both(buckets);
+        assert_eq!(
+            label_pairs(&series[2]),
+            [
+                ("__name__", "a.b"),
+                ("x.y", "1"),
+                ("le", "+Inf"),
+                ("extra", "e")
+            ]
+        );
+        // ...but their braces are never reused as another metric's label set.
+        let reuse = r#"{"a.b","x.y"="1",le="1"} 1
+{"a.b","x.y"="1",le="2"} 2
+m{"a.b","x.y"="1",le="2"} 3
+"#;
+        assert!(parse(reuse, TS, true).is_err());
+        assert!(parse_batch(reuse, TS, true).is_err());
+    }
+
+    #[test]
+    fn legacy_bodies_have_no_quoted_names() {
+        let (_, quoted) = parse_both("m{a=\"1\"} 1\nn 2\n");
+        assert!(!quoted);
+    }
+
+    #[test]
+    fn quoted_name_errors() {
+        for body in [
+            // No metric name (upstream's error cases).
+            "{a=\"ok\"} 1\n",
+            "{\"a\"=\"ok\"} 1\n",
+            "{} 1\n",
+            "{\"a\", \"b = \"c\"} 1\n",
+            "{\"a\",b\\nc=\"d\"} 1\n",
+            // Empty names.
+            "{\"\"} 1\n",
+            "m{\"\"=\"x\"} 1\n",
+            // Duplicates across quoted and unquoted spellings.
+            "m{\"a\"=\"1\",a=\"2\"} 1\n",
+            "{\"m\",\"__name__\"=\"x\"} 1\n",
+            // A quoted name is not a value.
+            "{\"m\"} \"1\"\n",
+            // Unterminated.
+            "{\"m\" 1\n",
+            "{\"m 1\n",
+            "m{\"a 1\n",
+        ] {
+            assert!(parse(body, TS, true).is_err(), "owned accepted {body:?}");
+            assert!(
+                parse_batch(body, TS, true).is_err(),
+                "batch accepted {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_metric_name_with_timestamp_and_spacing() {
+        let (series, _) = parse_both("{ \"a.b\" } 1 1000\n{\"a.b\",} 2\n");
+        assert_eq!(series[0].sample.timestamp, 1000);
+        assert_eq!(label_pairs(&series[1]), [("__name__", "a.b")]);
     }
 
     #[test]

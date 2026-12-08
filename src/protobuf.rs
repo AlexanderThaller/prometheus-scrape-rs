@@ -33,14 +33,12 @@ use crate::{
         HistogramCount,
         Label,
         METRIC_NAME_LABEL,
+        NameValidationScheme,
         ResetHint,
         Sample,
         TimeSeries,
     },
-    parser::{
-        MAX_LABELS_PER_SERIES,
-        is_valid_name,
-    },
+    parser::MAX_LABELS_PER_SERIES,
 };
 
 /// Media type of the protobuf exposition format (without parameters).
@@ -212,6 +210,10 @@ pub struct Options {
     pub classic_histograms: bool,
     /// Maximum buckets per native histogram; `0` disables the limit.
     pub bucket_limit: u32,
+    /// Which metric and label names are accepted. Under `Legacy` a name
+    /// outside the legacy rules fails the scrape here; under `Utf8` any
+    /// non-empty name passes.
+    pub name_validation: NameValidationScheme,
 }
 
 /// Error produced when a protobuf scrape body cannot be converted.
@@ -1143,7 +1145,7 @@ fn convert_family_streaming(
     if name.is_empty() {
         return Err("metric family without a name".to_owned());
     }
-    if !is_valid_name(name, true) {
+    if !options.name_validation.is_valid_metric_name(name) {
         return Err(format!("invalid metric name {name:?}"));
     }
     let kind =
@@ -1185,6 +1187,7 @@ fn convert_family_streaming(
             batch,
             interner,
             &mut state.base,
+            options.name_validation,
         )?;
         let (timestamp, has_explicit_timestamp) = match timestamp_ms {
             Some(ts) if options.honor_timestamps && ts != 0 => (ts, true),
@@ -1296,6 +1299,7 @@ fn populate_base_labels_raw(
     batch: &mut SeriesBatch,
     interner: &mut StringInterner,
     out: &mut Vec<LabelRef>,
+    name_validation: NameValidationScheme,
 ) -> Result<(), String> {
     let total_labels = 1 + matched_prefix_labels + pairs.len();
     if total_labels > MAX_LABELS_PER_SERIES {
@@ -1346,7 +1350,7 @@ fn populate_base_labels_raw(
         matched_prev = false;
         let label_name = std::str::from_utf8(label_name_bytes)
             .map_err(|_| "invalid UTF-8 in protobuf label name".to_owned())?;
-        if !is_valid_name(label_name, false) {
+        if !name_validation.is_valid_label_name(label_name) {
             return Err(format!("invalid label name {label_name:?}"));
         }
         let label_value = std::str::from_utf8(label_value_bytes)
@@ -1743,7 +1747,7 @@ fn convert_family(
     if name.is_empty() {
         return Err("metric family without a name".to_owned());
     }
-    if !is_valid_name(name, true) {
+    if !options.name_validation.is_valid_metric_name(name) {
         return Err(format!("invalid metric name {name:?}"));
     }
     let raw_type = family.r#type.unwrap_or_default();
@@ -1754,7 +1758,12 @@ fn convert_family(
     let mut prev_label_start: Option<usize> = None;
     for metric in &mut family.metric {
         let prev_labels = prev_label_start.map_or(&[][..], |idx| out[idx].labels.as_slice());
-        let labels = base_labels(name, &mut metric.label, prev_labels)?;
+        let labels = base_labels(
+            name,
+            &mut metric.label,
+            prev_labels,
+            options.name_validation,
+        )?;
         let timestamp = match metric.timestamp_ms {
             // Like Prometheus, an exposed timestamp of 0 means "none".
             Some(timestamp) if options.honor_timestamps && timestamp != 0 => timestamp,
@@ -1846,6 +1855,7 @@ fn base_labels(
     name: &str,
     pairs: &mut [dto::LabelPair],
     prev_labels: &[Label],
+    name_validation: NameValidationScheme,
 ) -> Result<Vec<Label>, String> {
     if pairs.len() + 1 > MAX_LABELS_PER_SERIES {
         return Err(format!(
@@ -1868,7 +1878,7 @@ fn base_labels(
             continue;
         }
         matched_prev = false;
-        if !is_valid_name(&label_name, false) {
+        if !name_validation.is_valid_label_name(&label_name) {
             return Err(format!("invalid label name {label_name:?}"));
         }
         let label_value = pair.value.take().unwrap_or_default();
@@ -2430,6 +2440,7 @@ mod tests {
             native_histograms: true,
             classic_histograms: false,
             bucket_limit: 0,
+            name_validation: NameValidationScheme::Legacy,
         }
     }
 
@@ -3052,8 +3063,9 @@ mod tests {
         assert!(err.to_string().contains("duplicate"), "{err}");
     }
 
-    /// Names follow the text format's character rules, so a target cannot
-    /// get names past the agent that a remote-write receiver would reject.
+    /// Under legacy validation, names follow the text format's legacy
+    /// character rules, so a target cannot get names past the agent that a
+    /// legacy-only remote-write receiver would reject.
     #[test]
     fn names_follow_the_text_format_rules() {
         let series = |name: &str, label: &str| {
@@ -3084,6 +3096,36 @@ mod tests {
         }
         // Colons stay valid in metric names (recording-rule style).
         assert_eq!(series("job:requests:rate5m", "_a1"), Ok(1));
+    }
+
+    /// Under UTF-8 validation (the default) any non-empty name passes, as in
+    /// Prometheus 3; parsing must agree between the owned and batch paths.
+    #[test]
+    fn utf8_names_pass_under_utf8_validation() {
+        let opts = Options {
+            name_validation: NameValidationScheme::Utf8,
+            ..options()
+        };
+        for (name, label) in [
+            ("my.metric", "a-b"),
+            ("métric", "a:b"),
+            ("1m", "1a"),
+            ("m", "strange©™ \"name\""),
+        ] {
+            let metric = dto::Metric {
+                label: label_pairs(&[(label, "x")]),
+                counter: Some(dto::Counter { value: Some(1.0) }),
+                ..dto::Metric::default()
+            };
+            let wire = body(&[family(name, dto::MetricType::Counter, vec![metric])]);
+            let owned = parse(&wire, TS, opts).expect("owned parses");
+            let batch = parse_batch(&wire, TS, opts)
+                .expect("batch parses")
+                .to_timeseries();
+            assert_eq!(owned, batch, "{name} {label}");
+            assert_eq!(owned[0].labels[0].value, name);
+            assert_eq!(owned[0].labels[1].name, label);
+        }
     }
 
     #[test]

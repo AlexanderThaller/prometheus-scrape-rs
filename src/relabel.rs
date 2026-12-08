@@ -18,7 +18,10 @@ use crate::{
         StringArena,
         StringInterner,
     },
-    model::Label,
+    model::{
+        Label,
+        NameValidationScheme,
+    },
 };
 
 /// A single relabeling rule.
@@ -32,6 +35,11 @@ pub struct RelabelConfig {
     pub modulus: u64,
     pub replacement: String,
     pub action: Action,
+    /// Which label names the rule may write. Not part of the YAML: set from
+    /// the scrape job's (or, for `write_relabel_configs`, the global)
+    /// `metric_name_validation_scheme` when the configuration is loaded.
+    #[serde(skip)]
+    pub name_validation: NameValidationScheme,
 }
 
 impl Default for RelabelConfig {
@@ -44,6 +52,7 @@ impl Default for RelabelConfig {
             modulus: 0,
             replacement: "$1".to_owned(),
             action: Action::Replace,
+            name_validation: NameValidationScheme::default(),
         }
     }
 }
@@ -272,9 +281,54 @@ impl RelabelConfig {
             }
             _ => {}
         }
+
+        // The names the rule writes must be valid under its scheme. A
+        // `$`-template is checked as far as it can be before expansion.
+        let scheme = self.name_validation;
+        let valid_template = |template: &str| match scheme {
+            NameValidationScheme::Utf8 => !template.is_empty(),
+            NameValidationScheme::Legacy => LEGACY_TEMPLATE_NAME.is_match(template),
+        };
+        let target_ok = match self.action {
+            Action::Replace if self.target_label.contains('$') => {
+                valid_template(&self.target_label)
+            }
+            Action::Replace
+            | Action::Lowercase
+            | Action::Uppercase
+            | Action::KeepEqual
+            | Action::DropEqual
+            | Action::HashMod => scheme.is_valid_label_name(&self.target_label),
+            Action::Keep
+            | Action::Drop
+            | Action::LabelMap
+            | Action::LabelDrop
+            | Action::LabelKeep => true,
+        };
+        if !target_ok {
+            return Err(format!(
+                "{:?} is invalid 'target_label' for {} action",
+                self.target_label,
+                self.action.name()
+            ));
+        }
+        if self.action == Action::LabelMap && !valid_template(&self.replacement) {
+            return Err(format!(
+                "{:?} is invalid 'replacement' for labelmap action",
+                self.replacement
+            ));
+        }
         Ok(())
     }
 }
+
+/// A legacy label name that may contain `$1` / `${name}` references:
+/// Prometheus' `relabelTargetLegacy`, with `\w` spelled out as ASCII.
+static LEGACY_TEMPLATE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
+    regex::Regex::new(r"^(?:(?:[a-zA-Z_]|\$(?:\{[a-zA-Z0-9_]+\}|[a-zA-Z0-9_]+))+[a-zA-Z0-9_]*)+$")
+        .unwrap()
+});
 
 impl Action {
     /// The action's name as written in the configuration.
@@ -469,7 +523,10 @@ impl BatchRelabeler {
             let target_plain = !config.target_label.contains('$');
             rule.target_kind = if !target_plain {
                 TargetKind::Dynamic
-            } else if is_valid_label_name(&config.target_label) {
+            } else if config
+                .name_validation
+                .is_valid_label_name(&config.target_label)
+            {
                 TargetKind::PlainValid
             } else {
                 TargetKind::PlainInvalid
@@ -1244,7 +1301,7 @@ fn apply_planned_replace(
         };
         scratch.target.clear();
         caps.expand(&config.target_label, &mut scratch.target);
-        if !is_valid_label_name(&scratch.target) {
+        if !config.name_validation.is_valid_label_name(&scratch.target) {
             return;
         }
         scratch.replacement.clear();
@@ -1517,7 +1574,7 @@ fn apply_batch_labelmap(
                     scratch.target.clear();
                     scratch.target.push_str(repl_prefix);
                     scratch.target.push_str(rest);
-                    if is_valid_label_name(&scratch.target) {
+                    if config.name_validation.is_valid_label_name(&scratch.target) {
                         interner.intern(arena, &scratch.target)
                     } else {
                         SYM_CACHE_NOMATCH
@@ -1528,7 +1585,7 @@ fn apply_batch_labelmap(
             } else if let Some(caps) = config.regex.regex.captures(arena.get(label.name)) {
                 scratch.target.clear();
                 caps.expand(&config.replacement, &mut scratch.target);
-                if is_valid_label_name(&scratch.target) {
+                if config.name_validation.is_valid_label_name(&scratch.target) {
                     interner.intern(arena, &scratch.target)
                 } else {
                     SYM_CACHE_NOMATCH
@@ -1750,7 +1807,7 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
                 let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
                 name.push_str(repl_prefix);
                 name.push_str(rest);
-                if is_valid_label_name(&name) {
+                if config.name_validation.is_valid_label_name(&name) {
                     updates.push((name, label.value.clone()));
                 }
             }
@@ -1762,7 +1819,7 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
             if let Some(caps) = re.captures(&label.name) {
                 name.clear();
                 caps.expand(&config.replacement, &mut name);
-                if is_valid_label_name(&name) {
+                if config.name_validation.is_valid_label_name(&name) {
                     updates.push((CompactString::from(name.as_str()), label.value.clone()));
                 }
             }
@@ -1856,7 +1913,10 @@ fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scrat
         match try_replace_fast_path(set, config, &mut scratch.val, repl_is_g1, repl_plain) {
             FastReplace::NoMatch => return,
             FastReplace::Matched(value) => {
-                if !is_valid_label_name(&config.target_label) {
+                if !config
+                    .name_validation
+                    .is_valid_label_name(&config.target_label)
+                {
                     return;
                 }
                 if value.is_empty() {
@@ -1885,7 +1945,7 @@ fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scrat
         } else {
             scratch.target.as_str()
         };
-        if !is_valid_label_name(target_name) {
+        if !config.name_validation.is_valid_label_name(target_name) {
             return;
         }
         scratch.replacement.clear();
@@ -1915,18 +1975,12 @@ fn hash_mod(val: &str, modulus: u64) -> u64 {
     hash % modulus
 }
 
-/// Whether `name` matches Prometheus' valid label name syntax
-/// `[a-zA-Z_][a-zA-Z0-9_]*`.
-#[inline]
-fn is_valid_label_name(name: &str) -> bool {
-    crate::parser::is_valid_name(name, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         Action,
         AnchoredRegex,
+        NameValidationScheme,
         RelabelConfig,
         process,
     };
@@ -2148,9 +2202,10 @@ mod tests {
         .unwrap();
         assert_eq!(get(&out, "ap"), None);
 
-        // Invalid target label name: no change.
+        // Invalid (legacy) target label name: no change.
         let mut bad = tag.clone();
         bad.target_label = "0bad".to_owned();
+        bad.name_validation = NameValidationScheme::Legacy;
         let out = process(labels(&[("mac", "AA:BB")]), &[bad]).unwrap();
         assert_labels_eq(out, labels(&[("mac", "AA:BB")]));
     }
@@ -2239,16 +2294,21 @@ mod tests {
 
     #[test]
     fn replace_invalid_target_label_no_change() {
-        // Expanded target "0abc" is not a valid label name.
-        let cfg = RelabelConfig {
+        // Expanded target "0foo" is not a valid legacy label name.
+        let mut cfg = RelabelConfig {
             source_labels: vec!["a".to_owned()],
             regex: AnchoredRegex::new("(.*)").unwrap(),
             target_label: "0${1}".to_owned(),
             replacement: "x".to_owned(),
+            name_validation: NameValidationScheme::Legacy,
             ..config(Action::Replace)
         };
-        let out = process(labels(&[("a", "foo")]), &[cfg]).unwrap();
+        let out = process(labels(&[("a", "foo")]), std::slice::from_ref(&cfg)).unwrap();
         assert_labels_eq(out, labels(&[("a", "foo")]));
+        // Under UTF-8 validation it is valid and gets written.
+        cfg.name_validation = NameValidationScheme::Utf8;
+        let out = process(labels(&[("a", "foo")]), &[cfg]).unwrap();
+        assert_eq!(get(&out, "0foo"), Some("x"));
     }
 
     #[test]
@@ -2543,6 +2603,61 @@ mod tests {
             assert!(err.contains("'replacement' can not be set"), "{err}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn validate_target_names_follow_the_scheme() {
+        use NameValidationScheme::{
+            Legacy,
+            Utf8,
+        };
+        let rule = |action: Action, target: &str, scheme: NameValidationScheme| RelabelConfig {
+            source_labels: vec!["a".to_owned()],
+            target_label: target.to_owned(),
+            modulus: if action == Action::HashMod { 4 } else { 0 },
+            name_validation: scheme,
+            ..config(action)
+        };
+        // (action, target, valid under legacy). Every non-empty target is
+        // valid under UTF-8.
+        for (action, target, legacy_ok) in [
+            (Action::Replace, "ok_name", true),
+            (Action::Replace, "a.b", false),
+            (Action::Replace, "0abc", false),
+            (Action::Replace, "label_$1", true),
+            (Action::Replace, "${1}_x", true),
+            (Action::Replace, "x.${1}", false),
+            (Action::HashMod, "a.b", false),
+            (Action::Lowercase, "a.b", false),
+            (Action::Uppercase, "a-b", false),
+            (Action::KeepEqual, "a.b", false),
+            (Action::DropEqual, "ok", true),
+        ] {
+            assert_eq!(
+                rule(action, target, Legacy).validate().is_ok(),
+                legacy_ok,
+                "{action:?} {target:?} under legacy"
+            );
+            rule(action, target, Utf8)
+                .validate()
+                .unwrap_or_else(|err| panic!("{action:?} {target:?} under utf8: {err}"));
+        }
+        // labelmap checks its replacement instead.
+        for (replacement, legacy_ok) in [("$1", true), ("meta_${1}", true), ("x.$1", false)] {
+            let labelmap = |scheme| RelabelConfig {
+                replacement: replacement.to_owned(),
+                name_validation: scheme,
+                ..config(Action::LabelMap)
+            };
+            assert_eq!(
+                labelmap(Legacy).validate().is_ok(),
+                legacy_ok,
+                "{replacement}"
+            );
+            labelmap(Utf8)
+                .validate()
+                .expect("utf8 accepts any template");
+        }
     }
 
     fn run_batch_relabel_cases(

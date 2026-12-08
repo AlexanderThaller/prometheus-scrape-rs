@@ -80,6 +80,40 @@ fn scrape_body(series: usize) -> String {
     body
 }
 
+/// [`scrape_body`] with UTF-8 names (text format 1.0.0): every metric name
+/// and one label name per series contain dots, so they are quoted. Same
+/// series count and label shape, to price the quoted-name path against the
+/// legacy one.
+fn scrape_body_utf8(series: usize) -> String {
+    let mut body = String::with_capacity(series * 112);
+    body.push_str("# HELP \"http.requests.total\" Total HTTP requests.\n");
+    body.push_str("# TYPE \"http.requests.total\" counter\n");
+    for i in 0..series / 2 {
+        let _ = writeln!(
+            body,
+            "{{\"http.requests.total\",method=\"GET\",code=\"200\",\"url.path\"=\"/api/v1/\
+             resource/{i}\"}} {}",
+            i * 3 + 1
+        );
+    }
+    body.push_str("# TYPE \"request.duration.seconds\" histogram\n");
+    let buckets = ["0.005", "0.01", "0.05", "0.1", "0.5", "1", "+Inf"];
+    let mut emitted = body.matches('\n').count();
+    let mut handler = 0usize;
+    while emitted < series {
+        for le in &buckets {
+            let _ = writeln!(
+                body,
+                "{{\"request.duration.seconds_bucket\",\"http.handler\"=\"h{handler}\",le=\"{le}\"\
+                 }} {emitted}"
+            );
+            emitted += 1;
+        }
+        handler += 1;
+    }
+    body
+}
+
 fn bench_parser(c: &mut Criterion) {
     let mut group = c.benchmark_group("parser");
     for series in [100usize, 1_000, 10_000] {
@@ -89,6 +123,17 @@ fn bench_parser(c: &mut Criterion) {
             b.iter(|| parser::parse(black_box(&body), 1_700_000_000_000, true));
         });
     }
+    let body = scrape_body_utf8(10_000);
+    let parsed = parser::parse(&body, 1_700_000_000_000, true).expect("utf8 body parses");
+    // The generator counts comment lines too, so a few short of 10 000.
+    assert!(
+        parsed.len() > 9_990,
+        "utf8 body must not hit the error path"
+    );
+    group.throughput(Throughput::Bytes(body.len() as u64));
+    group.bench_function("parse_10000_series_utf8_names", |b| {
+        b.iter(|| parser::parse(black_box(&body), 1_700_000_000_000, true));
+    });
     group.finish();
 }
 
@@ -353,6 +398,7 @@ fn bench_protobuf_parse(c: &mut Criterion) {
         native_histograms: true,
         classic_histograms: false,
         bucket_limit: 0,
+        ..protobuf::Options::default()
     };
     let mut group = c.benchmark_group("protobuf_parse");
     group.throughput(Throughput::Bytes(body.len() as u64));
@@ -364,14 +410,18 @@ fn bench_protobuf_parse(c: &mut Criterion) {
 
 fn bench_batch_parse(c: &mut Criterion) {
     let mut group = c.benchmark_group("batch");
-    for series in [1_000usize, 10_000] {
-        let body = scrape_body(series);
+    let bodies = [
+        ("parse_1000_series", scrape_body(1_000)),
+        ("parse_10000_series", scrape_body(10_000)),
+        ("parse_10000_series_utf8_names", scrape_body_utf8(10_000)),
+    ];
+    for (name, body) in &bodies {
         group.throughput(Throughput::Bytes(body.len() as u64));
-        group.bench_function(format!("parse_{series}_series"), |b| {
+        group.bench_function(*name, |b| {
             let mut interner = StringInterner::default();
             b.iter(|| {
                 parser::parse_batch_with_options(
-                    black_box(&body),
+                    black_box(body),
                     1_700_000_000_000,
                     true,
                     true,
@@ -387,6 +437,7 @@ fn bench_batch_parse(c: &mut Criterion) {
         native_histograms: true,
         classic_histograms: false,
         bucket_limit: 0,
+        ..protobuf::Options::default()
     };
     group.throughput(Throughput::Bytes(pb_body.len() as u64));
     group.bench_function("protobuf_parse_mixed_metrics", |b| {

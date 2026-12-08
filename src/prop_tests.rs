@@ -47,6 +47,7 @@ use crate::{
         Histogram,
         HistogramCount,
         Label,
+        NameValidationScheme,
         ResetHint,
         Sample,
         TimeSeries,
@@ -526,6 +527,7 @@ fn arb_relabel_rule(filter_only: bool) -> impl Strategy<Value = RelabelConfig> {
                 modulus,
                 replacement: repl.to_owned(),
                 action,
+                name_validation: NameValidationScheme::Legacy,
             }
         })
 }
@@ -691,6 +693,7 @@ proptest! {
             native_histograms: native_hist,
             classic_histograms: classic_hist,
             bucket_limit,
+            name_validation: NameValidationScheme::Legacy,
         };
         let owned = protobuf::parse(&wire, 1_700_000_000_000, opts);
         let batch = protobuf::parse_batch(&wire, 1_700_000_000_000, opts);
@@ -759,6 +762,7 @@ proptest! {
             native_histograms: true,
             classic_histograms: true,
             bucket_limit: 8,
+            name_validation: NameValidationScheme::Legacy,
         };
         let _ = protobuf::parse(&wire, 1_700_000_000_000, opts);
         let _ = protobuf::parse_batch(&wire, 1_700_000_000_000, opts);
@@ -1130,6 +1134,7 @@ proptest! {
             native_histograms: true,
             classic_histograms: false,
             bucket_limit,
+            name_validation: NameValidationScheme::Legacy,
         };
         let owned = protobuf::parse(&wire, 1_000, opts);
         let batch = protobuf::parse_batch(&wire, 1_000, opts);

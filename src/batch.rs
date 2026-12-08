@@ -365,6 +365,10 @@ pub struct SeriesBatch {
     pub labels: Vec<LabelRef>,
     pub series: Vec<SeriesEntry>,
     pub histograms: Vec<Histogram>,
+    /// Whether the body spelled any metric or label name as a quoted string
+    /// (text format 1.0.0). Only such names can fall outside the legacy name
+    /// rules, so legacy validation is skipped for batches without them.
+    pub has_quoted_names: bool,
 }
 
 /// Maximum label count per series handled by the stack-resident 2-slot
@@ -504,6 +508,7 @@ impl SeriesBatch {
             labels: Vec::with_capacity(labels_cap),
             series: Vec::with_capacity(series_cap),
             histograms: Vec::new(),
+            has_quoted_names: false,
         }
     }
 
@@ -527,6 +532,7 @@ impl SeriesBatch {
             labels,
             series: Vec::with_capacity(series_cap),
             histograms: Vec::new(),
+            has_quoted_names: false,
         }
     }
 
@@ -549,6 +555,7 @@ impl SeriesBatch {
         self.labels.clear();
         self.series.clear();
         self.histograms.clear();
+        self.has_quoted_names = false;
     }
 
     /// Label slice belonging to `entry`.

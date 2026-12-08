@@ -35,16 +35,6 @@ struct Case {
     output: Option<&'static [(&'static str, &'static str)]>,
 }
 
-/// Upstream cases this agent deliberately does not follow, by upstream line.
-///
-/// Both write to the target label `utf-8.label`. Prometheus 3 accepts any
-/// UTF-8 label name by default (and upstream runs this table in that mode);
-/// this agent validates label names with the legacy
-/// `[a-zA-Z_][a-zA-Z0-9_]*` rule throughout, so the rule leaves the series
-/// unchanged. The test asserts these still diverge, so it fails (and this list
-/// must shrink) once UTF-8 label names are supported.
-const LEGACY_LABEL_NAMES_ONLY: &[u32] = &[620, 643];
-
 type LabelMap = BTreeMap<String, String>;
 
 fn to_map<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> LabelMap {
@@ -104,20 +94,11 @@ fn upstream_relabel_table() {
             continue;
         }
         let want = case.output.map(|pairs| to_map(pairs.iter().copied()));
-        let known_divergence = LEGACY_LABEL_NAMES_ONLY.contains(&case.line);
         for (path, got) in [
             ("process", run_owned(case, &configs)),
             ("BatchRelabeler", run_batch(case, &configs)),
         ] {
-            if known_divergence {
-                if got == want {
-                    failures.push(format!(
-                        "line {} ({path}): now matches upstream, remove it from \
-                         LEGACY_LABEL_NAMES_ONLY",
-                        case.line
-                    ));
-                }
-            } else if got != want {
+            if got != want {
                 failures.push(format!(
                     "line {} ({path}): want {want:?}, got {got:?}",
                     case.line

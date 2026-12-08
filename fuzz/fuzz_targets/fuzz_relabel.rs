@@ -99,6 +99,7 @@ fuzz_target!(|input: FuzzInput| {
                 modulus: u64::from(r.modulus).max(1),
                 replacement: REPLACEMENTS[usize::from(r.repl_idx) % REPLACEMENTS.len()].to_owned(),
                 action,
+                ..RelabelConfig::default()
             }
         })
         .collect();

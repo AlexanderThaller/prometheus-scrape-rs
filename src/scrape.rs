@@ -46,6 +46,8 @@ use crate::{
     model::{
         Label,
         METRIC_NAME_LABEL,
+        NameEscapingScheme,
+        NameValidationScheme,
         Sample,
         sort_labels,
     },
@@ -166,14 +168,16 @@ async fn run_job(
         }
     };
     let timeout = job.timeout(&global);
-    let accept =
-        match reqwest::header::HeaderValue::from_str(&accept_header(&job.protocols(&global))) {
-            Ok(accept) => accept,
-            Err(err) => {
-                warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
-                return;
-            }
-        };
+    let accept = match reqwest::header::HeaderValue::from_str(&accept_header(
+        &job.protocols(&global),
+        job.name_escaping(&global),
+    )) {
+        Ok(accept) => accept,
+        Err(err) => {
+            warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
+            return;
+        }
+    };
     let timeout_header =
         match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
             Ok(timeout_header) => timeout_header,
@@ -405,6 +409,9 @@ struct Target {
     track_staleness: bool,
     metric_relabel_configs: Vec<RelabelConfig>,
     external_labels: Arc<[Label]>,
+    /// The job's `metric_name_validation_scheme`, checked after metric
+    /// relabeling like Prometheus does.
+    name_validation: NameValidationScheme,
 }
 
 impl Target {
@@ -497,6 +504,7 @@ fn build_targets(
         native_histograms: job.native_histograms(global),
         classic_histograms: job.classic_histograms(global),
         bucket_limit: job.native_histogram_bucket_limit,
+        name_validation: job.name_validation(global),
     };
 
     // Split leading non-mutating `keep`/`drop` rules into those independent of
@@ -677,6 +685,7 @@ fn build_single_target(
         track_staleness,
         metric_relabel_configs: job.metric_relabel_configs.clone(),
         external_labels: Arc::clone(external_labels),
+        name_validation: job.name_validation(global),
     })
 }
 
@@ -711,14 +720,19 @@ fn build_report_labels(target_labels: &[Label], external_labels: &[Label]) -> (V
 }
 
 /// Prometheus' `acceptHeader`: the protocols in preference order with
-/// descending q-values, then a catch-all below them.
-fn accept_header(protocols: &[ScrapeProtocol]) -> String {
+/// descending q-values, then a catch-all below them. Text 1.0.0 also carries
+/// the `escaping` parameter telling the target how to spell names that are
+/// not legacy-valid.
+fn accept_header(protocols: &[ScrapeProtocol], escaping: NameEscapingScheme) -> String {
     // Prometheus starts at one above its number of known protocols (5), so
     // the values match its header for the same list.
     let mut weight = 6usize;
     let mut header = String::new();
     for protocol in protocols {
         header.push_str(protocol.media_type());
+        if *protocol == ScrapeProtocol::PrometheusText1_0_0 {
+            let _ = write!(header, ";escaping={}", escaping.as_str());
+        }
         let _ = write!(header, ";q=0.{weight},");
         weight = weight.saturating_sub(1);
     }
@@ -1396,6 +1410,7 @@ impl BenchSeriesTracker {
             track_staleness: true,
             metric_relabel_configs: Vec::new(),
             external_labels: Arc::from([]),
+            name_validation: NameValidationScheme::default(),
         };
         let mut tracker = SeriesTracker::default();
         let _ = tracker.advance(&target, initial, None, start_ms);
@@ -1475,7 +1490,16 @@ async fn scrape_once(
                         .add(scraped as u64);
                     finalize_batch(&mut parsed, target, scratch);
                     let final_len = parsed.len();
-                    if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
+                    let invalid_name = invalid_legacy_name(&parsed, target);
+                    if let Some(name) = invalid_name {
+                        parsed.labels.clear();
+                        scratch.raw_labels = parsed.labels;
+                        scratch.interner.clear();
+                        error = Some(format!(
+                            "invalid name {name:?} under metric_name_validation_scheme legacy; \
+                             scrape discarded"
+                        ));
+                    } else if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
                         parsed.labels.clear();
                         scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
@@ -1517,6 +1541,37 @@ async fn scrape_once(
         start_ms,
         error,
     }
+}
+
+/// Under legacy name validation, the first metric or label name of the
+/// finalized `batch` that the legacy rules reject, like Prometheus' check
+/// after metric relabeling. Only quoted names in the body, or metric
+/// relabeling, can produce such names (unquoted text names and protobuf
+/// names are checked while parsing), so other scrapes skip the scan.
+fn invalid_legacy_name(batch: &SeriesBatch, target: &Target) -> Option<String> {
+    let scheme = target.name_validation;
+    if scheme != NameValidationScheme::Legacy
+        || (!batch.has_quoted_names && target.metric_relabel_configs.is_empty())
+    {
+        return None;
+    }
+    batch.series.iter().find_map(|entry| {
+        batch.entry_labels(entry).iter().find_map(|label| {
+            let name = batch.arena.get(label.name);
+            let valid = if name == METRIC_NAME_LABEL {
+                scheme.is_valid_metric_name(batch.arena.get(label.value))
+            } else {
+                scheme.is_valid_label_name(name)
+            };
+            (!valid).then(|| {
+                if name == METRIC_NAME_LABEL {
+                    batch.arena.get(label.value).to_owned()
+                } else {
+                    name.to_owned()
+                }
+            })
+        })
+    })
 }
 
 /// Append the 5 synthetic report series (`up`, `scrape_duration_seconds`, ...)
@@ -1968,6 +2023,7 @@ pub(crate) fn finalize_for_test(
         protobuf: crate::protobuf::Options::default(),
         metric_relabel_configs,
         external_labels: external,
+        name_validation: NameValidationScheme::default(),
         track_staleness: true,
     };
     finalize_batch(&mut parsed, &target, &mut scratch);
@@ -2005,6 +2061,7 @@ pub(crate) fn run_staleness_sequence_for_test(
         protobuf: crate::protobuf::Options::default(),
         metric_relabel_configs,
         external_labels: external,
+        name_validation: NameValidationScheme::default(),
         track_staleness: true,
     };
     let mut tracker = SeriesTracker::default();
@@ -2161,6 +2218,7 @@ mod tests {
             track_staleness: true,
             metric_relabel_configs: Vec::new(),
             external_labels,
+            name_validation: NameValidationScheme::default(),
         }
     }
 
@@ -2186,6 +2244,51 @@ mod tests {
         .expect("body parses");
         finalize_batch(&mut parsed, target, &mut scratch);
         parsed
+    }
+
+    #[test]
+    fn legacy_validation_rejects_utf8_names_after_relabeling() {
+        let body = "{\"my.metric\", \"a.b\"=\"1\"} 1\nlegacy_metric 2\n";
+        // UTF-8 (default): the series pass untouched.
+        let target = test_target();
+        let batch = simulate_scrape(&target, body, 1_000);
+        assert!(batch.has_quoted_names);
+        assert_eq!(invalid_legacy_name(&batch, &target), None);
+
+        // Legacy: the first invalid name is reported.
+        let mut legacy = test_target();
+        legacy.name_validation = NameValidationScheme::Legacy;
+        let batch = simulate_scrape(&legacy, body, 1_000);
+        assert_eq!(
+            invalid_legacy_name(&batch, &legacy).as_deref(),
+            Some("my.metric")
+        );
+
+        // Metric relabeling can repair the names before the check, as in
+        // Prometheus.
+        legacy.metric_relabel_configs = serde_saphyr::from_str(
+            r#"
+- source_labels: [__name__]
+  regex: "my.metric"
+  target_label: __name__
+  replacement: my_metric
+- action: labelmap
+  regex: "a.b"
+  replacement: a_b
+- action: labeldrop
+  regex: "a.b"
+"#,
+        )
+        .expect("rules parse");
+        let batch = simulate_scrape(&legacy, body, 1_000);
+        assert_eq!(invalid_legacy_name(&batch, &legacy), None);
+
+        // An unquoted legacy body is not even scanned.
+        let mut plain = test_target();
+        plain.name_validation = NameValidationScheme::Legacy;
+        let batch = simulate_scrape(&plain, "legacy_metric{a=\"1\"} 1\n", 1_000);
+        assert!(!batch.has_quoted_names);
+        assert_eq!(invalid_legacy_name(&batch, &plain), None);
     }
 
     #[test]
@@ -2398,17 +2501,40 @@ relabel_configs:
 
     #[test]
     fn accept_header_matches_prometheus() {
+        let utf8 = NameEscapingScheme::AllowUtf8;
         assert_eq!(
-            accept_header(&[ScrapeProtocol::PrometheusText0_0_4]),
+            accept_header(&[ScrapeProtocol::PrometheusText0_0_4], utf8),
             "text/plain;version=0.0.4;q=0.6,*/*;q=0.5"
         );
         assert_eq!(
-            accept_header(&[
-                ScrapeProtocol::PrometheusProto,
-                ScrapeProtocol::PrometheusText0_0_4,
-            ]),
+            accept_header(
+                &[
+                    ScrapeProtocol::PrometheusProto,
+                    ScrapeProtocol::PrometheusText0_0_4,
+                ],
+                utf8
+            ),
             "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;\
              encoding=delimited;q=0.6,text/plain;version=0.0.4;q=0.5,*/*;q=0.4"
+        );
+        // Only text 1.0.0 carries the escaping parameter, as in Prometheus.
+        assert_eq!(
+            accept_header(
+                &[
+                    ScrapeProtocol::PrometheusText1_0_0,
+                    ScrapeProtocol::PrometheusText0_0_4,
+                ],
+                utf8
+            ),
+            "text/plain;version=1.0.0;escaping=allow-utf-8;q=0.6,text/plain;version=0.0.4;q=0.5,*/\
+             *;q=0.4"
+        );
+        assert_eq!(
+            accept_header(
+                &[ScrapeProtocol::PrometheusText1_0_0],
+                NameEscapingScheme::Underscores
+            ),
+            "text/plain;version=1.0.0;escaping=underscores;q=0.6,*/*;q=0.5"
         );
     }
 
@@ -2797,6 +2923,7 @@ relabel_configs:
             protobuf: crate::protobuf::Options::default(),
             metric_relabel_configs: Vec::new(),
             external_labels: external,
+            name_validation: NameValidationScheme::default(),
             track_staleness: false,
         };
 
