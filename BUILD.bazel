@@ -89,6 +89,36 @@ rust_test(
     ),
 )
 
+# The integration tests in tests/, one binary each as Cargo builds them.
+# Without these, `bazel test //...` (all CI runs) never ran them.
+#
+# tests/upstream_config.rs locates its fixtures with env!("CARGO_MANIFEST_DIR");
+# "." resolves against the runfiles root the test starts in, where `data`
+# places them. tests/e2e.rs binds 127.0.0.1, which the sandbox allows.
+INTEGRATION_TESTS = {
+    "e2e": [],
+    "upstream_config": glob(["tests/upstream/config/*"]),
+    "upstream_relabel": [],
+}
+
+[
+    rust_test(
+        name = name,
+        size = "small",
+        srcs = ["tests/{}.rs".format(name)],
+        aliases = aliases(),
+        data = data,
+        edition = edition(),
+        lint_config = lint_config(),
+        rustc_env = {"CARGO_MANIFEST_DIR": "."},
+        deps = all_crate_deps(
+            normal = True,
+            normal_dev = True,
+        ) + [":prometheus_scrape_rs"],
+    )
+    for name, data in INTEGRATION_TESTS.items()
+]
+
 # Clippy and rustfmt as ordinary targets rather than aspects behind a
 # --config, so a single `bazel test //...` covers build, test, lint and
 # format without any invocation discarding another's analysis cache.
@@ -101,7 +131,7 @@ ALL_TARGETS = [
     ":prometheus-scrape-rs",
     ":prometheus_scrape_rs_test",
     ":benchmarks",
-]
+] + [":" + name for name in INTEGRATION_TESTS]
 
 # testonly because it depends on the test target.
 rust_clippy(
