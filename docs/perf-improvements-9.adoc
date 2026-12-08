@@ -1,0 +1,326 @@
+= Performance improvements, round 10
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the tenth optimization round (2026-12-08), built on top
+of round 9 (`c45eed2`, see `perf-improvements-8.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, zero new crate
+dependencies (leaving `Cargo.toml`, `Cargo.lock`, and `MODULE.bazel.lock`
+untouched), and byte-identical wire and parser outputs.
+
+== Baseline (`round10-base`, commit `c45eed2`)
+
+Measured on AMD Ryzen 9 5950X (`-C target-cpu=x86-64-v3`), `mimalloc`,
+Criterion baseline saved as `round10-base` at `c45eed2`:
+
+[cols="3,2,2",options="header"]
+|===
+| Benchmark | Time (median) | Throughput
+
+| `batch/parse_1000_series`
+| `43.08 µs`
+| `1.484 GiB/s`
+
+| `batch/parse_10000_series`
+| `459.16 µs`
+| `1.433 GiB/s`
+
+| `batch/protobuf_parse_mixed_metrics`
+| `69.73 µs`
+| `521.9 MiB/s`
+
+| `batch/rw2_cilium_encode_only`
+| `46.80 µs`
+| `42.82 Melem/s`
+
+| `batch/rw2_cilium_snappy`
+| `96.99 µs`
+| `20.66 Melem/s`
+
+| `batch/rw1_2000_series_snappy`
+| `111.53 µs`
+| `17.93 Melem/s`
+
+| `pipeline/owned_cilium_rw2_snappy`
+| `1.157 ms`
+| `192.9 MiB/s`
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `431.44 µs`
+| `517.5 MiB/s`
+
+| `sd_k8s/endpointslice_build_200_pods`
+| `1.044 ms`
+| `191.5 Kelem/s`
+
+| `sd_k8s/pod_build_200_pods`
+| `633.64 µs`
+| `315.6 Kelem/s`
+|===
+
+== Changes
+
+=== 1. Shared Kubernetes target-group snapshots (`DiscoveryCache`), zero-clone `Arc<[TargetGroup]>` & pre-filtered `build_targets` — *done, −96.0% (`24.5×`) `build_targets` + N→1 shared `build()`*
+
+Files: `src/config.rs`, `src/sd_k8s.rs`, `src/sd.rs`, `src/scrape.rs`,
+`benches/benchmarks.rs`.
+
+* *Shared `TargetGroup` snapshot producer (`DiscoveryCache`):*
+** Even after sharing Kubernetes reflectors in round 9, every scrape job still
+   ran its own debounced `sd_k8s::build(...)` on every pod/endpoint change.
+** Added weak-referenced `DiscoveryCache` keyed by
+   `DiscoveryKey { role, namespaces (sorted/deduped), attach_node }` behind a
+   process-wide `DISCOVERIES`. Jobs sharing the same role/namespaces/node-attach
+   now share a single debounced `build()` producer and receive the same
+   `Arc<[TargetGroup]>` snapshot; `SharedDiscovery::drop` aborts the producer
+   when the last subscribing job stops.
+* *Zero-clone `Arc<[TargetGroup]>` across `sd.rs` → `scrape::run_job`:*
+** Changed `sd::watch` and `sd_k8s::run` to pass `Arc<[TargetGroup]>`. On the
+   common single-dynamic-source path (`static_configs` empty and 1 K8s source —
+   every ServiceMonitor/PodMonitor job), `sd.rs` forwards the `Arc` directly
+   with zero `TargetGroup`/`BTreeMap` cloning, and `scrape::run_job` clones the
+   `Arc` in O(1).
+* *Zero-alloc leading `keep`/`drop` pre-filter & O(L) label seeding in `build_targets`:*
+** Evaluates leading non-mutating `keep`/`drop` rules directly against
+   `group.labels` (and `__address__`) before allocating `Vec<Label>`, skipping
+   95–99% of non-matching cluster targets in a prometheus-operator config with
+   zero heap allocations.
+** Replaced the O(L²) `set_label` loop over `group.labels` (whose `BTreeMap`
+   keys are already unique) with direct O(L) `labels.push(...)`, hoisted
+   `__param_*` key formatting outside the target loop, and reused one
+   `relabel::Scratch` via `relabel::process_with_scratch`.
+* Covered by `discovery_cache_shares_snapshots_and_aborts_on_last_drop` and
+  `build_targets_prefilter_matches_full_relabel_semantics`.
+* Measured `sd_k8s/build_targets_400_groups_filtered` (400 groups from 50
+  services, keeping 1 service's 4 pods): `570.43 µs` (`701.2 Kelem/s`) →
+  *`23.28 µs`* (`17.18 Melem/s`, ~58 ns per target group, *`−96.0%` / `24.5×`*).
+
+=== 2. Remote-write `write_relabel_configs`: zero-copy filter-only segment path & order-preserving sort skip — *done, −41.6% (1.71×) filter+RW2 encode*
+
+Files: `src/batch.rs`, `src/relabel.rs`, `src/remote_write.rs`,
+`benches/benchmarks.rs`.
+
+* *Zero-copy filter-only `write_relabel_configs` (`Keep`, `Drop`, `KeepEqual`, `DropEqual`):*
+** Previously, any remote-write endpoint with `write_relabel_configs` merged
+   every taken segment via `append_batch_range` into `relabel_out` (re-interning
+   every string, copying every `LabelRef`, and cloning every `Histogram`, even
+   for dropped series), then relabeled and re-sorted all surviving series before
+   encoding.
+** Added `StringArena::find` and `BatchRelabeler::{is_filter_only, prepare_readonly, keep_readonly}`
+   to evaluate filter-only rule chains directly on each source `SeriesBatch`'s
+   read-only `StringArena` (preserving `SourceSlot.last_pos` hints, `decision`
+   caches, `pair_cache`, and dead-rule elision).
+** `filter_taken_segments` coalesces surviving series indices into contiguous
+   `(&SeriesBatch, Range<usize>)` slices and feeds them straight to
+   `SeriesBatch::encode_v1_segments` / `encode_v2_segments` — zero string
+   copies, zero interning, zero label copies, zero sorting, and zero histogram
+   clones.
+** Added a same-batch zero-hash fast path (`encode_v2_same_batch_segments`) and
+   warm-generation `remap` reuse across adjacent slices of the same batch in
+   `SeriesBatch::encode_v2_segments`.
+* *Order-preserving sort skip on general `write_relabel_configs`:*
+** Added `BatchRelabeler::preserves_label_order` (`Keep`/`Drop`/`KeepEqual`/
+   `DropEqual`/`LabelDrop`/`LabelKeep`); when true, `relabel_taken_segments`
+   appends `relabel_labels` directly without running `SortScratch::push_sorted`.
+* Covered by `filter_only_write_relabel_matches_general_path_byte_for_byte`.
+
+==== Measurements
+
+*Criterion comparison (`-C target-cpu=x86-64-v3`), 2,004 Cilium series with `drop go_.*` + `keep cilium_.*` → RW2 encode:*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Merge + relabel + sort + encode | Zero-copy filter + encode | Speedup
+
+| `sender/write_relabel_v2`
+| `85.66 µs` (`23.39 Melem/s`)
+| *`50.02 µs` (`40.06 Melem/s`)*
+| *`−41.6%`* (`1.71×`)
+|===
+
+=== 3. Bounded scrape body buffer pool (`BodyBufferPool` / `PooledBodyBuf`) — *done*
+
+File: `src/scrape.rs`.
+
+* *RAII pooled response-body buffers:*
+** `read_body` previously allocated a fresh `Vec<u8>` (64 KiB – 8 MiB) on every
+   scrape and freed it immediately after parsing (or after staleness
+   compression) so sleeping targets would not retain body buffers.
+** Added `BodyBufferPool` shared across all scrape loops in a `spawn_jobs`
+   generation, returning RAII `PooledBodyBuf` handles whose `Drop` impl returns
+   the backing `Vec<u8>` automatically on every exit path (normal parse, parse
+   error, `body_size_limit` error, or post-`SeriesTracker::advance`).
+** Bounded to at most `BODY_POOL_MAX_BUFFERS = 16` warm buffers with individual
+   capacity `<= BODY_POOL_MAX_BUFFER_CAPACITY = 2 MiB` (larger outlier bodies
+   are freed immediately rather than pinned), eliminating steady-state
+   page-fault and large-allocation churn while keeping idle RSS O(concurrency)
+   rather than O(targets).
+* Covered by `body_buffer_pool_reuses_caps_count_and_drops_oversized` and all
+  e2e scrape tests.
+
+=== 4. Protobuf exposition parser: raw-wire `LabelPair` prefix `memcmp`, `SymHashCache` & wire fast paths — *done, −18.9% (`+23.3%` throughput)*
+
+Files: `src/hash.rs`, `src/protobuf.rs`.
+
+* *Raw-wire `LabelPair` prefix `memcmp`:*
+** Tracks the raw byte prefix of contiguous leading `tag 1` (`0x0a`) `LabelPair`
+   fields before the last label on each `Metric` inside a `MetricFamily`. When
+   the next metric matches `prev_wire_prefix` in one SIMD `memcmp`,
+   `decode_metric_wire` jumps straight past all leading `LabelPair`s and
+   `populate_base_labels_raw` copies their `LabelRef`s in a single
+   `extend_from_slice` (skipping tag/length decoding, UTF-8 checks, and
+   `arena.get_bytes` comparisons).
+* *Per-symbol `SymHashCache` + `FxHasher::write_prehashed`:*
+** Computes `hash_bytes(arena.get_bytes(sym))` once per distinct symbol in the
+   batch and feeds cached `(hash, len)` pairs via `FxHasher::write_prehashed`,
+   producing 100% bit-identical staleness `identity_hash`es with ~12× fewer
+   `hash_bytes` calls across recurring label names, values, and histogram
+   bounds.
+* *Wire fast paths & batch pre-reservation:*
+** Added fast paths for the standard 4-byte `BucketSpan` layout and standard
+   classic `Bucket` (`[0x08, varint, 0x11, f64]`), pre-reserved `spans` (`4`)
+   on first push, and pre-reserved `batch.series`/`batch.labels` once per
+   classic histogram and summary.
+* Verified bit-identical output (including `identity_hash`) against owned
+  `protobuf::parse` across all protobuf tests.
+
+==== Measurements
+
+*Criterion comparison vs `round10-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round10-base` | After #4 | Delta
+
+| `batch/protobuf_parse_mixed_metrics`
+| `69.73 µs` (`521.9 MiB/s`)
+| *`57.13 µs` (`637.0 MiB/s`)*
+| *`−18.9%`* (`+23.3%` thrpt)
+|===
+
+=== 5. RW1.0 encoded label prefix cache (`try_encode_v1_float_framed`) — *done, −29.0% (`+40.8%` throughput)*
+
+File: `src/batch.rs`.
+
+* *In-place wire-prefix reuse across consecutive RW1.0 float series:*
+** In RW1.0 (`prometheus.WriteRequest`), every `TimeSeries` repeats full UTF-8
+   label names and values on the wire. Consecutive series inside a scrape batch
+   are grouped by metric family and typically share all leading labels
+   (`__name__`, `job`, `instance`, `namespace`, `pod`, …), differing only in
+   the last one or two labels.
+** `SeriesBatch::encode_v1_into` now retains `prev_labels: &[LabelRef]` and
+   `prev_offsets: [u16; 32]` alongside the 512-byte stack `frame`.
+** `try_encode_v1_float_framed` compares `prev_labels[i] == labels[i]` (pure
+   integer `u32` symbol-ID equality — zero `arena.get_bytes` calls), jumps
+   directly to `pos = prev_offsets[common - 1]` inside `frame`, encodes only
+   the differing tail labels plus the sample, and prepends the `TimeSeries`
+   header backwards at `frame[HDR_OFFSET - 2..HDR_OFFSET]` (or `- 3`).
+** On any fallback to `encode_v1_series_general` (long/empty label, >480-byte
+   series, or native histogram), `prev_labels` is reset to `&[]` so the next
+   framed series cleanly rebuilds `frame` from `HDR_OFFSET`.
+* Covered by `encode_v1_prefix_cache_matches_owned_across_edge_cases` and all
+  existing RW1.0 parity tests.
+
+==== Measurements
+
+*Criterion comparison vs `round10-base` (`-C target-cpu=x86-64-v3`):*
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `round10-base` | After #5 | Delta
+
+| `batch/rw1_2000_series_snappy`
+| `111.53 µs` (`17.93 Melem/s`)
+| *`78.69 µs` (`25.42 Melem/s`)*
+| *`−29.0%`* (`+40.8%` thrpt)
+|===
+
+== Final benchmark summary (`origin/main` `c45eed2` vs `perf/round-10`)
+
+Back-to-back Criterion comparison on AMD Ryzen 9 5950X
+(`-C target-cpu=x86-64-v3`, `mimalloc`, baseline `main-r10-final` recorded on
+detached `origin/main` at `c45eed2` immediately before `perf/round-10`):
+
+[cols="3,2,2,2",options="header"]
+|===
+| Benchmark | `origin/main` (`c45eed2`) | `perf/round-10` | Delta
+
+| `sd_k8s/build_targets_400_groups_filtered`
+| `570.43 µs` (`701.2 Kelem/s`)
+| *`23.28 µs` (`17.18 Melem/s`)*
+| *`−96.0%`* (`24.5×`)
+
+| `sender/write_relabel_v2` ^(1)^
+| `85.66 µs` (`23.39 Melem/s`)
+| *`50.02 µs` (`40.06 Melem/s`)*
+| *`−41.6%`* (`1.71×`)
+
+| `batch/rw1_2000_series_snappy`
+| `110.87 µs` (`18.04 Melem/s`)
+| *`76.88 µs` (`26.02 Melem/s`)*
+| *`−30.5%`* (`1.44×` / `+43.9%` thrpt)
+
+| `batch/protobuf_parse_mixed_metrics`
+| `70.23 µs` (`518.2 MiB/s`)
+| *`56.18 µs` (`647.7 MiB/s`)*
+| *`−19.9%`* (`1.25×` / `+24.9%` thrpt)
+
+| `sd_k8s/pod_build_200_pods`
+| `639.77 µs` (`312.6 Kelem/s`)
+| *`607.11 µs` (`329.4 Kelem/s`)*
+| *`−5.9%`* (`+6.3%` thrpt)
+
+| `sd_k8s/endpointslice_build_200_pods`
+| `1.040 ms` (`192.4 Kelem/s`)
+| `1.038 ms` (`192.7 Kelem/s`)
+| `+0.6%` (noise)
+
+| `batch/parse_1000_series`
+| `43.27 µs` (`1.478 GiB/s`)
+| `42.95 µs` (`1.489 GiB/s`)
+| `−0.7%` (noise)
+
+| `batch/parse_10000_series`
+| `460.65 µs` (`1.429 GiB/s`)
+| `461.29 µs` (`1.427 GiB/s`)
+| `−0.3%` (no change)
+
+| `batch/rw2_cilium_snappy`
+| `97.37 µs` (`20.58 Melem/s`)
+| `97.93 µs` (`20.46 Melem/s`)
+| `+1.2%` (noise)
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `431.37 µs` (`517.6 MiB/s`)
+| `432.35 µs` (`516.4 MiB/s`)
+| `−0.8%` (no change)
+
+| `pipeline/owned_cilium_rw2_snappy` (control)
+| `1.151 ms` (`194.0 MiB/s`)
+| `1.134 ms` (`196.8 MiB/s`)
+| `−2.0%` (control)
+|===
+
+^(1)^ `sender/write_relabel_v2` compares the merge + relabel + sort + RW2
+encode baseline (`sender/write_relabel_v2_merge_baseline`) against the new
+zero-copy filter-only segment + RW2 encode path (`sender/write_relabel_v2_filter_only`).
+
+In addition to the single-job microbenchmarks above:
+
+* `DiscoveryCache` collapses *N* scrape jobs sharing a Kubernetes
+  `{role, namespaces, attach_node}` key onto *1* debounced `build()` producer
+  and passes `Arc<[TargetGroup]>` with zero cloning across `sd.rs` → `scrape.rs`.
+* `BodyBufferPool` / `PooledBodyBuf` reuses up to 16 scrape response buffers
+  (up to 2 MiB each) across concurrent scrapes, eliminating steady-state
+  large-allocation and page-fault churn while keeping idle RSS O(concurrency).
+
+== Verification
+
+All checks pass on `perf/round-10` with `unsafe_code = "forbid"` and zero
+changes to `Cargo.toml`, `Cargo.lock`, or `MODULE.bazel.lock`:
+
+* `cargo +nightly fmt --all -- --check` — clean
+* `cargo clippy --all-targets --all-features -- -D warnings` (nightly) — clean
+* `cargo +1.100.1 clippy --all-targets --all-features -- -D warnings` (Bazel CI toolchain) — clean
+* `cargo nextest run --all-targets --all-features` — all tests passing

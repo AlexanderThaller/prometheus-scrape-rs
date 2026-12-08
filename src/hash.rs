@@ -101,6 +101,14 @@ impl FxHasher {
     fn add(&mut self, word: u64) {
         self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(SEED);
     }
+
+    /// Feed a pre-computed `(hash_bytes(bytes), bytes.len())` pair into the
+    /// hasher, producing the exact same state as `Hasher::write(bytes)`.
+    #[inline]
+    pub(crate) fn write_prehashed(&mut self, byte_hash: u64, len: usize) {
+        self.add(byte_hash);
+        self.add(len as u64);
+    }
 }
 
 impl std::hash::Hasher for FxHasher {

@@ -546,6 +546,22 @@ impl Endpoint {
         }
     }
 
+    fn encode_segments_proto(
+        &self,
+        segments: &[(&SeriesBatch, Range<usize>)],
+        state: &mut SenderScratch,
+    ) {
+        state.proto_buf.clear();
+        match self.sender.protocol {
+            ProtobufMessage::WriteRequestV1 => {
+                SeriesBatch::encode_v1_segments(segments, &mut state.proto_buf);
+            }
+            ProtobufMessage::WriteRequestV2 => {
+                SeriesBatch::encode_v2_segments(segments, &mut state.proto_buf, &mut state.v2);
+            }
+        }
+    }
+
     fn encode_taken(
         &self,
         taken: &[(Arc<SeriesBatch>, Range<usize>)],
@@ -560,28 +576,30 @@ impl Endpoint {
                 .iter()
                 .map(|(b, r)| b.histogram_count(r.clone()))
                 .sum();
-            state.proto_buf.clear();
-            if let [(batch, range)] = taken {
-                match self.sender.protocol {
-                    ProtobufMessage::WriteRequestV1 => {
-                        batch.encode_v1_into(range.clone(), &mut state.proto_buf);
-                    }
-                    ProtobufMessage::WriteRequestV2 => {
-                        batch.encode_v2_into(range.clone(), &mut state.proto_buf, &mut state.v2);
-                    }
-                }
-            } else {
-                let segs: Vec<(&SeriesBatch, Range<usize>)> =
-                    taken.iter().map(|(b, r)| (b.as_ref(), r.clone())).collect();
-                match self.sender.protocol {
-                    ProtobufMessage::WriteRequestV1 => {
-                        SeriesBatch::encode_v1_segments(&segs, &mut state.proto_buf);
-                    }
-                    ProtobufMessage::WriteRequestV2 => {
-                        SeriesBatch::encode_v2_segments(&segs, &mut state.proto_buf, &mut state.v2);
-                    }
-                }
+            let segs: Vec<(&SeriesBatch, Range<usize>)> =
+                taken.iter().map(|(b, r)| (b.as_ref(), r.clone())).collect();
+            self.encode_segments_proto(&segs, state);
+            (series_count, histogram_count)
+        } else if relabel::BatchRelabeler::is_filter_only(&self.write_relabel_configs) {
+            // Zero-copy fast path for keep/drop/keepequal/dropequal rules:
+            // evaluate directly on each segment's arena and encode surviving
+            // contiguous runs without re-interning strings, copying labels,
+            // cloning histograms, or re-sorting.
+            let mut filtered: Vec<(&SeriesBatch, Range<usize>)> = Vec::with_capacity(taken.len());
+            let mut series_count = 0usize;
+            let mut histogram_count = 0u64;
+            filter_taken_segments(
+                taken,
+                &self.write_relabel_configs,
+                &mut state.relabel,
+                &mut filtered,
+                &mut series_count,
+                &mut histogram_count,
+            );
+            if series_count == 0 {
+                return None;
             }
+            self.encode_segments_proto(&filtered, state);
             (series_count, histogram_count)
         } else {
             relabel_taken_segments(taken, &self.write_relabel_configs, state);
@@ -797,6 +815,49 @@ impl Default for SenderScratch {
     }
 }
 
+/// Zero-copy filter for filter-only `write_relabel_configs` (`Keep`, `Drop`,
+/// `KeepEqual`, `DropEqual`): evaluates rules directly against each segment's
+/// `SeriesBatch` and coalesces surviving series into contiguous ranges.
+fn filter_taken_segments<'a>(
+    taken: &'a [(Arc<SeriesBatch>, Range<usize>)],
+    configs: &[RelabelConfig],
+    relabeler: &mut relabel::BatchRelabeler,
+    out: &mut Vec<(&'a SeriesBatch, Range<usize>)>,
+    series_count: &mut usize,
+    histogram_count: &mut u64,
+) {
+    out.clear();
+    *series_count = 0;
+    *histogram_count = 0;
+    for (batch, range) in taken {
+        if range.is_empty() {
+            continue;
+        }
+        relabeler.prepare_readonly(configs, &batch.arena);
+        if relabeler.drops_all() {
+            continue;
+        }
+        let mut run_start: Option<usize> = None;
+        for idx in range.clone() {
+            let entry = &batch.series[idx];
+            if relabeler.keep_readonly(batch.entry_labels(entry), &batch.arena, configs) {
+                *series_count += 1;
+                if entry.histogram_idx != 0 {
+                    *histogram_count += 1;
+                }
+                if run_start.is_none() {
+                    run_start = Some(idx);
+                }
+            } else if let Some(start) = run_start.take() {
+                out.push((batch.as_ref(), start..idx));
+            }
+        }
+        if let Some(start) = run_start {
+            out.push((batch.as_ref(), start..range.end));
+        }
+    }
+}
+
 fn relabel_taken_segments(
     taken: &[(Arc<SeriesBatch>, Range<usize>)],
     configs: &[RelabelConfig],
@@ -821,7 +882,10 @@ fn relabel_taken_segments(
         .relabel_out
         .labels
         .reserve(state.relabel_old_labels.len());
-    state.sort.reset();
+    let preserves_order = relabel::BatchRelabeler::preserves_label_order(configs);
+    if !preserves_order {
+        state.sort.reset();
+    }
     let mut write_idx = 0usize;
     let total = state.relabel_out.series.len();
     for read_idx in 0..total {
@@ -844,11 +908,18 @@ fn relabel_taken_segments(
         }
         let label_start = u32::try_from(state.relabel_out.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(state.relabel_labels.len()).unwrap_or(u32::MAX);
-        state.sort.push_sorted(
-            &state.relabel_out.arena,
-            &state.relabel_labels,
-            &mut state.relabel_out.labels,
-        );
+        if preserves_order {
+            state
+                .relabel_out
+                .labels
+                .extend_from_slice(&state.relabel_labels);
+        } else {
+            state.sort.push_sorted(
+                &state.relabel_out.arena,
+                &state.relabel_labels,
+                &mut state.relabel_out.labels,
+            );
+        }
         state.relabel_out.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
@@ -859,6 +930,51 @@ fn relabel_taken_segments(
         write_idx += 1;
     }
     state.relabel_out.series.truncate(write_idx);
+}
+
+/// Benchmark helper comparing zero-copy filter-only `write_relabel_configs`
+/// encoding against the general merge-relabel-encode path.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BenchWriteRelabelScratch(SenderScratch);
+
+impl std::fmt::Debug for BenchWriteRelabelScratch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BenchWriteRelabelScratch")
+            .finish_non_exhaustive()
+    }
+}
+
+#[doc(hidden)]
+pub fn bench_write_relabel_v2(
+    taken: &[(Arc<SeriesBatch>, Range<usize>)],
+    configs: &[RelabelConfig],
+    scratch: &mut BenchWriteRelabelScratch,
+    force_general: bool,
+) -> usize {
+    let state = &mut scratch.0;
+    state.proto_buf.clear();
+    if !force_general && relabel::BatchRelabeler::is_filter_only(configs) {
+        let mut filtered = Vec::with_capacity(taken.len());
+        let mut series_count = 0usize;
+        let mut histogram_count = 0u64;
+        filter_taken_segments(
+            taken,
+            configs,
+            &mut state.relabel,
+            &mut filtered,
+            &mut series_count,
+            &mut histogram_count,
+        );
+        SeriesBatch::encode_v2_segments(&filtered, &mut state.proto_buf, &mut state.v2);
+    } else {
+        relabel_taken_segments(taken, configs, state);
+        let count = state.relabel_out.len();
+        state
+            .relabel_out
+            .encode_v2_into(0..count, &mut state.proto_buf, &mut state.v2);
+    }
+    state.proto_buf.len()
 }
 
 enum SendError {
@@ -1857,5 +1973,104 @@ queue_config:
             max_concurrent.load(Ordering::SeqCst)
         );
         Ok(())
+    }
+
+    fn labeled_series(name: &str, env: &str, job: &str, value: f64, timestamp: i64) -> TimeSeries {
+        TimeSeries {
+            labels: vec![
+                Label::new("__name__", name),
+                Label::new("env", env),
+                Label::new("job", job),
+            ],
+            sample: Sample { value, timestamp },
+            identity_hash: 0,
+            histogram: None,
+        }
+    }
+
+    #[test]
+    fn filter_only_write_relabel_matches_general_path_byte_for_byte() {
+        let b1 = Arc::new(SeriesBatch::from_timeseries(&[
+            labeled_series("go_gc_duration_seconds", "prod", "app", 1.0, 1_000),
+            labeled_series("http_requests_total", "prod", "app", 2.0, 1_000),
+            labeled_series("http_errors_total", "dev", "app", 3.0, 1_000),
+            labeled_series("http_latency_count", "prod", "prod", 4.0, 1_000),
+        ]));
+        let b2 = Arc::new(SeriesBatch::from_timeseries(&[
+            labeled_series("http_requests_total", "prod", "api", 5.0, 2_000),
+            labeled_series("go_goroutines", "prod", "api", 6.0, 2_000),
+        ]));
+
+        let rulesets = [
+            r#"
+- source_labels: [__name__]
+  regex: "go_.*"
+  action: drop
+- source_labels: [env]
+  regex: "prod"
+  action: keep
+"#,
+            r"
+- source_labels: [env]
+  target_label: job
+  action: dropequal
+",
+            r#"
+- source_labels: [absent_label]
+  regex: "must_match"
+  action: keep
+"#,
+        ];
+
+        for yaml in rulesets {
+            let configs: Vec<RelabelConfig> = serde_saphyr::from_str(yaml).expect("valid yaml");
+            assert!(relabel::BatchRelabeler::is_filter_only(&configs));
+            for taken in [
+                vec![(Arc::clone(&b1), 0..b1.len())],
+                vec![
+                    (Arc::clone(&b1), 0..b1.len()),
+                    (Arc::clone(&b2), 0..b2.len()),
+                ],
+            ] {
+                let mut state_fast = SenderScratch::default();
+                let mut filtered = Vec::new();
+                let mut fast_count = 0usize;
+                let mut fast_hists = 0u64;
+                filter_taken_segments(
+                    &taken,
+                    &configs,
+                    &mut state_fast.relabel,
+                    &mut filtered,
+                    &mut fast_count,
+                    &mut fast_hists,
+                );
+                let mut fast_v2 = Vec::new();
+                let mut fast_v1 = Vec::new();
+                if fast_count > 0 {
+                    SeriesBatch::encode_v2_segments(&filtered, &mut fast_v2, &mut state_fast.v2);
+                    SeriesBatch::encode_v1_segments(&filtered, &mut fast_v1);
+                }
+
+                let mut state_gen = SenderScratch::default();
+                relabel_taken_segments(&taken, &configs, &mut state_gen);
+                let gen_count = state_gen.relabel_out.len();
+                let mut gen_v2 = Vec::new();
+                let mut gen_v1 = Vec::new();
+                if gen_count > 0 {
+                    state_gen.relabel_out.encode_v2_into(
+                        0..gen_count,
+                        &mut gen_v2,
+                        &mut state_gen.v2,
+                    );
+                    state_gen
+                        .relabel_out
+                        .encode_v1_into(0..gen_count, &mut gen_v1);
+                }
+
+                assert_eq!(fast_count, gen_count);
+                assert_eq!(fast_v2, gen_v2, "RW2 mismatch for rules:\n{yaml}");
+                assert_eq!(fast_v1, gen_v1, "RW1 mismatch for rules:\n{yaml}");
+            }
+        }
     }
 }

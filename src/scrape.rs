@@ -4,7 +4,11 @@
 use std::{
     fmt::Write as _,
     hash::Hasher as _,
-    sync::Arc,
+    ops::Deref,
+    sync::{
+        Arc,
+        Mutex,
+    },
     time::{
         Duration,
         SystemTime,
@@ -93,6 +97,7 @@ pub fn spawn_jobs(
         .map(|(name, value)| Label::new(name.clone(), value.clone()))
         .collect();
     let mut client_pool = crate::auth::ClientPool::default();
+    let body_pool = Arc::new(BodyBufferPool::default());
 
     let mut handles = Vec::with_capacity(config.scrape_configs.len());
     for job in &config.scrape_configs {
@@ -108,10 +113,12 @@ pub fn spawn_jobs(
         let remote_write = remote_write.clone();
         let shutdown = shutdown.clone();
         let external_labels = Arc::clone(&external_labels);
+        let body_pool = Arc::clone(&body_pool);
         handles.push(tokio::spawn(run_job(
             job,
             global,
             client,
+            body_pool,
             external_labels,
             remote_write,
             shutdown,
@@ -131,10 +138,15 @@ pub fn spawn_jobs(
 const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
     reqwest::header::HeaderName::from_static("x-prometheus-scrape-timeout-seconds");
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-job task owns shared pools, client, config and shutdown handles"
+)]
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
     client: reqwest::Client,
+    body_pool: Arc<BodyBufferPool>,
     external_labels: Arc<[Label]>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
@@ -209,6 +221,7 @@ async fn run_job(
                     Arc::new(target),
                     client.clone(),
                     Arc::clone(&http),
+                    Arc::clone(&body_pool),
                     remote_write.clone(),
                     shutdown.clone(),
                     removed_rx,
@@ -254,6 +267,109 @@ const DEFAULT_BODY_CAPACITY: u64 = 64 * 1024;
 /// Upper bound on what a single announced `Content-Length` may pre-allocate;
 /// beyond it the buffer grows as the body actually arrives.
 const MAX_PREALLOCATED_BODY: u64 = 8 * 1024 * 1024;
+
+/// Maximum number of warm scrape-body buffers retained in [`BodyBufferPool`]
+/// across all active scrape loops (bounds idle RSS to concurrency rather than
+/// target count).
+const BODY_POOL_MAX_BUFFERS: usize = 16;
+
+/// Largest individual buffer capacity returned to [`BodyBufferPool`]; larger
+/// outlier responses are freed immediately so one huge exporter cannot pin
+/// memory in the pool.
+const BODY_POOL_MAX_BUFFER_CAPACITY: usize = 2 * 1024 * 1024;
+
+/// Shared bounded pool of scrape-body `Vec<u8>` buffers checked out during
+/// `fetch` + `parse` and automatically returned on [`PooledBodyBuf::drop`].
+#[derive(Debug, Default)]
+struct BodyBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BodyBufferPool {
+    fn checkout(self: &Arc<Self>, capacity: usize) -> PooledBodyBuf {
+        let mut buf = {
+            let mut guard = self
+                .buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Pick the smallest cached buffer that already fits `capacity`, or
+            // pop the largest cached buffer and grow it once.
+            if let Some((idx, _)) = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() >= capacity)
+                .min_by_key(|(_, b)| b.capacity())
+            {
+                guard.swap_remove(idx)
+            } else if let Some((idx, _)) =
+                guard.iter().enumerate().max_by_key(|(_, b)| b.capacity())
+            {
+                guard.swap_remove(idx)
+            } else {
+                Vec::new()
+            }
+        };
+        buf.clear();
+        if buf.capacity() < capacity {
+            buf.reserve(capacity);
+        }
+        PooledBodyBuf {
+            buf,
+            pool: Some(Arc::clone(self)),
+        }
+    }
+
+    fn return_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > BODY_POOL_MAX_BUFFER_CAPACITY {
+            return;
+        }
+        buf.clear();
+        let mut guard = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < BODY_POOL_MAX_BUFFERS {
+            guard.push(buf);
+        }
+    }
+}
+
+/// Owned scrape body buffer that returns its backing `Vec<u8>` to
+/// [`BodyBufferPool`] on drop.
+#[derive(Debug)]
+struct PooledBodyBuf {
+    buf: Vec<u8>,
+    pool: Option<Arc<BodyBufferPool>>,
+}
+
+impl PooledBodyBuf {
+    #[cfg(test)]
+    fn from_vec(buf: Vec<u8>) -> Self {
+        Self { buf, pool: None }
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, slice: &[u8]) {
+        self.buf.extend_from_slice(slice);
+    }
+}
+
+impl Deref for PooledBodyBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBodyBuf {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.return_buf(std::mem::take(&mut self.buf));
+        }
+    }
+}
 
 /// A fully resolved scrape target.
 #[derive(Debug)]
@@ -302,8 +418,68 @@ impl Target {
     }
 }
 
+#[inline]
+fn initial_target_label<'a>(
+    name: &str,
+    address: &'a str,
+    group: &'a TargetGroup,
+    job: &'a ScrapeConfig,
+) -> &'a str {
+    if name == "__address__" {
+        return address;
+    }
+    if let Some(value) = group.labels.get(name) {
+        return value.as_str();
+    }
+    match name {
+        "job" => job.job_name.as_str(),
+        "__scheme__" => job.scheme.as_str(),
+        "__metrics_path__" => job.metrics_path.as_str(),
+        _ => name
+            .strip_prefix("__param_")
+            .and_then(|param| job.params.get(param))
+            .and_then(|values| values.first())
+            .map_or("", String::as_str),
+    }
+}
+
+#[inline]
+fn passes_initial_filter(
+    rule: &RelabelConfig,
+    address: &str,
+    group: &TargetGroup,
+    job: &ScrapeConfig,
+    join_buf: &mut compact_str::CompactString,
+) -> bool {
+    let val: &str = match rule.source_labels.as_slice() {
+        [] => "",
+        [single] => initial_target_label(single, address, group, job),
+        many => {
+            join_buf.clear();
+            for (idx, src) in many.iter().enumerate() {
+                if idx > 0 {
+                    join_buf.push_str(&rule.separator);
+                }
+                join_buf.push_str(initial_target_label(src, address, group, job));
+            }
+            join_buf.as_str()
+        }
+    };
+    let matched = rule.regex.matches(val);
+    match rule.action {
+        relabel::Action::Keep => matched,
+        relabel::Action::Drop => !matched,
+        _ => true,
+    }
+}
+
 /// Prometheus `populateLabels`: seed target labels, run target relabeling,
 /// derive URL parts from the resulting `__`-meta labels.
+///
+/// Leading `keep`/`drop` relabel rules are evaluated directly against
+/// `group.labels` before materializing a `Vec<Label>` so prometheus-operator
+/// jobs sharing a cluster-wide `Arc<[TargetGroup]>` drop non-matching targets
+/// with zero heap allocations.
 fn build_targets(
     job: &ScrapeConfig,
     global: &GlobalConfig,
@@ -318,86 +494,182 @@ fn build_targets(
         classic_histograms: job.classic_histograms(global),
         bucket_limit: job.native_histogram_bucket_limit,
     };
-    for group in groups {
-        for address in &group.targets {
-            let mut labels: Vec<Label> = Vec::with_capacity(group.labels.len() + 8);
-            labels.push(Label::new("__address__", address.clone()));
-            for (name, value) in &group.labels {
-                if name != "__address__" {
-                    set_label(&mut labels, name, value.clone());
-                }
-            }
-            // Scrape-config defaults only where discovery did not set them.
-            add_if_absent(&mut labels, "job", &job.job_name);
-            add_if_absent(&mut labels, "__scheme__", &job.scheme);
-            add_if_absent(&mut labels, "__metrics_path__", &job.metrics_path);
-            for (param, values) in &job.params {
-                if let Some(first) = values.first() {
-                    add_if_absent(&mut labels, &format!("__param_{param}"), first);
-                }
-            }
 
-            let Some(mut labels) = relabel::process(labels, &job.relabel_configs) else {
+    // Split leading non-mutating `keep`/`drop` rules into those independent of
+    // `__address__` (evaluated once per `TargetGroup`) and those that inspect
+    // `__address__` (evaluated per target before allocating `Vec<Label>`).
+    let prefilter_count = job
+        .relabel_configs
+        .iter()
+        .take_while(|c| matches!(c.action, relabel::Action::Keep | relabel::Action::Drop))
+        .count();
+    let group_filter_count = job.relabel_configs[..prefilter_count]
+        .iter()
+        .take_while(|c| !c.source_labels.iter().any(|s| s == "__address__"))
+        .count();
+    let group_filters = &job.relabel_configs[..group_filter_count];
+    let addr_filters = &job.relabel_configs[group_filter_count..prefilter_count];
+    let remaining_relabels = &job.relabel_configs[prefilter_count..];
+
+    let job_params: Vec<(String, &str)> = job
+        .params
+        .iter()
+        .filter_map(|(param, values)| {
+            values
+                .first()
+                .map(|first| (format!("__param_{param}"), first.as_str()))
+        })
+        .collect();
+    let mut join_buf = compact_str::CompactString::default();
+    let mut relabel_scratch = relabel::Scratch::default();
+
+    for group in groups {
+        if !group_filters
+            .iter()
+            .all(|rule| passes_initial_filter(rule, "", group, job, &mut join_buf))
+        {
+            continue;
+        }
+        for address in &group.targets {
+            if !addr_filters
+                .iter()
+                .all(|rule| passes_initial_filter(rule, address, group, job, &mut join_buf))
+            {
                 debug!(job = job.job_name, address, "target dropped by relabeling");
                 continue;
-            };
-
-            let address = get_label(&labels, "__address__").to_owned();
-            if address.is_empty() {
-                warn!(
-                    job = job.job_name,
-                    "target has empty __address__ after relabeling; skipped"
-                );
-                continue;
             }
-            let scheme = get_label(&labels, "__scheme__").to_owned();
-            let mut path = get_label(&labels, "__metrics_path__").to_owned();
-            if !path.is_empty() && !path.starts_with('/') {
-                path.insert(0, '/');
-            }
-            let mut params: Vec<(String, String)> = Vec::new();
-            for label in &labels {
-                if let Some(param) = label.name.strip_prefix("__param_") {
-                    params.push((param.to_owned(), label.value.to_string()));
-                }
-            }
-            add_if_absent(&mut labels, "instance", &address);
-
-            labels.retain(|label| !label.name.starts_with("__"));
-            sort_labels(&mut labels);
-
-            let (report_labels, report_name_pos) =
-                build_report_labels(&labels, external_labels.as_ref());
-            let url = format!("{scheme}://{address}{path}");
-            let request_url = reqwest::Url::parse(&url).ok().map(|mut parsed| {
-                if !params.is_empty() {
-                    parsed
-                        .query_pairs_mut()
-                        .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-                }
-                parsed
-            });
-
-            targets.push(Target {
-                url,
-                params,
-                request_url,
-                labels,
-                report_labels,
-                report_name_pos,
-                interval: job.interval(global),
-                honor_labels: job.honor_labels,
-                honor_timestamps: job.honor_timestamps,
-                sample_limit: job.sample_limit,
-                body_size_limit: job.body_size_limit.as_bytes(),
+            if let Some(target) = build_single_target(
+                job,
+                global,
+                group,
+                address,
+                &job_params,
+                remaining_relabels,
+                external_labels,
                 protobuf,
                 track_staleness,
-                metric_relabel_configs: job.metric_relabel_configs.clone(),
-                external_labels: Arc::clone(external_labels),
-            });
+                &mut relabel_scratch,
+            ) {
+                targets.push(target);
+            }
         }
     }
     targets
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper sharing hoisted job config and relabel scratch across targets"
+)]
+fn build_single_target(
+    job: &ScrapeConfig,
+    global: &GlobalConfig,
+    group: &TargetGroup,
+    address: &str,
+    job_params: &[(String, &str)],
+    remaining_relabels: &[RelabelConfig],
+    external_labels: &Arc<[Label]>,
+    protobuf: crate::protobuf::Options,
+    track_staleness: bool,
+    relabel_scratch: &mut relabel::Scratch,
+) -> Option<Target> {
+    let mut labels: Vec<Label> = Vec::with_capacity(group.labels.len() + 4 + job_params.len());
+    labels.push(Label::new("__address__", address));
+    // `group.labels` is a `BTreeMap`, so keys are already unique and cannot
+    // duplicate anything other than `__address__`.
+    for (name, value) in &group.labels {
+        if name != "__address__" {
+            labels.push(Label::new(name.as_str(), value.as_str()));
+        }
+    }
+    // Scrape-config defaults only where discovery did not set them.
+    if !group.labels.contains_key("job") {
+        labels.push(Label::new("job", job.job_name.as_str()));
+    }
+    if !group.labels.contains_key("__scheme__") {
+        labels.push(Label::new("__scheme__", job.scheme.as_str()));
+    }
+    if !group.labels.contains_key("__metrics_path__") {
+        labels.push(Label::new("__metrics_path__", job.metrics_path.as_str()));
+    }
+    for (param_label, first) in job_params {
+        if !group.labels.contains_key(param_label) {
+            labels.push(Label::new(param_label.as_str(), *first));
+        }
+    }
+
+    let Some(mut labels) =
+        relabel::process_with_scratch(labels, remaining_relabels, relabel_scratch)
+    else {
+        debug!(job = job.job_name, address, "target dropped by relabeling");
+        return None;
+    };
+
+    let address = get_label(&labels, "__address__").to_owned();
+    if address.is_empty() {
+        warn!(
+            job = job.job_name,
+            "target has empty __address__ after relabeling; skipped"
+        );
+        return None;
+    }
+    let scheme = get_label(&labels, "__scheme__").to_owned();
+    let mut path = get_label(&labels, "__metrics_path__").to_owned();
+    if !path.is_empty() && !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    let mut params: Vec<(String, String)> = Vec::new();
+    for label in &labels {
+        if let Some(param) = label.name.strip_prefix("__param_") {
+            params.push((param.to_owned(), label.value.to_string()));
+        }
+    }
+    add_if_absent(&mut labels, "instance", &address);
+
+    labels.retain(|label| !label.name.starts_with("__"));
+    sort_labels(&mut labels);
+
+    let (report_labels, report_name_pos) = build_report_labels(&labels, external_labels.as_ref());
+    let url = format!("{scheme}://{address}{path}");
+    let request_url = reqwest::Url::parse(&url).ok().map(|mut parsed| {
+        if !params.is_empty() {
+            parsed
+                .query_pairs_mut()
+                .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+        parsed
+    });
+
+    Some(Target {
+        url,
+        params,
+        request_url,
+        labels,
+        report_labels,
+        report_name_pos,
+        interval: job.interval(global),
+        honor_labels: job.honor_labels,
+        honor_timestamps: job.honor_timestamps,
+        sample_limit: job.sample_limit,
+        body_size_limit: job.body_size_limit.as_bytes(),
+        protobuf,
+        track_staleness,
+        metric_relabel_configs: job.metric_relabel_configs.clone(),
+        external_labels: Arc::clone(external_labels),
+    })
+}
+
+/// Benchmark helper exposing [`build_targets`] without opening internal target
+/// types.
+#[doc(hidden)]
+#[must_use]
+pub fn bench_build_targets(
+    job: &ScrapeConfig,
+    global: &GlobalConfig,
+    groups: &[TargetGroup],
+) -> usize {
+    let external: Arc<[Label]> = Arc::from([]);
+    build_targets(job, global, groups, &external, false).len()
 }
 
 fn build_report_labels(target_labels: &[Label], external_labels: &[Label]) -> (Vec<Label>, usize) {
@@ -476,9 +748,9 @@ impl BodyFormat {
 }
 
 /// A fetched scrape body and the format it is in.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ScrapeBody {
-    bytes: Vec<u8>,
+    bytes: PooledBodyBuf,
     format: BodyFormat,
 }
 
@@ -556,6 +828,7 @@ async fn scrape_loop(
     target: Arc<Target>,
     client: reqwest::Client,
     http: Arc<JobHttpConfig>,
+    body_pool: Arc<BodyBufferPool>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
@@ -607,7 +880,7 @@ async fn scrape_loop(
                 return;
             }
         }
-        let outcome = scrape_once(&target, &client, &http, &mut scratch).await;
+        let outcome = scrape_once(&target, &client, &http, &body_pool, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -1120,11 +1393,12 @@ async fn scrape_once(
     target: &Target,
     client: &reqwest::Client,
     http: &JobHttpConfig,
+    body_pool: &Arc<BodyBufferPool>,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, http, scratch.last_body_len).await;
+    let result = fetch(target, client, http, body_pool, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -1237,6 +1511,7 @@ async fn fetch(
     target: &Target,
     client: &reqwest::Client,
     http: &JobHttpConfig,
+    body_pool: &Arc<BodyBufferPool>,
     last_body_len: usize,
 ) -> anyhow::Result<ScrapeBody> {
     let mut builder = if let Some(url) = &target.request_url {
@@ -1266,7 +1541,13 @@ async fn fetch(
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     )?;
-    let bytes = read_body(&mut response, target.body_size_limit, last_body_len).await?;
+    let bytes = read_body(
+        &mut response,
+        target.body_size_limit,
+        last_body_len,
+        body_pool,
+    )
+    .await?;
     Ok(ScrapeBody { bytes, format })
 }
 
@@ -1278,15 +1559,16 @@ async fn fetch(
 /// only a running count of the decoded bytes bounds what a hostile or broken
 /// target can make the agent allocate.
 ///
-/// When `Content-Length` is absent (every gzipped/chunked response),
-/// `last_body_len` (+ 6.25% headroom) sizes the initial `Vec<u8>` to the
-/// target's steady-state body size in one allocation — avoiding 64 KiB →
-/// 128 KiB → … doubling reallocations while freeing the buffer between scrapes.
+/// Buffers are checked out from `body_pool` sized to the announced length or
+/// `last_body_len` (+ 6.25% headroom) and returned automatically on drop,
+/// eliminating steady-state allocation/page-fault churn while bounding idle
+/// RSS to active scrape concurrency rather than target count.
 async fn read_body(
     response: &mut reqwest::Response,
     limit: u64,
     last_body_len: usize,
-) -> anyhow::Result<Vec<u8>> {
+    body_pool: &Arc<BodyBufferPool>,
+) -> anyhow::Result<PooledBodyBuf> {
     let announced = response.content_length();
     if limit > 0
         && let Some(length) = announced
@@ -1304,7 +1586,7 @@ async fn read_body(
         .unwrap_or(hint)
         .min(if limit == 0 { u64::MAX } else { limit })
         .min(MAX_PREALLOCATED_BODY);
-    let mut body = Vec::with_capacity(usize::try_from(capacity).unwrap_or(usize::MAX));
+    let mut body = body_pool.checkout(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
         if limit > 0 && body.len() as u64 + chunk.len() as u64 > limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
@@ -1541,15 +1823,6 @@ fn get_label<'a>(labels: &'a [Label], name: &str) -> &'a str {
         .map_or("", |label| label.value.as_str())
 }
 
-fn set_label(labels: &mut Vec<Label>, name: &str, value: impl Into<compact_str::CompactString>) {
-    let value = value.into();
-    if let Some(existing) = labels.iter_mut().find(|label| label.name == name) {
-        existing.value = value;
-    } else {
-        labels.push(Label::new(name, value));
-    }
-}
-
 fn add_if_absent(labels: &mut Vec<Label>, name: &str, value: &str) {
     if !labels.iter().any(|label| label.name == name) {
         labels.push(Label::new(name, value));
@@ -1720,7 +1993,7 @@ mod tests {
     /// A scrape body as the tracker receives it from `fetch`.
     fn retained(body: &str) -> ScrapeBody {
         ScrapeBody {
-            bytes: body.as_bytes().to_vec(),
+            bytes: PooledBodyBuf::from_vec(body.as_bytes().to_vec()),
             format: BodyFormat::Text,
         }
     }
@@ -2048,7 +2321,7 @@ relabel_configs:
                 .expect("Vec grows as needed");
         }
         ScrapeBody {
-            bytes,
+            bytes: PooledBodyBuf::from_vec(bytes),
             format: BodyFormat::Protobuf,
         }
     }
@@ -2105,7 +2378,7 @@ relabel_configs:
         let target = test_target();
         let mut tracker = SeriesTracker::default();
         let text_body = |s: &str| ScrapeBody {
-            bytes: s.as_bytes().to_vec(),
+            bytes: PooledBodyBuf::from_vec(s.as_bytes().to_vec()),
             format: BodyFormat::Text,
         };
 
@@ -2203,5 +2476,120 @@ relabel_configs:
             .to_timeseries();
         assert_eq!(drained.len(), 1);
         assert!(tracker.last_fingerprint.is_none());
+    }
+
+    #[test]
+    fn build_targets_prefilter_matches_full_relabel_semantics() {
+        use std::collections::BTreeMap;
+
+        let global = GlobalConfig::default();
+        let external: Arc<[Label]> = Arc::from([]);
+        let relabel_configs: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r#"
+- source_labels: [__meta_kubernetes_service_label_app]
+  regex: web
+  action: keep
+- source_labels: [__meta_kubernetes_namespace, __scheme__]
+  separator: "/"
+  regex: "prod/http"
+  action: keep
+- source_labels: [__address__]
+  regex: "10\\.0\\.0\\.2:.*"
+  action: drop
+- source_labels: [__meta_kubernetes_pod_name]
+  target_label: pod
+"#,
+        )
+        .expect("valid yaml");
+
+        let job = ScrapeConfig {
+            job_name: "web-sm".to_owned(),
+            relabel_configs,
+            ..ScrapeConfig::default()
+        };
+
+        let mk_group = |addrs: &[&str], labels: &[(&str, &str)]| TargetGroup {
+            targets: addrs.iter().map(|s| (*s).to_owned()).collect(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+        };
+
+        let groups = vec![
+            // Survives all filters except 10.0.0.2:8080 dropped by __address__
+            // rule.
+            mk_group(
+                &["10.0.0.1:8080", "10.0.0.2:8080"],
+                &[
+                    ("__meta_kubernetes_service_label_app", "web"),
+                    ("__meta_kubernetes_namespace", "prod"),
+                    ("__meta_kubernetes_pod_name", "web-0"),
+                    ("empty_label", ""),
+                ],
+            ),
+            // Dropped at group-level filter #1.
+            mk_group(
+                &["10.0.0.3:8080"],
+                &[
+                    ("__meta_kubernetes_service_label_app", "db"),
+                    ("__meta_kubernetes_namespace", "prod"),
+                ],
+            ),
+            // Dropped at group-level filter #2 (__scheme__ overridden to
+            // https).
+            mk_group(
+                &["10.0.0.4:8443"],
+                &[
+                    ("__meta_kubernetes_service_label_app", "web"),
+                    ("__meta_kubernetes_namespace", "prod"),
+                    ("__scheme__", "https"),
+                ],
+            ),
+        ];
+
+        let targets = build_targets(&job, &global, &groups, &external, false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].url, "http://10.0.0.1:8080/metrics");
+        assert_eq!(get_label(&targets[0].labels, "pod"), "web-0");
+        assert_eq!(get_label(&targets[0].labels, "job"), "web-sm");
+        assert_eq!(get_label(&targets[0].labels, "instance"), "10.0.0.1:8080");
+        assert!(
+            !targets[0].labels.iter().any(|l| l.name == "empty_label"),
+            "empty-valued labels must still be stripped"
+        );
+    }
+
+    #[test]
+    fn body_buffer_pool_reuses_caps_count_and_drops_oversized() {
+        let pool = Arc::new(BodyBufferPool::default());
+
+        // Checkout + drop returns buffer to pool and subsequent checkout reuses
+        // it.
+        let ptr_first = {
+            let mut b = pool.checkout(64 * 1024);
+            b.extend_from_slice(b"hello");
+            b.buf.as_ptr()
+        };
+        assert_eq!(pool.buffers.lock().expect("lock").len(), 1);
+        let b2 = pool.checkout(32 * 1024);
+        assert_eq!(b2.len(), 0);
+        assert_eq!(b2.buf.as_ptr(), ptr_first);
+        drop(b2);
+
+        // Oversized buffer (> BODY_POOL_MAX_BUFFER_CAPACITY) is not retained.
+        let oversized = pool.checkout(BODY_POOL_MAX_BUFFER_CAPACITY + 1024);
+        drop(oversized);
+        assert_eq!(pool.buffers.lock().expect("lock").len(), 0);
+
+        // Pool count is capped at BODY_POOL_MAX_BUFFERS.
+        let held: Vec<_> = (0..BODY_POOL_MAX_BUFFERS + 5)
+            .map(|_| pool.checkout(1024))
+            .collect();
+        drop(held);
+        assert_eq!(
+            pool.buffers.lock().expect("lock").len(),
+            BODY_POOL_MAX_BUFFERS
+        );
     }
 }

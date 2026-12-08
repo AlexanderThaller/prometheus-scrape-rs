@@ -119,6 +119,27 @@ impl StringArena {
         &self.bytes[start..end]
     }
 
+    /// Linearly search the arena for `text`, returning its symbol ID if
+    /// present. Used once per batch by read-only relabel preparation when no
+    /// [`StringInterner`] is attached to the arena.
+    #[must_use]
+    pub fn find(&self, text: &str) -> Option<u32> {
+        if text.is_empty() {
+            return Some(0);
+        }
+        let needle = text.as_bytes();
+        let needle_len = u32::try_from(needle.len()).ok()?;
+        let raw = self.bytes.as_bytes();
+        for (idx, pair) in self.offsets.windows(2).enumerate().skip(1) {
+            let start = pair[0];
+            let end = pair[1];
+            if end - start == needle_len && &raw[start as usize..end as usize] == needle {
+                return u32::try_from(idx).ok();
+            }
+        }
+        None
+    }
+
     /// Append a new non-empty string unconditionally and return its symbol ID.
     /// Callers must ensure `text` is not already present (via
     /// [`StringInterner`]).
@@ -765,19 +786,26 @@ impl SeriesBatch {
             buf.reserve(slice.len().saturating_mul(160));
         }
         let mut frame = [0u8; 512];
+        let mut prev_offsets = [0u16; 32];
+        let mut prev_labels: &[LabelRef] = &[];
         let mut cached_ts = CachedTs::default();
         for entry in slice {
             let labels = self.entry_labels(entry);
-            if entry.histogram_idx != 0
-                || !try_encode_v1_float_framed(
+            if entry.histogram_idx == 0
+                && try_encode_v1_float_framed(
                     &self.arena,
                     labels,
                     &entry.sample,
                     &mut cached_ts,
                     &mut frame,
+                    prev_labels,
+                    &mut prev_offsets,
                     buf,
                 )
             {
+                prev_labels = labels;
+            } else {
+                prev_labels = &[];
                 encode_v1_series_general(
                     &self.arena,
                     labels,
@@ -877,6 +905,16 @@ impl SeriesBatch {
             return;
         }
         let total_series: usize = segments.iter().map(|(_, r)| r.len()).sum();
+        // Fast path when all segments slice the same underlying `SeriesBatch`
+        // (e.g. after filter-only `write_relabel_configs` splits one batch into
+        // surviving runs): use the single-arena zero-hash remap path.
+        if let Some((first_batch, _)) = segments.first()
+            && segments.iter().all(|(b, _)| std::ptr::eq(*b, *first_batch))
+        {
+            first_batch.encode_v2_same_batch_segments(segments, total_series, buf, scratch);
+            return;
+        }
+
         scratch.series_buf.clear();
         let est = total_series.saturating_mul(36);
         if scratch.series_buf.capacity() < est {
@@ -888,13 +926,19 @@ impl SeriesBatch {
 
         let mut frame = [0u8; 384];
         let mut cached_ts = CachedTs::default();
+        let mut prev_batch: Option<*const Self> = None;
+        let mut generation = 0u16;
         for (seg_idx, (batch, range)) in segments.iter().enumerate() {
             let slice = &batch.series[range.clone()];
             if slice.is_empty() {
                 continue;
             }
             let seg_idx_u32 = u32::try_from(seg_idx).unwrap_or(0);
-            let generation = scratch.bump_remap(batch.arena.len());
+            let batch_ptr = std::ptr::from_ref(*batch);
+            if prev_batch != Some(batch_ptr) {
+                generation = scratch.bump_remap(batch.arena.len());
+                prev_batch = Some(batch_ptr);
+            }
             for entry in slice {
                 let labels = batch.entry_labels(entry);
                 let sym_count = scratch.multi_symbols.len();
@@ -945,6 +989,56 @@ impl SeriesBatch {
         write_v2_segment_symbols(
             segments,
             &scratch.multi_symbols,
+            scratch.series_buf.len(),
+            buf,
+        );
+        buf.extend_from_slice(&scratch.series_buf);
+    }
+
+    fn encode_v2_same_batch_segments(
+        &self,
+        segments: &[(&Self, Range<usize>)],
+        total_series: usize,
+        buf: &mut Vec<u8>,
+        scratch: &mut BatchV2Scratch,
+    ) {
+        scratch.prepare(self.arena.len(), total_series);
+        scratch.symbol_ids.push(0);
+        let generation = scratch.generation;
+        let mut frame = [0u8; 384];
+        let mut cached_ts = CachedTs::default();
+        for (_, range) in segments {
+            for entry in &self.series[range.clone()] {
+                let labels = self.entry_labels(entry);
+                let sym_count = scratch.symbol_ids.len();
+                if entry.histogram_idx == 0 && labels.len() <= 32 {
+                    encode_v2_float_framed(
+                        labels,
+                        &entry.sample,
+                        sym_count,
+                        &mut cached_ts,
+                        &mut frame,
+                        &mut scratch.series_buf,
+                        |sym| {
+                            remap_sym(sym, &mut scratch.remap, generation, &mut scratch.symbol_ids)
+                        },
+                    );
+                } else {
+                    encode_v2_general_entry(
+                        labels,
+                        &entry.sample,
+                        self.entry_histogram(entry),
+                        &mut scratch.series_buf,
+                        |sym| {
+                            remap_sym(sym, &mut scratch.remap, generation, &mut scratch.symbol_ids)
+                        },
+                    );
+                }
+            }
+        }
+        write_v2_symbols(
+            &self.arena,
+            &scratch.symbol_ids,
             scratch.series_buf.len(),
             buf,
         );
@@ -1208,13 +1302,18 @@ fn remap_sym(
 }
 
 /// Fast single-pass RW1.0 encoding of a float series into a 512-byte stack
-/// frame, prepending the `TimeSeries` header backwards once all labels and the
-/// sample are written. Returns `false` if any label is empty/long or the
-/// encoded series exceeds the stack frame.
+/// frame, reusing in-place the already-encoded wire prefix of matching leading
+/// labels from `prev_labels` and prepending the `TimeSeries` header backwards
+/// once all labels and the sample are written. Returns `false` if any label is
+/// empty/long or the encoded series exceeds the stack frame.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "lengths are bounds-checked (< 0x80 / < 0x4000) before casting"
+    reason = "lengths are bounds-checked (< 0x80 / < 0x4000 / <= 480) before casting"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal hot-loop RW1.0 encoder sharing stack frame and prefix state"
 )]
 fn try_encode_v1_float_framed(
     arena: &StringArena,
@@ -1222,11 +1321,22 @@ fn try_encode_v1_float_framed(
     sample: &Sample,
     cached_ts: &mut CachedTs,
     frame: &mut [u8; 512],
+    prev_labels: &[LabelRef],
+    prev_offsets: &mut [u16; 32],
     buf: &mut Vec<u8>,
 ) -> bool {
     const HDR_OFFSET: usize = 8;
-    let mut pos = HDR_OFFSET;
-    for label in labels {
+    let max_common = prev_labels.len().min(labels.len()).min(prev_offsets.len());
+    let mut common = 0usize;
+    while common < max_common && prev_labels[common] == labels[common] {
+        common += 1;
+    }
+    let mut pos = if common > 0 {
+        prev_offsets[common - 1] as usize
+    } else {
+        HDR_OFFSET
+    };
+    for (idx, label) in labels.iter().enumerate().skip(common) {
         let name = arena.get_bytes(label.name);
         let value = arena.get_bytes(label.value);
         let nlen = name.len();
@@ -1247,6 +1357,9 @@ fn try_encode_v1_float_framed(
         pos += 2;
         frame[pos..pos + vlen].copy_from_slice(value);
         pos += vlen;
+        if idx < prev_offsets.len() {
+            prev_offsets[idx] = pos as u16;
+        }
     }
 
     let ts_bytes = cached_ts.encoded(sample.timestamp);
@@ -2063,5 +2176,92 @@ mod tests {
         let mut empty_actual = Vec::new();
         SeriesBatch::encode_v2_segments(&[], &mut empty_actual, &mut scratch);
         assert_eq!(empty_actual, empty_expected);
+    }
+
+    #[test]
+    fn encode_v1_prefix_cache_matches_owned_across_edge_cases() {
+        const T0: i64 = 1_700_000_000_000;
+        const T1: i64 = 1_700_000_005_000;
+        let make = |labels: Vec<Label>, value: f64, timestamp: i64| TimeSeries {
+            labels,
+            sample: Sample { value, timestamp },
+            identity_hash: 0,
+            histogram: None,
+        };
+        let mk = |pairs: &[(&str, &str)], value: f64, ts: i64| {
+            make(
+                pairs.iter().map(|&(k, v)| Label::new(k, v)).collect(),
+                value,
+                ts,
+            )
+        };
+        let long_val = "x".repeat(140);
+        let wide_base: Vec<Label> = (0..35)
+            .map(|i| Label::new(format!("a{i:02}"), format!("v{i:02}")))
+            .collect();
+        let mut wide_next = wide_base.clone();
+        wide_next[34] = Label::new("a34", "w34");
+        let hist = crate::model::tests::sample_histograms()
+            .into_iter()
+            .next()
+            .expect("at least one sample histogram");
+
+        let mut hist_series = mk(&[("__name__", "m"), ("code", "204")], 0.0, T1);
+        hist_series.histogram = Some(Box::new(hist));
+
+        let series = vec![
+            // Consecutive framed series sharing 3/4 labels, identical labels,
+            // then shorter.
+            mk(
+                &[("__name__", "m"), ("c", "200"), ("j", "api"), ("p", "/a")],
+                1.0,
+                T0,
+            ),
+            mk(
+                &[("__name__", "m"), ("c", "200"), ("j", "api"), ("p", "/b")],
+                0.0,
+                T0,
+            ),
+            mk(
+                &[("__name__", "m"), ("c", "200"), ("j", "api"), ("p", "/b")],
+                2.5,
+                T1,
+            ),
+            mk(&[("__name__", "m"), ("c", "200")], 3.0, T1),
+            // >32 short labels fitting in the 480-byte frame, differing at
+            // index 34.
+            make(wide_base, 4.0, T1),
+            make(wide_next, 5.0, T1),
+            // Long label fallback mid-prefix, then framed recovery.
+            mk(
+                &[("__name__", "m"), ("code", "500"), ("long", &long_val)],
+                6.0,
+                T1,
+            ),
+            mk(
+                &[("__name__", "m"), ("code", "500"), ("path", "/ok")],
+                7.0,
+                T1,
+            ),
+            // Empty label value fallback, then framed recovery.
+            mk(&[("__name__", "m"), ("empty", "")], 8.0, T1),
+            mk(&[("__name__", "m"), ("code", "204")], 9.0, T1),
+            // Native histogram fallback, then framed recovery.
+            hist_series,
+            mk(
+                &[("__name__", "m"), ("code", "204"), ("path", "/hist")],
+                10.0,
+                T1,
+            ),
+        ];
+
+        let batch = SeriesBatch::from_timeseries(&series);
+        let mut actual = Vec::new();
+        batch.encode_v1_into(0..batch.len(), &mut actual);
+
+        let mut expected = Vec::new();
+        let req = WriteRequest { timeseries: series };
+        req.encode_into(&mut expected);
+        assert_eq!(actual, expected);
     }
 }

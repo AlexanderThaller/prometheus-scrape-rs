@@ -1,6 +1,9 @@
 //! Target discovery: `static_configs` and `file_sd_configs`.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use tokio::{
@@ -27,12 +30,12 @@ pub struct TargetGroup {
 
 /// Start discovery for one scrape config.
 ///
-/// The receiver always holds the current full set of target groups: static
-/// groups first, then one slot per dynamic source (`file_sd`, one per
-/// `kubernetes_sd_configs` entry). Each source pushes complete snapshots to
-/// a merger task which publishes only on change.
+/// The receiver always holds the current full set of target groups as a shared
+/// `Arc<[TargetGroup]>`: static groups first, then one slot per dynamic source
+/// (`file_sd`, one per `kubernetes_sd_configs` entry). Each source pushes
+/// complete snapshots to a merger task which publishes only on change.
 #[must_use]
-pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Vec<TargetGroup>>, Vec<JoinHandle<()>>) {
+pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec<JoinHandle<()>>) {
     let static_groups: Vec<TargetGroup> = config
         .static_configs
         .iter()
@@ -45,14 +48,14 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Vec<TargetGroup>>, Vec<J
     let has_files = !config.file_sd_configs.is_empty();
     let kubernetes_count = config.kubernetes_sd_configs.len();
     if !has_files && kubernetes_count == 0 {
-        let (_tx, rx) = watch::channel(static_groups);
+        let (_tx, rx) = watch::channel(Arc::from(static_groups));
         return (rx, Vec::new());
     }
 
     let job = config.job_name.clone();
     let slot_count = usize::from(has_files) + kubernetes_count;
     let (update_tx, mut update_rx) =
-        tokio::sync::mpsc::channel::<(usize, Vec<TargetGroup>)>(slot_count.max(1) * 2);
+        tokio::sync::mpsc::channel::<(usize, Arc<[TargetGroup]>)>(slot_count.max(1) * 2);
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut slot = 0;
 
@@ -72,7 +75,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Vec<TargetGroup>>, Vec<J
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let groups = read_file_sd(&file_sd_configs, &job);
+                let groups: Arc<[TargetGroup]> = Arc::from(read_file_sd(&file_sd_configs, &job));
                 if update.send((file_slot, groups)).await.is_err() {
                     return;
                 }
@@ -90,17 +93,36 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Vec<TargetGroup>>, Vec<J
     }
     drop(update_tx);
 
-    let (tx, rx) = watch::channel(static_groups.clone());
+    let single_dynamic_only = static_groups.is_empty() && slot_count == 1;
+    let (tx, rx) = watch::channel(Arc::from(static_groups.clone()));
     tasks.push(tokio::spawn(async move {
-        let mut slots: Vec<Vec<TargetGroup>> = vec![Vec::new(); slot_count];
+        if single_dynamic_only {
+            // Fast path for single-source discovery (every ServiceMonitor /
+            // PodMonitor job): forward the shared `Arc<[TargetGroup]>` with
+            // zero cloning.
+            while let Some((_, groups)) = update_rx.recv().await {
+                tx.send_if_modified(|current| {
+                    if Arc::ptr_eq(current, &groups) || **current == *groups {
+                        false
+                    } else {
+                        debug!(job, groups = groups.len(), "discovered targets changed");
+                        *current = groups;
+                        true
+                    }
+                });
+            }
+            return;
+        }
+        let mut slots: Vec<Arc<[TargetGroup]>> = vec![Arc::from([]); slot_count];
         while let Some((index, groups)) = update_rx.recv().await {
             slots[index] = groups;
             let mut merged = static_groups.clone();
             for source in &slots {
                 merged.extend(source.iter().cloned());
             }
+            let merged: Arc<[TargetGroup]> = Arc::from(merged);
             tx.send_if_modified(|current| {
-                if *current == merged {
+                if **current == *merged {
                     false
                 } else {
                     debug!(job, groups = merged.len(), "discovered targets changed");
