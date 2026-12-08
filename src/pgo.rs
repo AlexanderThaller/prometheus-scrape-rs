@@ -235,6 +235,7 @@ fn process_pgo_body(
             label_start,
             label_len,
             histogram_idx,
+            has_explicit_timestamp: false,
             sample,
             identity_hash,
         };

@@ -23,15 +23,21 @@ use serde::{
 
 use crate::relabel::RelabelConfig;
 
+/// Parse and validate a Prometheus YAML configuration string (expanding
+/// `$(VAR)` environment placeholders).
+pub fn parse_yaml(raw: &str) -> anyhow::Result<Config> {
+    let raw = expand_env_vars(raw);
+    let config: Config =
+        serde_saphyr::from_str(&raw).map_err(|err| anyhow::anyhow!("parsing config: {err}"))?;
+    config.validate()?;
+    Ok(config)
+}
+
 /// Load and validate a Prometheus configuration file from `path`.
 pub fn load(path: &Path) -> anyhow::Result<Config> {
     let raw = std::fs::read_to_string(path)
         .map_err(|err| anyhow::anyhow!("reading config file {}: {err}", path.display()))?;
-    let raw = expand_env_vars(&raw);
-    let config: Config = serde_saphyr::from_str(&raw)
-        .map_err(|err| anyhow::anyhow!("parsing config file {}: {err}", path.display()))?;
-    config.validate()?;
-    Ok(config)
+    parse_yaml(&raw).map_err(|err| anyhow::anyhow!("loading config file {}: {err}", path.display()))
 }
 
 /// Expand `$(VAR)` references from the process environment.

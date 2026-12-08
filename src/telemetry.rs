@@ -241,7 +241,11 @@ impl Metrics {
             )))
             .map(|(name, mut labels, value)| {
                 labels.push(Label::new(METRIC_NAME_LABEL, name));
-                labels.extend(extra_labels.iter().cloned());
+                for extra in extra_labels {
+                    if !labels.iter().any(|existing| existing.name == extra.name) {
+                        labels.push(extra.clone());
+                    }
+                }
                 sort_labels(&mut labels);
                 TimeSeries {
                     labels,
@@ -273,13 +277,18 @@ impl ProcessStats {
         let utime: f64 = fields.get(11)?.parse().ok()?;
         let stime: f64 = fields.get(12)?.parse().ok()?;
 
-        // /proc/self/statm: second field is resident pages.
-        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-        let resident_pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        // /proc/self/status reports `VmRSS: <kib> kB`, which is page-size
+        // independent (works on 4 KiB, 16 KiB, and 64 KiB Linux kernels).
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let rss_kib: f64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|num| num.parse().ok())?;
 
         Some(Self {
             cpu_seconds: (utime + stime) / 100.0,
-            resident_bytes: resident_pages * 4096.0,
+            resident_bytes: rss_kib * 1024.0,
         })
     }
 }
@@ -304,6 +313,39 @@ mod tests {
                 .iter()
                 .any(|s| s.labels[0].value == "prometheus_scrape_rs_build_info")
         );
+    }
+
+    #[test]
+    fn series_deduplicates_version_and_metric_name_in_extra_labels() {
+        let series = METRICS.series(
+            &[
+                Label::new("version", "custom-external"),
+                Label::new("__name__", "bogus"),
+                Label::new("cluster", "eu"),
+            ],
+            1_000,
+        );
+        for ts in &series {
+            assert!(
+                ts.labels.windows(2).all(|w| w[0].name < w[1].name),
+                "duplicate or unsorted labels in {:?}",
+                ts.labels
+            );
+        }
+        let build_info = series
+            .iter()
+            .find(|s| {
+                s.labels
+                    .iter()
+                    .any(|l| l.name == "__name__" && l.value == "prometheus_scrape_rs_build_info")
+            })
+            .expect("build_info present");
+        let version = build_info
+            .labels
+            .iter()
+            .find(|l| l.name == "version")
+            .expect("version present");
+        assert_eq!(version.value, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

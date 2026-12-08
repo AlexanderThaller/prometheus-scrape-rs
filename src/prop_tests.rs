@@ -1002,4 +1002,709 @@ proptest! {
         let _ = PromDuration::parse(&s);
         let _ = PromSize::parse(&s);
     }
+
+    #[test]
+    fn prop_anchored_regex_matches_std_regex(
+        pattern in prop_oneof![
+            Just(".*".to_owned()),
+            Just("(.*)".to_owned()),
+            Just(".+".to_owned()),
+            Just("(.+)".to_owned()),
+            Just(String::new()),
+            Just("literal_abc".to_owned()),
+            Just("prefix_.*".to_owned()),
+            Just("prefix_(.*)".to_owned()),
+            Just("([^:]+):.*".to_owned()),
+            Just("([^/]+)/.*".to_owned()),
+            Just("a|b|c".to_owned()),
+            Just("(a|b|c|d|e|f|g|h|i|j|k)".to_owned()),
+            Just("a||b".to_owned()),
+            Just("^[a-z]+_[0-9]+$".to_owned()),
+            prop_vec(
+                prop::sample::select(&["a", "b", "foo", "bar", "0", "x_y", ""]),
+                1..=12,
+            )
+            .prop_map(|parts| parts.join("|")),
+        ],
+        input in prop_oneof![
+            prop::sample::select(&[
+                "",
+                "a",
+                "k",
+                "literal_abc",
+                "prefix_",
+                "prefix_123",
+                "prefix_123\n456",
+                "host:8080",
+                ":8080",
+                "host:8080\nline2",
+                "a/b/c",
+                "foo_42",
+                "日本語:9090",
+                "line1\r\nline2",
+            ])
+            .prop_map(str::to_owned),
+            any::<String>(),
+        ],
+    ) {
+        let anchored = AnchoredRegex::new(&pattern).expect("generated pattern is valid");
+        let reference = regex::Regex::new(&format!("^(?:{pattern})$")).expect("reference compiles");
+        prop_assert_eq!(
+            anchored.matches(&input),
+            reference.is_match(&input),
+            "AnchoredRegex mismatch for pattern={:?} input={:?}",
+            pattern,
+            input
+        );
+    }
+
+    #[test]
+    fn prop_protobuf_float_and_int_native_histogram_invariants(
+        is_float in prop::bool::ANY,
+        schema in prop_oneof![-4i32..=12, Just(72i32), Just(i32::MAX)],
+        bucket_limit in prop_oneof![Just(0u32), Just(2u32), Just(6u32)],
+        pos_counts in prop_vec(0u32..=20, 1..=6),
+        neg_counts in prop_vec(0u32..=20, 0..=4),
+        zero_count in 0u32..=10,
+        zero_threshold in prop_oneof![Just(0.0), Just(1e-128), Just(0.01)],
+    ) {
+        let mut h = dto::Histogram {
+            schema: Some(schema),
+            zero_threshold: Some(zero_threshold),
+            sample_sum: Some(42.5),
+            positive_span: vec![dto::BucketSpan {
+                offset: Some(-2),
+                length: Some(u32::try_from(pos_counts.len()).unwrap_or(0)),
+            }],
+            negative_span: if neg_counts.is_empty() {
+                Vec::new()
+            } else {
+                vec![dto::BucketSpan {
+                    offset: Some(0),
+                    length: Some(u32::try_from(neg_counts.len()).unwrap_or(0)),
+                }]
+            },
+            ..dto::Histogram::default()
+        };
+        let total_pos: u64 = pos_counts.iter().map(|&c| u64::from(c)).sum();
+        let total_neg: u64 = neg_counts.iter().map(|&c| u64::from(c)).sum();
+        let total = total_pos + total_neg + u64::from(zero_count);
+        if is_float {
+            #[expect(clippy::cast_precision_loss, reason = "small bounded test counts")]
+            {
+                h.sample_count_float = Some(total as f64);
+                h.zero_count_float = Some(f64::from(zero_count));
+                h.positive_count = pos_counts.iter().map(|&c| f64::from(c)).collect();
+                h.negative_count = neg_counts.iter().map(|&c| f64::from(c)).collect();
+            }
+        } else {
+            h.sample_count = Some(total);
+            h.zero_count = Some(u64::from(zero_count));
+            let mut prev = 0i64;
+            for &c in &pos_counts {
+                let c = i64::from(c);
+                h.positive_delta.push(c - prev);
+                prev = c;
+            }
+            let mut prev = 0i64;
+            for &c in &neg_counts {
+                let c = i64::from(c);
+                h.negative_delta.push(c - prev);
+                prev = c;
+            }
+        }
+
+        let fam = dto::MetricFamily {
+            name: Some("prop_native_hist".to_owned()),
+            r#type: Some(dto::MetricType::Histogram as i32),
+            metric: vec![dto::Metric {
+                histogram: Some(h),
+                ..dto::Metric::default()
+            }],
+        };
+        let mut wire = Vec::new();
+        fam.encode_length_delimited(&mut wire).expect("encode");
+        let opts = protobuf::Options {
+            honor_timestamps: true,
+            native_histograms: true,
+            classic_histograms: false,
+            bucket_limit,
+        };
+        let owned = protobuf::parse(&wire, 1_000, opts);
+        let batch = protobuf::parse_batch(&wire, 1_000, opts);
+        match (owned, batch) {
+            (Ok(left), Ok(right)) => {
+                assert_series_eq(&left, &right.to_timeseries())?;
+                let hist = left[0].histogram.as_ref().expect("native histogram");
+                prop_assert!(hist.schema <= 8 && hist.schema >= -4);
+                prop_assert_eq!(matches!(hist.count, HistogramCount::Float(_)), is_float);
+                if bucket_limit > 0 {
+                    let count = hist.positive_deltas.len()
+                        + hist.positive_counts.len()
+                        + hist.negative_deltas.len()
+                        + hist.negative_counts.len();
+                    prop_assert!(count <= bucket_limit as usize);
+                }
+                // Total bucket count must be conserved across any resolution reduction.
+                if is_float {
+                    let got_pos: f64 = hist.positive_counts.iter().sum();
+                    let got_neg: f64 = hist.negative_counts.iter().sum();
+                    #[expect(clippy::cast_precision_loss, reason = "small integer sum")]
+                    {
+                        prop_assert!((got_pos - total_pos as f64).abs() < 1e-6);
+                        prop_assert!((got_neg - total_neg as f64).abs() < 1e-6);
+                    }
+                } else {
+                    let got_pos = sum_deltas(&hist.positive_deltas);
+                    let got_neg = sum_deltas(&hist.negative_deltas);
+                    prop_assert_eq!(got_pos, total_pos);
+                    prop_assert_eq!(got_neg, total_neg);
+                }
+            }
+            (Err(_), Err(_)) => {}
+            (o, b) => prop_assert!(false, "divergence: owned={} batch={}", o.is_ok(), b.is_ok()),
+        }
+    }
+
+    #[test]
+    fn prop_rw1_rw2_wire_decode_roundtrip(series in prop_vec(arb_timeseries(), 1..=10)) {
+        let batch = SeriesBatch::from_timeseries(&series);
+
+        // RW1.0 encode -> decode via prost DTO -> compare every series.
+        let mut v1_wire = Vec::new();
+        batch.encode_v1_into(0..batch.len(), &mut v1_wire);
+        let decoded_v1 = wire_dto::Rw1WriteRequest::decode(v1_wire.as_slice())
+            .expect("valid RW1.0 protobuf wire");
+        prop_assert_eq!(decoded_v1.timeseries.len(), series.len());
+        for (orig, dec) in series.iter().zip(&decoded_v1.timeseries) {
+            let dec_labels: Vec<Label> = dec
+                .labels
+                .iter()
+                .map(|l| Label::new(l.name.as_str(), l.value.as_str()))
+                .collect();
+            prop_assert_eq!(&dec_labels, &orig.labels);
+            if orig.histogram.is_none() {
+                prop_assert_eq!(dec.samples.len(), 1);
+                prop_assert_eq!(dec.samples[0].timestamp, orig.sample.timestamp);
+                // Proto3 omits both +0.0 and -0.0, decoding as 0.0.
+                let expected_val = if orig.sample.value == 0.0 {
+                    0.0
+                } else {
+                    orig.sample.value
+                };
+                prop_assert!(f64_eq_nan(dec.samples[0].value, expected_val));
+            } else {
+                prop_assert_eq!(dec.histograms.len(), 1);
+                prop_assert_eq!(dec.histograms[0].timestamp, orig.sample.timestamp);
+            }
+        }
+
+        // RW2.0 encode -> decode via prost DTO -> resolve symbol refs -> compare.
+        let mut v2_wire = Vec::new();
+        let mut scratch = BatchV2Scratch::default();
+        batch.encode_v2_into(0..batch.len(), &mut v2_wire, &mut scratch);
+        let decoded_v2 = wire_dto::Rw2Request::decode(v2_wire.as_slice())
+            .expect("valid RW2.0 protobuf wire");
+        prop_assert!(!decoded_v2.symbols.is_empty());
+        prop_assert_eq!(decoded_v2.symbols[0].as_str(), "");
+        prop_assert_eq!(decoded_v2.timeseries.len(), series.len());
+        for (orig, dec) in series.iter().zip(&decoded_v2.timeseries) {
+            prop_assert_eq!(dec.labels_refs.len(), orig.labels.len() * 2);
+            let mut dec_labels = Vec::with_capacity(orig.labels.len());
+            for &[k_idx, v_idx] in dec.labels_refs.as_chunks::<2>().0 {
+                let k = &decoded_v2.symbols[k_idx as usize];
+                let v = &decoded_v2.symbols[v_idx as usize];
+                dec_labels.push(Label::new(k.as_str(), v.as_str()));
+            }
+            prop_assert_eq!(&dec_labels, &orig.labels);
+            if orig.histogram.is_none() {
+                prop_assert_eq!(dec.samples.len(), 1);
+                prop_assert_eq!(dec.samples[0].timestamp, orig.sample.timestamp);
+                let expected_val = if orig.sample.value == 0.0 {
+                    0.0
+                } else {
+                    orig.sample.value
+                };
+                prop_assert!(f64_eq_nan(dec.samples[0].value, expected_val));
+            } else {
+                prop_assert_eq!(dec.histograms.len(), 1);
+                prop_assert_eq!(dec.histograms[0].timestamp, orig.sample.timestamp);
+            }
+        }
+    }
+
+    #[test]
+    fn prop_finalize_batch_invariants_and_reference_parity(
+        lines in prop_vec(arb_text_line(), 1..=8),
+        target_pairs in prop_vec(
+            (
+                prop::sample::select(&["job", "instance", "env", "pod"]),
+                prop::sample::select(&["svc", "10.0.0.1:8080", "prod", "pod-0"]),
+            ),
+            1..=3,
+        ),
+        ext_pairs in prop_vec(
+            (
+                prop::sample::select(&["cluster", "region", "job", "exported_job", "exported_env"]),
+                prop::sample::select(&["eu", "us", "ext-val"]),
+            ),
+            0..=3,
+        ),
+        honor_labels in prop::bool::ANY,
+        relabels in prop_vec(arb_relabel_rule(false), 0..=3),
+    ) {
+        let body = lines.concat();
+        let target_labels = dedup_pairs(target_pairs);
+        let external_labels = dedup_pairs(ext_pairs);
+
+        let actual = crate::scrape::finalize_for_test(
+            &body,
+            target_labels.clone(),
+            external_labels.clone(),
+            honor_labels,
+            relabels.clone(),
+        );
+        let expected = reference_finalize(
+            &body,
+            &target_labels,
+            &external_labels,
+            honor_labels,
+            &relabels,
+        );
+
+        prop_assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(&expected) {
+            // Strictly sorted with zero duplicate label names and zero empty values.
+            prop_assert!(a.labels.windows(2).all(|w| w[0].name < w[1].name));
+            prop_assert!(a.labels.iter().all(|l| !l.value.is_empty()));
+            prop_assert_eq!(&a.labels, &e.labels);
+            prop_assert_eq!(a.sample.timestamp, e.sample.timestamp);
+            prop_assert!(f64_eq_nan(a.sample.value, e.sample.value));
+        }
+    }
+
+    #[test]
+    fn prop_series_tracker_staleness_invariants(
+        scrapes in prop_vec(
+            prop_vec(
+                (
+                    prop::sample::select(&["m1", "m2", "m3", "m4"]),
+                    prop::sample::select(&["1", "2"]),
+                    prop::sample::select(&["x", "y"]),
+                    prop::bool::ANY, // reorder labels
+                    prop::bool::ANY, // explicit ts (including == start_ms)
+                ),
+                0..=5,
+            ),
+            2..=4,
+        ),
+        drop_tmp in prop::bool::ANY,
+    ) {
+        let mut bodies: Vec<(String, i64)> = Vec::with_capacity(scrapes.len());
+        for (step, specs) in scrapes.into_iter().enumerate() {
+            let start_ms = 1_000 * i64::try_from(step + 1).unwrap_or(1);
+            let mut body = String::new();
+            for (idx, (m, a, tmp, reorder, explicit)) in specs.into_iter().enumerate() {
+                if reorder {
+                    let _ = write!(body, "{m}{{tmp=\"{tmp}\",a=\"{a}\"}} {}", idx + 1);
+                } else {
+                    let _ = write!(body, "{m}{{a=\"{a}\",tmp=\"{tmp}\"}} {}", idx + 1);
+                }
+                if explicit {
+                    // Deliberately stamp `start_ms` itself to test `has_explicit_timestamp`.
+                    let _ = write!(body, " {start_ms}");
+                }
+                body.push('\n');
+            }
+            bodies.push((body, start_ms));
+        }
+        let relabels = if drop_tmp {
+            vec![RelabelConfig {
+                action: Action::LabelDrop,
+                regex: AnchoredRegex::new("tmp").expect("valid"),
+                ..Default::default()
+            }]
+        } else {
+            Vec::new()
+        };
+        let borrowed: Vec<(&str, i64)> = bodies.iter().map(|(s, ts)| (s.as_str(), *ts)).collect();
+        let steps = crate::scrape::run_staleness_sequence_for_test(&borrowed, relabels);
+
+        for (step_idx, (live, markers, _added)) in steps.iter().enumerate() {
+            // Invariant 1: every marker must carry StaleNaN and never collide
+            // with any live series emitted in the same scrape.
+            for marker in markers {
+                prop_assert!(crate::model::is_stale_nan(marker.sample.value));
+                prop_assert!(
+                    !live.iter().any(|l| l.labels == marker.labels),
+                    "false StaleNaN for live series at step {}: {:?}",
+                    step_idx,
+                    marker.labels
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prop_sd_k8s_targets_determinism_and_invariants(
+        pod_specs in prop_vec(
+            (
+                prop::sample::select(&["10.0.0.1", "10.0.0.2", "fd00::1", "fd00::2"]),
+                prop::sample::select(&["node-a", "node-b"]),
+                8080i32..=8083i32,
+                prop::bool::ANY, // extra uncovered port
+            ),
+            1..=5,
+        ),
+        attach_node in prop::bool::ANY,
+    ) {
+        let (pods, services, slices, nodes) = build_k8s_fixtures(&pod_specs);
+        let svc_map: HashMap<(&str, &str), &Arc<k8s_openapi::api::core::v1::Service>> = services
+            .iter()
+            .filter_map(|s| Some(((s.metadata.namespace.as_deref()?, s.metadata.name.as_deref()?), s)))
+            .collect();
+        let pod_map: HashMap<(&str, &str), &Arc<k8s_openapi::api::core::v1::Pod>> = pods
+            .iter()
+            .filter_map(|p| Some(((p.metadata.namespace.as_deref()?, p.metadata.name.as_deref()?), p)))
+            .collect();
+        let node_map: HashMap<&str, &Arc<k8s_openapi::api::core::v1::Node>> = nodes
+            .iter()
+            .filter_map(|n| Some((n.metadata.name.as_deref()?, n)))
+            .collect();
+        let nodes_opt = attach_node.then_some(&node_map);
+
+        let rev_pods: Vec<_> = pods.iter().rev().cloned().collect();
+        let rev_slices: Vec<_> = slices
+            .iter()
+            .rev()
+            .map(|slice| {
+                let mut cloned = (**slice).clone();
+                if let Some(endpoints) = &mut cloned.endpoints {
+                    endpoints.reverse();
+                }
+                Arc::new(cloned)
+            })
+            .collect();
+
+        let pods_fwd = crate::sd_k8s::targets::pod_target_groups(&pods, nodes_opt);
+        let pods_rev = crate::sd_k8s::targets::pod_target_groups(&rev_pods, nodes_opt);
+        prop_assert_eq!(&pods_fwd, &pods_rev);
+
+        let es_fwd = crate::sd_k8s::targets::endpointslice_target_groups(
+            &slices, &svc_map, &pod_map, nodes_opt,
+        );
+        let es_rev = crate::sd_k8s::targets::endpointslice_target_groups(
+            &rev_slices, &svc_map, &pod_map, nodes_opt,
+        );
+        prop_assert_eq!(&es_fwd, &es_rev);
+
+        for group in pods_fwd.iter().chain(&es_fwd) {
+            for name in group.labels.keys() {
+                prop_assert!(parser::is_valid_name(name, false), "invalid k8s label {name:?}");
+            }
+            if attach_node {
+                prop_assert!(group.labels.contains_key("__meta_kubernetes_node_name"));
+            }
+            if group.labels.contains_key("__meta_kubernetes_pod_container_name") {
+                prop_assert!(group.labels.contains_key("__meta_kubernetes_pod_container_id"));
+            }
+        }
+    }
+}
+
+fn sum_deltas(deltas: &[i64]) -> u64 {
+    let mut acc = 0i64;
+    let mut total = 0u64;
+    for &d in deltas {
+        acc += d;
+        total += u64::try_from(acc).unwrap_or(0);
+    }
+    total
+}
+
+fn dedup_pairs(pairs: Vec<(&str, &str)>) -> Vec<Label> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for (k, v) in pairs {
+        if !seen.contains(&k) {
+            seen.push(k);
+            out.push(Label::new(k, v));
+        }
+    }
+    out
+}
+
+fn reference_finalize(
+    body: &str,
+    target_labels: &[Label],
+    external_labels: &[Label],
+    honor_labels: bool,
+    relabels: &[RelabelConfig],
+) -> Vec<TimeSeries> {
+    let parsed = parser::parse(body, 1_700_000_000_000, true).expect("parse");
+    let mut out = Vec::new();
+    for mut ts in parsed {
+        // Merge target labels.
+        for t in target_labels {
+            if let Some(pos) = ts.labels.iter().position(|l| l.name == t.name) {
+                if !honor_labels {
+                    let old_val = std::mem::replace(&mut ts.labels[pos].value, t.value.clone());
+                    let exported = format!("exported_{}", t.name);
+                    if !ts.labels.iter().any(|l| l.name == exported.as_str()) {
+                        ts.labels.push(Label::new(exported, old_val));
+                    }
+                }
+            } else {
+                ts.labels.push(t.clone());
+            }
+        }
+        // Relabel + empty strip.
+        let Some(mut labels) = relabel::process(ts.labels, relabels) else {
+            continue;
+        };
+        // External labels (only where absent).
+        for ext in external_labels {
+            if !labels.iter().any(|l| l.name == ext.name) {
+                labels.push(ext.clone());
+            }
+        }
+        labels.sort_by(|a, b| a.name.cmp(&b.name));
+        ts.labels = labels;
+        out.push(ts);
+    }
+    out
+}
+
+fn build_k8s_pod_and_endpoint(
+    i: usize,
+    ip: &str,
+    node_name: &str,
+    port: i32,
+    extra_port: bool,
+) -> (
+    Arc<k8s_openapi::api::core::v1::Pod>,
+    k8s_openapi::api::discovery::v1::Endpoint,
+) {
+    use k8s_openapi::{
+        api::{
+            core::v1::{
+                Container,
+                ContainerPort,
+                ContainerStatus,
+                ObjectReference,
+                Pod,
+                PodSpec,
+                PodStatus,
+            },
+            discovery::v1::Endpoint,
+        },
+        apimachinery::pkg::apis::meta::v1::ObjectMeta,
+    };
+
+    let pod_name = format!("pod-{i}");
+    let mut ports = vec![ContainerPort {
+        container_port: port,
+        name: Some("http".to_owned()),
+        protocol: Some("TCP".to_owned()),
+        ..Default::default()
+    }];
+    if extra_port {
+        ports.push(ContainerPort {
+            container_port: 9099,
+            name: Some("metrics".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            ..Default::default()
+        });
+    }
+    let pod = Arc::new(Pod {
+        metadata: ObjectMeta {
+            name: Some(pod_name.clone()),
+            namespace: Some("default".to_owned()),
+            labels: Some(BTreeMap::from([(
+                "app.k8s/name".to_owned(),
+                "demo".to_owned(),
+            )])),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            node_name: Some(node_name.to_owned()),
+            containers: vec![Container {
+                name: "app".to_owned(),
+                image: Some("demo:v1".to_owned()),
+                ports: Some(ports),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        status: Some(PodStatus {
+            pod_ip: Some(ip.to_owned()),
+            container_statuses: Some(vec![ContainerStatus {
+                name: "app".to_owned(),
+                container_id: Some(format!("containerd://id-{i}")),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
+    });
+    let endpoint = Endpoint {
+        addresses: vec![ip.to_owned()],
+        node_name: Some(node_name.to_owned()),
+        target_ref: Some(ObjectReference {
+            kind: Some("Pod".to_owned()),
+            namespace: Some("default".to_owned()),
+            name: Some(pod_name),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    (pod, endpoint)
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "test fixture tuple of K8s objects for property test"
+)]
+fn build_k8s_fixtures(
+    pod_specs: &[(&str, &str, i32, bool)],
+) -> (
+    Vec<Arc<k8s_openapi::api::core::v1::Pod>>,
+    Vec<Arc<k8s_openapi::api::core::v1::Service>>,
+    Vec<Arc<k8s_openapi::api::discovery::v1::EndpointSlice>>,
+    Vec<Arc<k8s_openapi::api::core::v1::Node>>,
+) {
+    use k8s_openapi::{
+        api::{
+            core::v1::{
+                Node,
+                Service,
+            },
+            discovery::v1::{
+                EndpointPort,
+                EndpointSlice,
+            },
+        },
+        apimachinery::pkg::apis::meta::v1::ObjectMeta,
+    };
+
+    let (pods, mut endpoints): (Vec<_>, Vec<_>) = pod_specs
+        .iter()
+        .enumerate()
+        .map(|(i, &(ip, node, port, extra))| build_k8s_pod_and_endpoint(i, ip, node, port, extra))
+        .unzip();
+    let services = vec![Arc::new(Service {
+        metadata: ObjectMeta {
+            name: Some("svc".to_owned()),
+            namespace: Some("default".to_owned()),
+            ..Default::default()
+        },
+        ..Default::default()
+    })];
+    let make_slice = |name: &str, eps| {
+        Arc::new(EndpointSlice {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                namespace: Some("default".to_owned()),
+                labels: Some(BTreeMap::from([(
+                    "kubernetes.io/service-name".to_owned(),
+                    "svc".to_owned(),
+                )])),
+                ..Default::default()
+            },
+            address_type: "IPv4".to_owned(),
+            endpoints: Some(eps),
+            ports: Some(vec![EndpointPort {
+                name: Some("http".to_owned()),
+                port: Some(8080),
+                protocol: Some("TCP".to_owned()),
+                ..Default::default()
+            }]),
+        })
+    };
+    let tail = endpoints.split_off(endpoints.len() / 2);
+    let slices = if endpoints.is_empty() {
+        vec![make_slice("svc-slice-0", tail)]
+    } else {
+        vec![
+            make_slice("svc-slice-0", endpoints),
+            make_slice("svc-slice-1", tail),
+        ]
+    };
+    let nodes = ["node-a", "node-b"]
+        .into_iter()
+        .map(|name| {
+            Arc::new(Node {
+                metadata: ObjectMeta {
+                    name: Some(name.to_owned()),
+                    labels: Some(BTreeMap::from([(
+                        "topology.k8s/zone".to_owned(),
+                        "z1".to_owned(),
+                    )])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        })
+        .collect();
+    (pods, services, slices, nodes)
+}
+
+/// Minimal `prost` DTOs for independent wire-level round-trip decoding of
+/// RW1.0 (`prometheus.WriteRequest`) and RW2.0
+/// (`io.prometheus.write.v2.Request`).
+mod wire_dto {
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Rw1WriteRequest {
+        #[prost(message, repeated, tag = "1")]
+        pub timeseries: Vec<Rw1TimeSeries>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Rw1TimeSeries {
+        #[prost(message, repeated, tag = "1")]
+        pub labels: Vec<Rw1Label>,
+        #[prost(message, repeated, tag = "2")]
+        pub samples: Vec<RwSample>,
+        #[prost(message, repeated, tag = "4")]
+        pub histograms: Vec<RwHistogram>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Rw1Label {
+        #[prost(string, tag = "1")]
+        pub name: String,
+        #[prost(string, tag = "2")]
+        pub value: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct RwSample {
+        #[prost(double, tag = "1")]
+        pub value: f64,
+        #[prost(int64, tag = "2")]
+        pub timestamp: i64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct RwHistogram {
+        #[prost(int64, tag = "15")]
+        pub timestamp: i64,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Rw2Request {
+        #[prost(string, repeated, tag = "4")]
+        pub symbols: Vec<String>,
+        #[prost(message, repeated, tag = "5")]
+        pub timeseries: Vec<Rw2TimeSeries>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Rw2TimeSeries {
+        #[prost(uint32, repeated, tag = "1")]
+        pub labels_refs: Vec<u32>,
+        #[prost(message, repeated, tag = "2")]
+        pub samples: Vec<RwSample>,
+        #[prost(message, repeated, tag = "3")]
+        pub histograms: Vec<RwHistogram>,
+    }
 }

@@ -18,6 +18,7 @@ use std::{
         Arc,
         atomic::{
             AtomicBool,
+            AtomicUsize,
             Ordering,
         },
     },
@@ -35,6 +36,7 @@ use tokio::{
         TcpStream,
     },
     sync::{
+        Notify,
         mpsc,
         oneshot,
     },
@@ -46,10 +48,39 @@ use tracing::{
     warn,
 };
 
-/// Shared readiness flag; flipped by the main loop.
+/// Shared readiness flag and active-connection tracker for graceful shutdown.
 #[derive(Debug, Default)]
 pub struct WebState {
     pub ready: AtomicBool,
+    active_connections: AtomicUsize,
+    drained: Notify,
+}
+
+impl WebState {
+    /// Wait up to `timeout` for all currently active HTTP responses (such as
+    /// `POST /-/quit`) to finish writing and shutting down their sockets.
+    pub async fn wait_idle(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            while self.active_connections.load(Ordering::Acquire) > 0 {
+                let notified = self.drained.notified();
+                if self.active_connections.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+struct ActiveConnGuard<'a>(&'a WebState);
+
+impl Drop for ActiveConnGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.active_connections.fetch_sub(1, Ordering::Release) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +122,9 @@ pub async fn serve(
             };
             let state = Arc::clone(&state);
             let lifecycle = lifecycle.clone();
+            state.active_connections.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
+                let _guard = ActiveConnGuard(&state);
                 let served = tokio::time::timeout(
                     Duration::from_secs(5),
                     handle_connection(stream, &state, lifecycle.as_ref()),
