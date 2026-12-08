@@ -25,3 +25,12 @@ nothing about our validation.
 To update, copy the files again from a newer upstream commit, bump the commit
 above, and keep the edits out: if a fixture does not fit, leave it out rather
 than changing it.
+
+## Relabeling table (`tests/upstream_relabel.rs`)
+
+Not a file here but covered by the same license: the 34 cases of upstream's
+`TestRelabel` (`model/relabel/relabel_test.go`, same commit), translated
+mechanically into Rust with each rule written as `relabel_configs` YAML. Every
+case records its upstream line number and runs through both `relabel::process`
+and `BatchRelabeler`. Cases this agent deliberately does not follow (UTF-8
+label names) are listed in that file with the reason.
