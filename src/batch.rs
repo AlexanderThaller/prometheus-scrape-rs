@@ -278,7 +278,10 @@ impl StringInterner {
 
     #[cold]
     fn grow(&mut self, arena: &StringArena) {
-        let new_cap = (self.slots.len() * 2).max(Self::INITIAL_CAPACITY);
+        let min_for_arena = arena.len().saturating_mul(2).next_power_of_two();
+        let new_cap = (self.slots.len() * 2)
+            .max(min_for_arena)
+            .max(Self::INITIAL_CAPACITY);
         self.slots = vec![InternSlot::default(); new_cap];
         self.generation = 1;
         let mask = new_cap - 1;

@@ -374,8 +374,12 @@ impl Endpoint {
             write_relabel_configs: config.write_relabel_configs.clone(),
             capacity: config.queue_config.capacity,
             max_in_flight: config.queue_config.max_shards.max(1),
-            max_samples_per_send: config.queue_config.max_samples_per_send,
-            batch_send_deadline: config.queue_config.batch_send_deadline.as_duration(),
+            max_samples_per_send: config.queue_config.max_samples_per_send.max(1),
+            batch_send_deadline: config
+                .queue_config
+                .batch_send_deadline
+                .as_duration()
+                .max(Duration::from_millis(1)),
         })
     }
 
@@ -450,7 +454,7 @@ impl Endpoint {
         let mut deadline_due = false;
 
         loop {
-            let accept_more = pending.is_empty() || pending.len() < self.capacity;
+            let accept_more = pending.is_empty() || pending.len() < self.capacity || rx.is_closed();
             let arm_deadline = !pending.is_empty() && !deadline_due;
             tokio::select! {
                 biased;
@@ -520,29 +524,49 @@ impl Endpoint {
         state: &mut SenderScratch,
         in_flight: &mut JoinSet<()>,
     ) {
-        while !pending.is_empty() {
-            let mut deadline_due = true;
-            let dispatched =
-                self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due);
-            if !pending.is_empty()
-                && !dispatched
-                && let Some(Err(err)) = in_flight.join_next().await
-            {
-                error!(
-                    endpoint = self.sender.name,
-                    %err,
-                    "remote-write delivery task panicked"
-                );
+        /// Maximum time shutdown/reload waits for stuck retries before aborting
+        /// remaining in-flight deliveries so unreachable endpoints cannot
+        /// deadlock shutdown or config reload.
+        const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+            while !pending.is_empty() {
+                let mut deadline_due = true;
+                let dispatched =
+                    self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due);
+                if !pending.is_empty()
+                    && !dispatched
+                    && let Some(Err(err)) = in_flight.join_next().await
+                {
+                    error!(
+                        endpoint = self.sender.name,
+                        %err,
+                        "remote-write delivery task panicked"
+                    );
+                }
             }
-        }
-        while let Some(joined) = in_flight.join_next().await {
-            if let Err(err) = joined {
-                error!(
-                    endpoint = self.sender.name,
-                    %err,
-                    "remote-write delivery task panicked"
-                );
+            while let Some(joined) = in_flight.join_next().await {
+                if let Err(err) = joined {
+                    error!(
+                        endpoint = self.sender.name,
+                        %err,
+                        "remote-write delivery task panicked"
+                    );
+                }
             }
+        })
+        .await;
+
+        if drained.is_err() {
+            warn!(
+                endpoint = self.sender.name,
+                pending_series = pending.len(),
+                in_flight = in_flight.len(),
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "remote-write shutdown drain timed out; aborting remaining deliveries"
+            );
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
         }
     }
 
@@ -584,11 +608,13 @@ impl Endpoint {
             // Zero-copy fast path for keep/drop/keepequal/dropequal rules:
             // evaluate directly on each segment's arena and encode surviving
             // contiguous runs without re-interning strings, copying labels,
-            // cloning histograms, or re-sorting.
+            // cloning histograms, or re-sorting. Falls back to the general path
+            // only if a surviving series contains an empty-valued label that
+            // relabeling must strip.
             let mut filtered: Vec<(&SeriesBatch, Range<usize>)> = Vec::with_capacity(taken.len());
             let mut series_count = 0usize;
             let mut histogram_count = 0u64;
-            filter_taken_segments(
+            let clean = filter_taken_segments(
                 taken,
                 &self.write_relabel_configs,
                 &mut state.relabel,
@@ -596,34 +622,17 @@ impl Endpoint {
                 &mut series_count,
                 &mut histogram_count,
             );
-            if series_count == 0 {
-                return None;
+            if clean {
+                if series_count == 0 {
+                    return None;
+                }
+                self.encode_segments_proto(&filtered, state);
+                (series_count, histogram_count)
+            } else {
+                self.encode_general_relabel(taken, state)?
             }
-            self.encode_segments_proto(&filtered, state);
-            (series_count, histogram_count)
         } else {
-            relabel_taken_segments(taken, &self.write_relabel_configs, state);
-            let series_count = state.relabel_out.len();
-            if series_count == 0 {
-                return None;
-            }
-            let histogram_count = state.relabel_out.histogram_count(0..series_count);
-            state.proto_buf.clear();
-            match self.sender.protocol {
-                ProtobufMessage::WriteRequestV1 => {
-                    state
-                        .relabel_out
-                        .encode_v1_into(0..series_count, &mut state.proto_buf);
-                }
-                ProtobufMessage::WriteRequestV2 => {
-                    state.relabel_out.encode_v2_into(
-                        0..series_count,
-                        &mut state.proto_buf,
-                        &mut state.v2,
-                    );
-                }
-            }
-            (series_count, histogram_count)
+            self.encode_general_relabel(taken, state)?
         };
 
         let written = Written {
@@ -637,6 +646,9 @@ impl Endpoint {
         ) {
             Ok(compressed) => bytes::Bytes::copy_from_slice(compressed),
             Err(err) => {
+                crate::telemetry::METRICS
+                    .remote_write_failed_batches_total
+                    .inc();
                 error!(
                     endpoint = self.sender.name,
                     %err,
@@ -650,6 +662,34 @@ impl Endpoint {
             written,
             series_count,
         })
+    }
+    fn encode_general_relabel(
+        &self,
+        taken: &[(Arc<SeriesBatch>, Range<usize>)],
+        state: &mut SenderScratch,
+    ) -> Option<(usize, u64)> {
+        relabel_taken_segments(taken, &self.write_relabel_configs, state);
+        let series_count = state.relabel_out.len();
+        if series_count == 0 {
+            return None;
+        }
+        let histogram_count = state.relabel_out.histogram_count(0..series_count);
+        state.proto_buf.clear();
+        match self.sender.protocol {
+            ProtobufMessage::WriteRequestV1 => {
+                state
+                    .relabel_out
+                    .encode_v1_into(0..series_count, &mut state.proto_buf);
+            }
+            ProtobufMessage::WriteRequestV2 => {
+                state.relabel_out.encode_v2_into(
+                    0..series_count,
+                    &mut state.proto_buf,
+                    &mut state.v2,
+                );
+            }
+        }
+        Some((series_count, histogram_count))
     }
 }
 
@@ -689,18 +729,23 @@ impl HttpSender {
                     );
                     return;
                 }
-                Err(SendError::Recoverable(message)) => {
+                Err(SendError::Recoverable {
+                    message,
+                    retry_after,
+                }) => {
                     retrying_guard.mark_retrying();
                     crate::telemetry::METRICS.remote_write_retries_total.inc();
+                    let delay =
+                        retry_after.map_or(backoff, |ra| ra.max(backoff).min(self.max_backoff));
                     warn!(
                         endpoint = self.name,
                         attempt,
-                        backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                        backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         error = message,
                         "remote-write failed; retrying"
                     );
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(self.max_backoff);
+                    tokio::time::sleep(delay).await;
+                    backoff = backoff.saturating_mul(2).min(self.max_backoff);
                 }
             }
         }
@@ -713,7 +758,10 @@ impl HttpSender {
             .body(body)
             .send()
             .await
-            .map_err(|err| SendError::Recoverable(err.to_string()))?;
+            .map_err(|err| SendError::Recoverable {
+                message: err.to_string(),
+                retry_after: None,
+            })?;
         let status = response.status();
         if status.is_success() {
             // Remote-write 2.0 receivers report what they actually wrote;
@@ -746,10 +794,19 @@ impl HttpSender {
             }
             return Ok(());
         }
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         let detail = response.text().await.unwrap_or_default();
         let message = format!("HTTP {status}: {}", detail.trim());
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            Err(SendError::Recoverable(message))
+            Err(SendError::Recoverable {
+                message,
+                retry_after,
+            })
         } else {
             Err(SendError::Unrecoverable(message))
         }
@@ -818,6 +875,9 @@ impl Default for SenderScratch {
 /// Zero-copy filter for filter-only `write_relabel_configs` (`Keep`, `Drop`,
 /// `KeepEqual`, `DropEqual`): evaluates rules directly against each segment's
 /// `SeriesBatch` and coalesces surviving series into contiguous ranges.
+///
+/// Returns `false` if any surviving series contains an empty-valued label
+/// (`label.value == 0`) that must be stripped by the general relabel path.
 fn filter_taken_segments<'a>(
     taken: &'a [(Arc<SeriesBatch>, Range<usize>)],
     configs: &[RelabelConfig],
@@ -825,7 +885,7 @@ fn filter_taken_segments<'a>(
     out: &mut Vec<(&'a SeriesBatch, Range<usize>)>,
     series_count: &mut usize,
     histogram_count: &mut u64,
-) {
+) -> bool {
     out.clear();
     *series_count = 0;
     *histogram_count = 0;
@@ -840,7 +900,11 @@ fn filter_taken_segments<'a>(
         let mut run_start: Option<usize> = None;
         for idx in range.clone() {
             let entry = &batch.series[idx];
-            if relabeler.keep_readonly(batch.entry_labels(entry), &batch.arena, configs) {
+            let labels = batch.entry_labels(entry);
+            if relabeler.keep_readonly(labels, &batch.arena, configs) {
+                if labels.iter().any(|l| l.value == 0) {
+                    return false;
+                }
                 *series_count += 1;
                 if entry.histogram_idx != 0 {
                     *histogram_count += 1;
@@ -856,6 +920,7 @@ fn filter_taken_segments<'a>(
             out.push((batch.as_ref(), start..range.end));
         }
     }
+    true
 }
 
 fn relabel_taken_segments(
@@ -958,27 +1023,31 @@ pub fn bench_write_relabel_v2(
         let mut filtered = Vec::with_capacity(taken.len());
         let mut series_count = 0usize;
         let mut histogram_count = 0u64;
-        filter_taken_segments(
+        if filter_taken_segments(
             taken,
             configs,
             &mut state.relabel,
             &mut filtered,
             &mut series_count,
             &mut histogram_count,
-        );
-        SeriesBatch::encode_v2_segments(&filtered, &mut state.proto_buf, &mut state.v2);
-    } else {
-        relabel_taken_segments(taken, configs, state);
-        let count = state.relabel_out.len();
-        state
-            .relabel_out
-            .encode_v2_into(0..count, &mut state.proto_buf, &mut state.v2);
+        ) {
+            SeriesBatch::encode_v2_segments(&filtered, &mut state.proto_buf, &mut state.v2);
+            return state.proto_buf.len();
+        }
     }
+    relabel_taken_segments(taken, configs, state);
+    let count = state.relabel_out.len();
+    state
+        .relabel_out
+        .encode_v2_into(0..count, &mut state.proto_buf, &mut state.v2);
     state.proto_buf.len()
 }
 
 enum SendError {
-    Recoverable(String),
+    Recoverable {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Unrecoverable(String),
 }
 

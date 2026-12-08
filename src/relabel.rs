@@ -1480,14 +1480,22 @@ fn apply_batch_labelmap(
                     scratch.target.clear();
                     scratch.target.push_str(repl_prefix);
                     scratch.target.push_str(rest);
-                    interner.intern(arena, &scratch.target)
+                    if is_valid_label_name(&scratch.target) {
+                        interner.intern(arena, &scratch.target)
+                    } else {
+                        SYM_CACHE_NOMATCH
+                    }
                 } else {
                     SYM_CACHE_NOMATCH
                 }
             } else if let Some(caps) = config.regex.regex.captures(arena.get(label.name)) {
                 scratch.target.clear();
                 caps.expand(&config.replacement, &mut scratch.target);
-                interner.intern(arena, &scratch.target)
+                if is_valid_label_name(&scratch.target) {
+                    interner.intern(arena, &scratch.target)
+                } else {
+                    SYM_CACHE_NOMATCH
+                }
             } else {
                 SYM_CACHE_NOMATCH
             };
@@ -1501,7 +1509,11 @@ fn apply_batch_labelmap(
         }
     }
     for &(name_sym, val_sym) in &scratch.labelmap_updates {
-        if let Some(existing) = labels.iter_mut().find(|label| label.name == name_sym) {
+        if val_sym == 0 {
+            if let Some(pos) = labels.iter().position(|label| label.name == name_sym) {
+                labels.remove(pos);
+            }
+        } else if let Some(existing) = labels.iter_mut().find(|label| label.name == name_sym) {
             existing.value = val_sym;
         } else {
             labels.push(LabelRef {
@@ -1566,9 +1578,15 @@ impl LabelSet {
     }
 
     /// Set `name` to `value`, overwriting any existing label of that name.
+    /// Setting an empty value deletes `name` immediately, matching Prometheus'
+    /// `labels.Builder.Set`.
     #[inline]
     fn set(&mut self, name: &str, value: impl Into<CompactString>) {
         let value = value.into();
+        if value.is_empty() {
+            self.remove(name);
+            return;
+        }
         if let Some(label) = self.labels.iter_mut().find(|label| label.name == name) {
             label.value = value;
         } else {
@@ -1697,7 +1715,9 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
                 let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
                 name.push_str(repl_prefix);
                 name.push_str(rest);
-                updates.push((name, label.value.clone()));
+                if is_valid_label_name(&name) {
+                    updates.push((name, label.value.clone()));
+                }
             }
         }
     } else {
@@ -1707,7 +1727,9 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
             if let Some(caps) = re.captures(&label.name) {
                 name.clear();
                 caps.expand(&config.replacement, &mut name);
-                updates.push((CompactString::from(name.as_str()), label.value.clone()));
+                if is_valid_label_name(&name) {
+                    updates.push((CompactString::from(name.as_str()), label.value.clone()));
+                }
             }
         }
     }
