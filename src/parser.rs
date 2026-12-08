@@ -241,7 +241,7 @@ pub fn parse_batch_with_labels(
             prev_prefix = parsed.prefix_bytes;
             prev_brace = parsed.brace_bytes;
             prev_quoted = parsed.quoted;
-            batch.has_quoted_names |= parsed.quoted;
+            batch.may_have_non_legacy_names |= parsed.quoted;
         }
     }
 
@@ -2726,11 +2726,11 @@ metric{a="back\\slash",b="quote\"here",c="other",empty=""} 2.5
     }
 
     /// Parse `body` through both paths, check they agree, and return the
-    /// owned series plus the batch's `has_quoted_names`.
+    /// owned series plus the batch's `may_have_non_legacy_names`.
     fn parse_both(body: &str) -> (Vec<TimeSeries>, bool) {
         let owned = parse(body, TS, true).expect("owned parses");
         let batch = parse_batch(body, TS, true).expect("batch parses");
-        let quoted = batch.has_quoted_names;
+        let quoted = batch.may_have_non_legacy_names;
         assert_eq!(batch.to_timeseries(), owned, "batch and owned paths differ");
         (owned, quoted)
     }

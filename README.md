@@ -122,9 +122,11 @@ validation escapes with `underscores`).
 
 With `metric_name_validation_scheme: legacy`, names must match
 `[a-zA-Z_:][a-zA-Z0-9_:]*` (metrics) and `[a-zA-Z_][a-zA-Z0-9_]*` (labels):
-relabel rules writing other names fail at startup, `external_labels` are
-checked the same way, and a scrape whose series still carry such a name
-after `metric_relabel_configs` is discarded. Use it when a remote-write
+relabel rules writing other names fail at startup, and a scrape whose series
+still carry such a name after `metric_relabel_configs` is discarded. That
+check covers names from the body (text or protobuf) and target labels, so a
+metric relabel rule can repair them first. `external_labels` follow the
+global scheme only, as Prometheus adds them at remote write. Use it when a remote-write
 receiver only accepts legacy names. Parsing UTF-8 names costs nothing for
 bodies without them; a body where every line quotes its names parses about
 10% slower than the same body with legacy names.
