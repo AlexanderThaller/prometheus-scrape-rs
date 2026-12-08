@@ -158,6 +158,10 @@ fn load_config(path: &std::path::Path) -> anyhow::Result<Arc<config::Config>> {
     if config.remote_write.is_empty() {
         anyhow::bail!("no remote_write endpoints configured; scraped data would be discarded");
     }
+    // Validate TLS/CA/credential files and client construction before
+    // accepting a reload (or returning 200 OK on /-/reload).
+    remote_write::validate_endpoints(&config.remote_write)
+        .context("validating remote-write endpoints")?;
     info!(
         config = %path.display(),
         jobs = config.scrape_configs.len(),
@@ -175,13 +179,14 @@ enum StopReason {
 async fn run(args: &Args) -> anyhow::Result<()> {
     let state = Arc::new(WebState::default());
     let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel::<LifecycleRequest>(4);
-    let (_addr, _web_task) = web::serve(
+    let (_addr, web_task) = web::serve(
         &args.web_listen_address,
         Arc::clone(&state),
         args.web_enable_lifecycle.then_some(lifecycle_tx),
     )
     .await?;
 
+    let mut sigint = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
 
@@ -207,6 +212,7 @@ async fn run(args: &Args) -> anyhow::Result<()> {
             args,
             &mut config,
             &mut lifecycle_rx,
+            &mut sigint,
             &mut sigterm,
             &mut sighup,
         )
@@ -232,7 +238,13 @@ async fn run(args: &Args) -> anyhow::Result<()> {
         }
 
         match reason {
-            StopReason::Shutdown => break,
+            StopReason::Shutdown => {
+                // Stop accepting new connections and let any in-flight
+                // `POST /-/quit` response finish flushing before runtime exit.
+                web_task.abort();
+                state.wait_idle(std::time::Duration::from_secs(1)).await;
+                break;
+            }
             StopReason::Reload => info!("restarting scrape pipeline with reloaded configuration"),
         }
     }
@@ -282,6 +294,7 @@ async fn wait_for_stop(
     args: &Args,
     config: &mut Arc<config::Config>,
     lifecycle_rx: &mut mpsc::Receiver<LifecycleRequest>,
+    sigint: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
     sighup: &mut tokio::signal::unix::Signal,
 ) -> StopReason {
@@ -291,10 +304,7 @@ async fn wait_for_stop(
     let mut lifecycle_open = true;
     loop {
         tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                if let Err(err) = result {
-                    error!(%err, "SIGINT handler failed; shutting down");
-                }
+            _ = sigint.recv() => {
                 info!("SIGINT received; stopping scrapes and flushing");
                 return StopReason::Shutdown;
             }
