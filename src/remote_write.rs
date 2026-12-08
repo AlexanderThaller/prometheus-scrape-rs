@@ -133,6 +133,17 @@ impl RemoteWriteHandle {
     }
 }
 
+/// Validate that every configured remote-write endpoint can construct its HTTP
+/// client, TLS configuration (including CA files), and credentials without
+/// spawning background tasks. Used on config reload before accepting the new
+/// configuration.
+pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
+    for config in configs {
+        let _ = Endpoint::new(config)?;
+    }
+    Ok(())
+}
+
 /// Spawn one sender task per remote-write endpoint.
 ///
 /// Dropping all clones of the returned handle closes the queues; the tasks
@@ -290,13 +301,6 @@ struct Endpoint {
     remote_timeout: Duration,
 }
 
-/// Reserved headers must not be overridden per the spec.
-const RESERVED_HEADERS: &[&str] = &[
-    "content-encoding",
-    "content-type",
-    "x-prometheus-remote-write-version",
-];
-
 const HEADER_RW_VERSION: reqwest::header::HeaderName =
     reqwest::header::HeaderName::from_static("x-prometheus-remote-write-version");
 const HEADER_SAMPLES_WRITTEN: reqwest::header::HeaderName =
@@ -319,7 +323,7 @@ impl Endpoint {
 
         let mut default_headers = reqwest::header::HeaderMap::new();
         for (key, value) in &config.headers {
-            if RESERVED_HEADERS.contains(&key.to_lowercase().as_str()) {
+            if crate::config::RESERVED_REMOTE_WRITE_HEADERS.contains(&key.to_lowercase().as_str()) {
                 warn!(
                     endpoint = name,
                     header = key,
@@ -1014,6 +1018,7 @@ fn relabel_taken_segments(
             label_start,
             label_len,
             histogram_idx,
+            has_explicit_timestamp: false,
             sample,
             identity_hash,
         };

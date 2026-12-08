@@ -11,6 +11,8 @@ cargo-fuzz = true
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 prometheus-scrape-rs = { path = ".." }
+prost = "0.14"
+regex = "1"
 
 [workspace]
 members = ["."]
@@ -39,6 +41,20 @@ bench = false
 [[bin]]
 name = "fuzz_rw_encode"
 path = "fuzz_targets/fuzz_rw_encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_config_yaml"
+path = "fuzz_targets/fuzz_config_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_anchored_regex"
+path = "fuzz_targets/fuzz_anchored_regex.rs"
 test = false
 doc = false
 bench = false

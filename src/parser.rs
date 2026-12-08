@@ -299,7 +299,7 @@ fn parse_line_into_batch<'a>(
     }
     let (value, next_i) = scan_and_parse_value(ctx.body, parsed.next_i, end, ctx.line_no)?;
 
-    let timestamp = if next_i < end {
+    let (timestamp, has_explicit_timestamp) = if next_i < end {
         parse_trailing(
             ctx.body,
             next_i,
@@ -309,7 +309,7 @@ fn parse_line_into_batch<'a>(
             ctx.honor_timestamps,
         )?
     } else {
-        ctx.default_timestamp_ms
+        (ctx.default_timestamp_ms, false)
     };
 
     let identity_hash = if ctx.compute_identity_hash {
@@ -323,6 +323,7 @@ fn parse_line_into_batch<'a>(
         label_start: u32::try_from(label_start).unwrap_or(u32::MAX),
         label_len: u32::try_from(label_len).unwrap_or(u32::MAX),
         histogram_idx: 0,
+        has_explicit_timestamp,
         sample: Sample { value, timestamp },
         identity_hash,
     });
@@ -1275,12 +1276,13 @@ fn parse_trailing(
     line_no: usize,
     default_timestamp_ms: i64,
     honor_timestamps: bool,
-) -> Result<i64, ParseError> {
+) -> Result<(i64, bool), ParseError> {
     let bytes = body.as_bytes();
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
     let mut timestamp = default_timestamp_ms;
+    let mut has_explicit_timestamp = false;
     if i < end && bytes[i] != b'#' {
         let ts_start = i;
         while i < end && !is_space(bytes[i]) {
@@ -1291,6 +1293,7 @@ fn parse_trailing(
             .ok_or_else(|| ParseError::new(line_no, format!("invalid timestamp: {ts_tok:?}")))?;
         if honor_timestamps {
             timestamp = parsed;
+            has_explicit_timestamp = true;
         }
         while i < end && is_space(bytes[i]) {
             i += 1;
@@ -1302,7 +1305,7 @@ fn parse_trailing(
             format!("unexpected trailing content: {:?}", str_from(body, i, end)),
         ));
     }
-    Ok(timestamp)
+    Ok((timestamp, has_explicit_timestamp))
 }
 
 /// Parse a single (already delimited) line.
@@ -1413,7 +1416,7 @@ fn parse_line<'a>(
 
     // --- optional timestamp / exemplar (rare: most lines end right after
     // value) ---
-    let timestamp = if i < end {
+    let (timestamp, _) = if i < end {
         parse_trailing(
             body,
             i,
@@ -1423,7 +1426,7 @@ fn parse_line<'a>(
             honor_timestamps,
         )?
     } else {
-        default_timestamp_ms
+        (default_timestamp_ms, false)
     };
 
     // The series' staleness identity: one hash over the contiguous raw
@@ -1822,15 +1825,14 @@ fn parse_timestamp(tok: &str) -> Option<i64> {
             return None;
         }
         let ms = (secs * 1000.0).round();
-        // Guard against out-of-range conversions. The i64::MIN/MAX bounds lose
-        // precision when cast to f64, which only widens the accepted range by a
-        // few ULPs; the subsequent `as i64` saturates, so this is safe.
+        // Guard against out-of-range conversions. `i64::MAX` rounds up to
+        // `2^63` in `f64`, so use `<` on the upper bound to reject `2^63`.
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_precision_loss,
-            reason = "range is checked before the cast; bound precision loss is harmless"
+            reason = "range is checked before the cast; `< i64::MAX as f64` rejects 2^63"
         )]
-        if ms >= i64::MIN as f64 && ms <= i64::MAX as f64 {
+        if ms >= i64::MIN as f64 && ms < i64::MAX as f64 {
             Some(ms as i64)
         } else {
             None
@@ -2508,6 +2510,8 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
             "http-200 1\n",
             "m.5\n",
             "m+1\n",
+            "m 1 9223372036854775.808\n",
+            "m 1 9223372036854776.0\n",
         ] {
             assert!(parse(bad, 0, true).is_err(), "owned accepted {bad:?}");
             assert!(parse_batch(bad, 0, true).is_err(), "batch accepted {bad:?}");

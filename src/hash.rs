@@ -144,6 +144,55 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
+/// Per-scrape cache of `(hash_bytes(arena.get_bytes(sym)), len)` indexed by
+/// `sym`, avoiding repeated `hash_bytes` calls on recurring label names/values
+/// when computing staleness identity hashes.
+#[derive(Debug, Default)]
+pub(crate) struct SymHashCache {
+    entries: Vec<(u64, u32)>,
+}
+
+impl SymHashCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    pub(crate) fn write_sym(
+        &mut self,
+        arena: &crate::batch::StringArena,
+        sym: u32,
+        hasher: &mut FxHasher,
+    ) {
+        let idx = sym as usize;
+        if let Some(&(h, len)) = self.entries.get(idx)
+            && len != u32::MAX
+        {
+            hasher.write_prehashed(h, len as usize);
+            return;
+        }
+        self.write_sym_miss(arena, sym, idx, hasher);
+    }
+
+    #[cold]
+    fn write_sym_miss(
+        &mut self,
+        arena: &crate::batch::StringArena,
+        sym: u32,
+        idx: usize,
+        hasher: &mut FxHasher,
+    ) {
+        if idx >= self.entries.len() {
+            self.entries.resize(arena.len().max(idx + 1), (0, u32::MAX));
+        }
+        let bytes = arena.get_bytes(sym);
+        let h = hash_bytes(bytes);
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX - 1);
+        self.entries[idx] = (h, len);
+        hasher.write_prehashed(h, bytes.len());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::hash::Hasher as _;
