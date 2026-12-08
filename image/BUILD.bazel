@@ -76,8 +76,8 @@ oci_image(
 )
 
 # Local replacement for `docker build`:
-#   image/bazel.sh && bazel run --config=image <same flags> //image:load
-# or just `bazel run --config=image //image:load` for an image without PGO.
+#   image/bazel.sh run //image:load
+# or `bazel run --config=image //image:load` for an image without PGO.
 oci_load(
     name = "load",
     image = ":image",

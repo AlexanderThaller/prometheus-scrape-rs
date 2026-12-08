@@ -121,7 +121,7 @@ jobs:
       # Tags, as docker/metadata-action produced them before:
       #   schedule        -> nightly
       #   branch push     -> branch name (main)
-      #   tag / release   -> the tag, e.g. 0.1.1
+      #   tag / release   -> the tag, e.g. 0.1.1, and latest
       # plus the exact `git describe`, e.g. 0.1.1-3-g1a2b3c4, so a specific
       # build can be pulled without waiting for a release.
       - name: Push image
@@ -129,12 +129,18 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           tags=("$(git describe --always --tags)")
           case "$EVENT" in
             schedule) tags+=(nightly) ;;
             *) tags+=("$REF_NAME") ;;
           esac
+          # metadata-action's latest=auto: tag pushes and releases move
+          # `latest`; branch and nightly builds leave it alone.
+          if [[ "$REF_TYPE" == tag ]]; then
+            tags+=(latest)
+          fi
           args=()
           for t in "${tags[@]}"; do
             # Docker tags allow [A-Za-z0-9_.-], max 128 chars; branch names

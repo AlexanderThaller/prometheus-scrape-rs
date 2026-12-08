@@ -51,6 +51,10 @@ build:image-target --config=x86-64-v3
 build:image-target --platforms=@rules_rs//rs/platforms:x86_64-unknown-linux-musl
 # Feeds the revision/version image labels; only read under --stamp.
 build:image-target --workspace_status_command=tools/workspace_status.sh
+# An image is only built from the committed dependency graph: fail on a stale
+# MODULE.bazel.lock instead of rewriting it. Here rather than on the command
+# line so image/bazel.sh's PGO step gets it too, not just the final build.
+build:image-target --lockfile_mode=error
 
 build:image --config=image-target
 build:image --platform_suffix=image

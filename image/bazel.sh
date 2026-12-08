@@ -41,7 +41,13 @@ store="$(bazel info output_base 2>/dev/null)/pgo-profiles"
 mkdir -p "$store"
 sha=$(sha256sum "$profile" | cut -d' ' -f1)
 use="$store/$sha.profdata"
-[[ -e "$use" ]] || install -m 0444 "$profile" "$use"
+# Reuse a stored copy only if it is intact, and publish a new one by rename,
+# so an interrupted copy can never be picked up as the profile.
+if ! [[ -e "$use" ]] || [[ "$(sha256sum "$use" | cut -d' ' -f1)" != "$sha" ]]; then
+  tmp=$(mktemp "$store/.profdata.XXXXXX")
+  install -m 0444 "$profile" "$tmp"
+  mv -f "$tmp" "$use"
+fi
 echo "PGO profile: $use" >&2
 
 exec bazel "$command" --config=image \
