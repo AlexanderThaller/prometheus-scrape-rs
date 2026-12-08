@@ -64,8 +64,8 @@ pub enum Action {
     Uppercase,
 }
 
-/// A regex that is fully anchored (`^(?:...)$`) like Prometheus relabel
-/// regexes.
+/// A regex that is fully anchored and compiled in dot-matches-newline mode
+/// (`^(?s:...)$`), exactly like Prometheus relabel regexes since 3.0.
 #[derive(Debug, Clone)]
 pub struct AnchoredRegex {
     /// The original pattern as written in the config.
@@ -82,20 +82,20 @@ pub struct AnchoredRegex {
 enum PatternKind {
     /// No metacharacters: an anchored match is string equality.
     Literal,
-    /// `.*` or `(.*)`: matches any string without `\n` (group 1 is the whole
-    /// string when `captures` is true).
+    /// `.*` or `(.*)`: matches any string (group 1 is the whole string when
+    /// `captures` is true). Patterns compile in `(?s)` mode, as in
+    /// Prometheus, so `.` matches `\n` too.
     Any { captures: bool },
-    /// `.+` or `(.+)`: matches any non-empty string without `\n`.
+    /// `.+` or `(.+)`: matches any non-empty string.
     NonEmpty { captures: bool },
-    /// A literal followed by `.*`: an anchored match is `starts_with`,
-    /// provided the remainder has no newline (`.` does not match `\n`).
+    /// A literal followed by `.*`: an anchored match is `starts_with`.
     LiteralPrefix(String),
     /// A literal followed by `(.*)`: like `LiteralPrefix`, with group 1
     /// capturing the suffix.
     PrefixCapture(String),
     /// `([^d]+)d.*` for an ASCII byte `d`: matches when `d` occurs at index
-    /// `> 0` and the suffix after `d` has no `\n`; group 1 is the prefix
-    /// before the first `d`. Covers the ubiquitous `([^:]+):.*` rule.
+    /// `> 0`; group 1 is the prefix before the first `d`. Covers the ubiquitous
+    /// `([^:]+):.*` rule.
     DelimCapture(u8),
     /// Alternation of plain literals (`a|b|c` or `(a|b|c)`).
     LiteralAlternation(Vec<String>),
@@ -164,16 +164,11 @@ fn classify(pattern: &str) -> PatternKind {
     PatternKind::General
 }
 
-#[inline]
-fn has_newline(s: &str) -> bool {
-    memchr::memchr(b'\n', s.as_bytes()).is_some()
-}
-
 impl AnchoredRegex {
     pub fn new(pattern: &str) -> Result<Self, regex::Error> {
         Ok(Self {
             source: pattern.to_owned(),
-            regex: regex::Regex::new(&format!("^(?:{pattern})$"))?,
+            regex: regex::Regex::new(&format!("^(?s:{pattern})$"))?,
             kind: classify(pattern),
         })
     }
@@ -184,21 +179,13 @@ impl AnchoredRegex {
     pub fn matches(&self, value: &str) -> bool {
         match &self.kind {
             PatternKind::Literal => value == self.source,
-            PatternKind::Any { .. } => !has_newline(value),
-            PatternKind::NonEmpty { .. } => !value.is_empty() && !has_newline(value),
+            PatternKind::Any { .. } => true,
+            PatternKind::NonEmpty { .. } => !value.is_empty(),
             PatternKind::LiteralPrefix(prefix) | PatternKind::PrefixCapture(prefix) => {
-                // `.*` does not cross newlines, and `$` only matches at the
-                // very end, so a newline anywhere in the remainder means the
-                // anchored regex would not match.
-                value
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| !has_newline(rest))
+                value.starts_with(prefix.as_str())
             }
             PatternKind::DelimCapture(delim) => {
-                let bytes = value.as_bytes();
-                memchr::memchr(*delim, bytes).is_some_and(|pos| {
-                    pos > 0 && memchr::memchr(b'\n', &bytes[pos + 1..]).is_none()
-                })
+                memchr::memchr(*delim, value.as_bytes()).is_some_and(|pos| pos > 0)
             }
             PatternKind::LiteralAlternation(branches) => {
                 if branches.len() > 8 {
@@ -1131,16 +1118,14 @@ fn try_replace_fast_span(
 ) -> FastReplaceSpan {
     match &config.regex.kind {
         PatternKind::Any { captures } if *captures || repl_plain => {
-            if has_newline(joined) {
-                FastReplaceSpan::NoMatch
-            } else if repl_is_g1 {
+            if repl_is_g1 {
                 FastReplaceSpan::WholeInput
             } else {
                 FastReplaceSpan::StaticReplacement
             }
         }
         PatternKind::NonEmpty { captures } if *captures || repl_plain => {
-            if joined.is_empty() || has_newline(joined) {
+            if joined.is_empty() {
                 FastReplaceSpan::NoMatch
             } else if repl_is_g1 {
                 FastReplaceSpan::WholeInput
@@ -1163,10 +1148,7 @@ fn try_replace_fast_span(
             }
         }
         PatternKind::PrefixCapture(prefix) => {
-            if let Some(rest) = joined
-                .strip_prefix(prefix.as_str())
-                .filter(|rest| !has_newline(rest))
-            {
+            if let Some(rest) = joined.strip_prefix(prefix.as_str()) {
                 if repl_is_g1 {
                     FastReplaceSpan::InputSlice(prefix.len(), prefix.len() + rest.len())
                 } else {
@@ -1178,8 +1160,7 @@ fn try_replace_fast_span(
         }
         PatternKind::DelimCapture(delim) => {
             let bytes = joined.as_bytes();
-            let matched = memchr::memchr(*delim, bytes)
-                .filter(|&pos| pos > 0 && memchr::memchr(b'\n', &bytes[pos + 1..]).is_none());
+            let matched = memchr::memchr(*delim, bytes).filter(|&pos| pos > 0);
             match matched {
                 Some(pos) if repl_is_g1 => FastReplaceSpan::InputSlice(0, pos),
                 Some(_) => FastReplaceSpan::StaticReplacement,
@@ -1532,9 +1513,7 @@ fn apply_batch_labelmap(
         let cached = rule.sym_out[idx];
         let mapped = if cached == SYM_CACHE_UNKNOWN {
             let computed = if let Some((prefix, repl_prefix)) = prefix_fast {
-                if let Some(rest) = arena.get(label.name).strip_prefix(prefix)
-                    && !has_newline(rest)
-                {
+                if let Some(rest) = arena.get(label.name).strip_prefix(prefix) {
                     scratch.target.clear();
                     scratch.target.push_str(repl_prefix);
                     scratch.target.push_str(rest);
@@ -1767,9 +1746,7 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
         && !repl_prefix.contains('$')
     {
         for label in &set.labels {
-            if let Some(rest) = label.name.strip_prefix(prefix.as_str())
-                && !has_newline(rest)
-            {
+            if let Some(rest) = label.name.strip_prefix(prefix.as_str()) {
                 let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
                 name.push_str(repl_prefix);
                 name.push_str(rest);
@@ -1813,9 +1790,7 @@ fn try_replace_fast_path(
     match &config.regex.kind {
         PatternKind::Any { captures } if *captures || repl_plain => {
             let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            if has_newline(joined) {
-                FastReplace::NoMatch
-            } else if repl_is_g1 {
+            if repl_is_g1 {
                 FastReplace::Matched(CompactString::from(joined))
             } else {
                 FastReplace::Matched(CompactString::from(config.replacement.as_str()))
@@ -1823,7 +1798,7 @@ fn try_replace_fast_path(
         }
         PatternKind::NonEmpty { captures } if *captures || repl_plain => {
             let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            if joined.is_empty() || has_newline(joined) {
+            if joined.is_empty() {
                 FastReplace::NoMatch
             } else if repl_is_g1 {
                 FastReplace::Matched(CompactString::from(joined))
@@ -1849,10 +1824,7 @@ fn try_replace_fast_path(
         }
         PatternKind::PrefixCapture(prefix) => {
             let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            match joined
-                .strip_prefix(prefix.as_str())
-                .filter(|rest| !has_newline(rest))
-            {
+            match joined.strip_prefix(prefix.as_str()) {
                 Some(rest) if repl_is_g1 => FastReplace::Matched(CompactString::from(rest)),
                 Some(_) => FastReplace::Matched(CompactString::from(config.replacement.as_str())),
                 None => FastReplace::NoMatch,
@@ -1861,8 +1833,7 @@ fn try_replace_fast_path(
         PatternKind::DelimCapture(delim) => {
             let joined = set.join(&config.source_labels, &config.separator, val_buf);
             let bytes = joined.as_bytes();
-            let matched = memchr::memchr(*delim, bytes)
-                .filter(|&pos| pos > 0 && memchr::memchr(b'\n', &bytes[pos + 1..]).is_none());
+            let matched = memchr::memchr(*delim, bytes).filter(|&pos| pos > 0);
             match matched {
                 Some(pos) if repl_is_g1 => {
                     FastReplace::Matched(CompactString::from(&joined[..pos]))
@@ -2015,9 +1986,10 @@ mod tests {
         let out = process(labels(&[("a", "v1")]), std::slice::from_ref(&lit)).expect("kept");
         assert_eq!(get(&out, "lit"), Some("fixed"));
 
-        // newline in value: default anchored regex does not match -> unchanged
+        // newline in value: `.` matches `\n` (Prometheus' `(?s)` mode), so the
+        // whole value is copied
         let out = process(labels(&[("a", "v\n1")]), std::slice::from_ref(&copy)).expect("kept");
-        assert_eq!(get(&out, "copy"), None);
+        assert_eq!(get(&out, "copy"), Some("v\n1"));
 
         // empty joined value deletes the target label (matches general path)
         let mut wipe = config(Action::Replace);
@@ -2204,9 +2176,9 @@ mod tests {
             )
             .is_some()
         );
-        // Newline after the prefix: the anchored regex would not match, so
-        // the series must be kept.
-        assert!(process(labels(&[("__name__", "go_gc_x\ny")]), &[drop_prefix]).is_some());
+        // Newline after the prefix: `.*` crosses it (Prometheus' `(?s)` mode),
+        // so the series is dropped too.
+        assert!(process(labels(&[("__name__", "go_gc_x\ny")]), &[drop_prefix]).is_none());
     }
 
     #[test]
