@@ -1,5 +1,18 @@
 bazel_dep(name = "rules_rs", version = "0.0.112")
 
+# Hermetic clang + sysroots. rules_rs already depends on it; naming it here lets
+# the root module register its C/C++ toolchains, which is what makes the static
+# x86_64-unknown-linux-musl build for the container image possible (ring and
+# libmimalloc-sys compile C). It also replaces whatever cc the host happens to
+# have for the ordinary gnu build.
+bazel_dep(name = "llvm", version = "0.8.18")
+bazel_dep(name = "platforms", version = "1.1.0")
+
+# Container image: oci_image/oci_push plus a tar rule for the layers.
+bazel_dep(name = "bazel_lib", version = "3.2.2")
+bazel_dep(name = "rules_oci", version = "2.3.5")
+bazel_dep(name = "tar.bzl", version = "0.10.9")
+
 toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
 toolchains.toolchain(
     edition = "2024",
@@ -11,7 +24,10 @@ toolchains.toolchain(
 )
 use_repo(toolchains, "default_rust_toolchains")
 
-register_toolchains("@default_rust_toolchains//...")
+register_toolchains(
+    "@default_rust_toolchains//...",
+    "@llvm//toolchain:all",
+)
 
 # Exposes rules_rs' patched rules_rust as @rules_rust, so the
 # @rules_rust//rust/settings:* flags behind the profile configs in .bazelrc
@@ -27,6 +43,35 @@ crate.from_cargo(
     generate_lint_config = True,
     platform_triples = [
         "x86_64-unknown-linux-gnu",
+        # The container image target, see image/BUILD.bazel.
+        "x86_64-unknown-linux-musl",
     ],
 )
 use_repo(crate, "crates")
+
+# Mozilla's CA bundle as extracted by curl, the only file besides the binary in
+# the otherwise empty image. Dated URLs are immutable; bump both lines together
+# from https://curl.se/docs/caextract.html.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "ca_certificates",
+    downloaded_file_path = "ca-certificates.crt",
+    sha256 = "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12",
+    url = "https://curl.se/ca/cacert-2026-12-03.pem",
+)
+
+# llvm-profdata for //image:pgo_profile. It has to come from the same LLVM as
+# rustc: the raw profile format is versioned and the @llvm toolchain's copy
+# rejects what rustc's instrumentation writes. This is rustup's llvm-tools
+# component, which the Containerfile used; keep the version in step with
+# `version` in toolchains.toolchain above (the sha256 is at <url>.sha256).
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "rust_llvm_tools",
+    build_file_content = """exports_files(["llvm-profdata"], visibility = ["//visibility:public"])""",
+    sha256 = "0b5daa0ac9606041741552495a5bd8824623afe723a05d7f5deb657264c696bd",
+    strip_prefix = "llvm-tools-1.100.1-x86_64-unknown-linux-gnu/llvm-tools-preview/lib/rustlib/x86_64-unknown-linux-gnu/bin",
+    url = "https://static.rust-lang.org/dist/llvm-tools-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+)

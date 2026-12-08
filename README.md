@@ -192,7 +192,7 @@ ships for Prometheus itself.
   are its allocator under multithreaded load (solved by mimalloc; measured
   within ~2% of glibc) and the static-build default of 2003-era x86-64
   codegen without runtime SIMD dispatch (solved by pinning
-  `-C target-cpu=x86-64-v3` in the container build). ring's crypto is
+  `-C target-cpu=x86-64-v3` in the image build). ring's crypto is
   libc-independent assembly and tokio threads use Rust-managed stacks, so
   no residual musl penalty applies to this workload — a glibc base image
   would buy nothing measurable and cost the scratch image.
@@ -208,23 +208,30 @@ ships for Prometheus itself.
 
 ## Container image
 
+Built by Bazel, in the same setup CI uses for the tests:
+
 ```sh
-docker build -f Containerfile -t prometheus-scrape-rs .
+image/bazel.sh run //image:load        # build and load into docker/podman
+image/bazel.sh build //image:image     # just build the OCI layout
 ```
 
-Multi-stage build: `rust:1-alpine` compiles a fully static musl binary
-(mimalloc allocator, ring-only TLS — no aws-lc/cmake involved) with the
-LTO `deploy` profile; the runtime stage is `FROM scratch` containing only
-the binary and a CA bundle, running as UID 65534. Resulting image is
-~6 MB. Kubernetes probes are served on `:9090` (see the web endpoint
-section); no shell, no UI, no writable filesystem needed.
+The binary is a fully static `x86_64-unknown-linux-musl` build (mimalloc
+allocator, ring-only TLS) compiled with the hermetic `@llvm` clang, the LTO
+`deploy` profile and `-C target-cpu=x86-64-v3`. The image contains only that
+binary and Mozilla's CA bundle, runs as UID 65534 and is ~6 MB compressed.
+Kubernetes probes are served on `:9090` (see the web endpoint section); no
+shell, no UI, no writable filesystem needed.
 
 The build is profile-guided: an instrumented binary runs a deterministic
-training workload (parse → relabel → encode → compress) and the final
-binary is rebuilt with the collected profile — measured 1.08x faster on
-the hot path. Drop real scrape bodies into `pgo-corpus/*.prom` (see
-[`pgo-corpus/README.md`](pgo-corpus/README.md)) to train on production
-data; without them a synthetic body is used.
+training workload (parse → relabel → encode → compress) over the committed
+`pgo-corpus/` (see [`pgo-corpus/README.md`](pgo-corpus/README.md)) and the
+final binary is rebuilt with the collected profile — measured 1.08x faster on
+the hot path. rules_rust cannot feed a generated profile to every crate, so
+`image/bazel.sh` runs that as two Bazel invocations; `image/pgo.bzl` explains
+why. `bazel run --config=image //image:load` builds the same image without PGO.
+
+CI builds the image on every pull request and pushes and cosign-signs it to
+`ghcr.io` on pushes to `main`, tags, releases and nightly.
 
 ## Development
 
@@ -260,8 +267,8 @@ bazel build --config=profiling //:prometheus-scrape-rs  # deploy + debug symbols
 `--config=deploy` has to name the binary rather than `//...`: rustc requires a
 single panic strategy across the whole crate graph and libtest needs unwinding,
 so the test target cannot build under `panic=abort`. `cargo test --profile
-deploy` fails the same way. Note the container image adds PGO on top of the
-profile, which the Bazel build does not replicate.
+deploy` fails the same way. The container image adds musl, x86-64-v3 and PGO on
+top of the profile; see above.
 
 ## License
 
