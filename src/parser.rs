@@ -496,6 +496,14 @@ fn parse_metric_and_labels_into_batch<'a>(
         while i < end && is_space(bytes[i]) {
             i += 1;
         }
+    } else if i == identity_end && i < end {
+        return Err(ParseError::new(
+            ctx.line_no,
+            format!(
+                "unexpected character after metric name: {:?}",
+                bytes[i] as char
+            ),
+        ));
     }
 
     Ok(ParsedMetricLabels {
@@ -994,7 +1002,7 @@ fn scan_name_continue(bytes: &[u8], mut i: usize, end: usize, allow_colon: bool)
     const ALPHA_HI: u64 = splat(0x7f - b'z');
     const DIGIT_LO: u64 = splat(0x80 - b'0');
     const UNDER: u64 = splat(b'_');
-    const ONES: u64 = splat(0x01);
+    const MAX_LOW: u64 = splat(0x7f);
 
     let digit_hi = if allow_colon {
         splat(0x7f - b':')
@@ -1019,8 +1027,11 @@ fn scan_name_continue(bytes: &[u8], mut i: usize, end: usize, allow_colon: bool)
         let lc = w | LOWER_BIT;
         let is_alpha = (lc + ALPHA_LO) & !(lc + ALPHA_HI);
         let is_digit = (w + DIGIT_LO) & !(w + digit_hi);
+        // Per-lane zero test with zero cross-lane borrow: since `w & HIGH_BITS
+        // == 0`, every byte of `u` is <= 0x7f, so `u + 0x7f` cannot carry into
+        // the next lane and has bit 7 == 0 iff `u == 0`.
         let u = w ^ UNDER;
-        let is_under = u.wrapping_sub(ONES) & !u;
+        let is_under = !((u + MAX_LOW) | u);
         let valid = (is_alpha | is_digit | is_under) & HIGH_BITS;
         if valid != HIGH_BITS {
             let invalid = !valid & HIGH_BITS;
@@ -1383,6 +1394,14 @@ fn parse_line<'a>(
         while i < end && is_space(bytes[i]) {
             i += 1;
         }
+    } else if i == identity_end && i < end {
+        return Err(ParseError::new(
+            line_no,
+            format!(
+                "unexpected character after metric name: {:?}",
+                bytes[i] as char
+            ),
+        ));
     }
 
     // --- value ---
@@ -1777,8 +1796,10 @@ fn parse_value_slow(tok: &str) -> Option<f64> {
     if let Ok(v) = tok.parse::<f64>() {
         return Some(v);
     }
-    // Fallback: strip a single leading '+' and retry (covers "+Inf").
+    // Fallback: strip a single leading '+' and retry (covers "+Inf"), without
+    // accepting double-signed tokens such as "+-1.0" or "++Inf".
     if let Some(rest) = tok.strip_prefix('+')
+        && !rest.starts_with(['+', '-'])
         && let Ok(v) = rest.parse::<f64>()
     {
         return Some(v);
@@ -2450,5 +2471,46 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
         let owned = parse(body, 1_700_000_000_000, true).expect("owned parses");
         let batch = parse_batch(body, 1_700_000_000_000, true).expect("batch parses");
         assert_eq!(batch.to_timeseries(), owned);
+    }
+
+    #[test]
+    fn swar_name_scan_matches_scalar_for_all_adjacent_byte_pairs() {
+        let mut buf = [b'a'; 16];
+        for allow_colon in [false, true] {
+            for a in 0u8..=255 {
+                for b in 0u8..=255 {
+                    buf[3] = a;
+                    buf[4] = b;
+                    let expected = buf
+                        .iter()
+                        .position(|&byte| !is_name_continue(byte, allow_colon))
+                        .unwrap_or(buf.len());
+                    assert_eq!(
+                        scan_name_continue(&buf, 0, buf.len(), allow_colon),
+                        expected,
+                        "mismatch for pair ({a:#04x}, {b:#04x}) allow_colon={allow_colon}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_caret_after_underscore_double_signs_and_missing_value_space() {
+        for bad in [
+            "metric_^x 1\n",
+            "m{a_^b=\"1\"} 1\n",
+            "m +-1.0\n",
+            "m ++1.0\n",
+            "m +-Inf\n",
+            "m ++Inf\n",
+            "m +-NaN\n",
+            "http-200 1\n",
+            "m.5\n",
+            "m+1\n",
+        ] {
+            assert!(parse(bad, 0, true).is_err(), "owned accepted {bad:?}");
+            assert!(parse_batch(bad, 0, true).is_err(), "batch accepted {bad:?}");
+        }
     }
 }
