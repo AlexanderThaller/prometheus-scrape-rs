@@ -37,12 +37,14 @@ The agent-mode subset of the Prometheus configuration format:
 
 - `global`: `scrape_interval`, `scrape_timeout`, `external_labels`,
   `scrape_protocols`, `scrape_native_histograms`,
-  `always_scrape_classic_histograms`
+  `always_scrape_classic_histograms`, `metric_name_validation_scheme`,
+  `metric_name_escaping_scheme`
 - `scrape_configs`: `job_name`, `metrics_path`, `scheme`, `params`,
   `scrape_interval`/`scrape_timeout` overrides, `honor_labels`,
   `honor_timestamps`, `sample_limit`, `body_size_limit`, `scrape_protocols`,
   `scrape_native_histograms`, `always_scrape_classic_histograms`,
-  `native_histogram_bucket_limit`, `basic_auth`, `authorization`,
+  `native_histogram_bucket_limit`, `metric_name_validation_scheme`,
+  `metric_name_escaping_scheme`, `basic_auth`, `authorization`,
   `bearer_token(_file)`, `tls_config` (`insecure_skip_verify`, `ca_file`),
   `static_configs`, `file_sd_configs`, `kubernetes_sd_configs`,
   `relabel_configs`, `metric_relabel_configs`
@@ -98,12 +100,36 @@ drops native histograms; set both to ship them. Also as in Prometheus:
 - Staleness markers for vanished native histograms are float stale-NaN
   samples, as in Prometheus.
 
-`scrape_protocols` accepts `PrometheusProto` and `PrometheusText0.0.4`. The
-newer text formats (`PrometheusText1.0.0`, `OpenMetricsText*`) are
-rejected at startup: the text parser speaks 0.0.4, so it must not offer
-formats it would mis-parse. The response's `Content-Type` decides which
+`scrape_protocols` accepts `PrometheusProto`, `PrometheusText1.0.0` and
+`PrometheusText0.0.4`; the default is Prometheus' minus OpenMetrics
+(`PrometheusText1.0.0`, `PrometheusText0.0.4`, with `PrometheusProto` first
+when native histograms are on). `OpenMetricsText*` is rejected at startup:
+its semantics differ from the text formats, so the agent must not offer a
+format it would mis-parse. The response's `Content-Type` decides which
 parser runs; a missing or unknown type is parsed as text, as before. There
 is no `fallback_scrape_protocol`.
+
+### UTF-8 metric and label names
+
+As in Prometheus 3, `metric_name_validation_scheme` defaults to `utf8`: any
+non-empty UTF-8 metric or label name is valid. Text format 1.0.0 spells such
+names as quoted strings (`{"http.server.duration", "url.scheme"="https"}`),
+and the `Accept` header asks targets for them with
+`escaping=allow-utf-8` (`metric_name_escaping_scheme`; `underscores`, `dots`
+and `values` ask the target to escape instead). Both settings exist globally
+and per job and resolve like Prometheus' (a job that only sets `legacy`
+validation escapes with `underscores`).
+
+With `metric_name_validation_scheme: legacy`, names must match
+`[a-zA-Z_:][a-zA-Z0-9_:]*` (metrics) and `[a-zA-Z_][a-zA-Z0-9_]*` (labels):
+relabel rules writing other names fail at startup, and a scrape whose series
+still carry such a name after `metric_relabel_configs` is discarded. That
+check covers names from the body (text or protobuf) and target labels, so a
+metric relabel rule can repair them first. `external_labels` follow the
+global scheme only, as Prometheus adds them at remote write. Use it when a remote-write
+receiver only accepts legacy names. Parsing UTF-8 names costs nothing for
+bodies without them; a body where every line quotes its names parses about
+10% slower than the same body with legacy names.
 
 Relabeling implements the full Prometheus action set: `replace`, `keep`,
 `drop`, `keepequal`, `dropequal`, `hashmod` (MD5, bit-compatible with
@@ -148,8 +174,9 @@ ships for Prometheus itself.
   the exposition parsers emit series directly, so a sample goes scrape body → `TimeSeries` → snappy
   compressed `WriteRequest` with no intermediate metric model.
 - **Parser** (`src/parser.rs`): single-pass, byte-level, regex-free parser
-  for the text exposition format 0.0.4 with pragmatic OpenMetrics tolerance
-  (`# EOF`, exemplars ignored, float-second timestamps converted).
+  for the text exposition formats 0.0.4 and 1.0.0 (quoted UTF-8 names) with
+  pragmatic OpenMetrics tolerance (`# EOF`, exemplars ignored, float-second
+  timestamps converted).
 - **Protobuf parser** (`src/protobuf.rs`): decodes delimited
   `MetricFamily` messages with `prost` and converts them like Prometheus'
   protobuf parser (summaries and classic histograms expanded, native

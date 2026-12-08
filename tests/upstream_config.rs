@@ -12,7 +12,13 @@ use std::{
     path::Path,
 };
 
-use prometheus_scrape_rs::config;
+use prometheus_scrape_rs::{
+    config,
+    model::{
+        NameEscapingScheme,
+        NameValidationScheme,
+    },
+};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/upstream/config");
 
@@ -94,6 +100,10 @@ const BAD: &[(&str, &str)] = &[
         "lowercase3.bad.yml",
         "'replacement' can not be set for lowercase",
     ),
+    (
+        "metric_name_validation_scheme.bad.yml",
+        "unknown variant `invalid_scheme`",
+    ),
     ("modulus_missing.bad.yml", "hashmod requires modulus > 0"),
     ("regex.bad.yml", "unclosed group"),
     (
@@ -155,6 +165,10 @@ const BAD: &[(&str, &str)] = &[
     (
         "scrape_config_files_scrape_protocols.bad.yml",
         "unknown variant `prometheusproto`",
+    ),
+    (
+        "scrape_config_utf8_conflicting.bad.yml",
+        "allow-utf-8 requires metric_name_validation_scheme utf8",
     ),
     (
         "scrape_interval.bad.yml",
@@ -249,4 +263,37 @@ fn every_bad_fixture_has_an_expected_error() {
         .filter(|name| !names.contains(**name))
         .collect();
     assert!(missing.is_empty(), "listed but not vendored: {missing:?}");
+}
+
+/// Upstream's `TestScrapeConfigNameValidationSettings`: the effective name
+/// schemes of the first job of each fixture.
+#[test]
+fn upstream_name_scheme_resolution() {
+    use NameEscapingScheme::{
+        AllowUtf8,
+        Dots,
+        Underscores,
+        Values,
+    };
+    use NameValidationScheme::{
+        Legacy,
+        Utf8,
+    };
+    for (name, validation, escaping) in [
+        ("scrape_config_default_validation_mode.yml", Utf8, AllowUtf8),
+        ("scrape_config_global_validation_mode.yml", Legacy, Dots),
+        ("scrape_config_local_validation_mode.yml", Legacy, Values),
+        ("scrape_config_local_global_validation_mode.yml", Utf8, Dots),
+        (
+            "scrape_config_local_infer_escaping.yml",
+            Legacy,
+            Underscores,
+        ),
+    ] {
+        let config =
+            config::parse_yaml(&read(name)).unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        let job = &config.scrape_configs[0];
+        assert_eq!(job.name_validation(&config.global), validation, "{name}");
+        assert_eq!(job.name_escaping(&config.global), escaping, "{name}");
+    }
 }

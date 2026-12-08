@@ -19,8 +19,9 @@ Only fixtures in scope for this agent are vendored. Left out are those that
 exercise features we do not implement (alerting, rule files, remote read,
 OTLP, TSDB storage, `scrape_config_files`, service discovery other than
 static/file/Kubernetes, Kubernetes `api_server`/`selectors`/`kubeconfig_file`,
-`metric_name_validation_scheme`, …): they fail on an unknown field, which says
-nothing about our validation.
+…): they fail on an unknown field, which says nothing about our validation.
+The `scrape_config_*_validation_mode` and `*_infer_escaping` fixtures also
+check the resolved name schemes against upstream's expectations.
 
 To update, copy the files again from a newer upstream commit, bump the commit
 above, and keep the edits out: if a fixture does not fit, leave it out rather
@@ -32,5 +33,5 @@ Not a file here but covered by the same license: the 34 cases of upstream's
 `TestRelabel` (`model/relabel/relabel_test.go`, same commit), translated
 mechanically into Rust with each rule written as `relabel_configs` YAML. Every
 case records its upstream line number and runs through both `relabel::process`
-and `BatchRelabeler`. Cases this agent deliberately does not follow (UTF-8
-label names) are listed in that file with the reason.
+and `BatchRelabeler`. Upstream runs the table under UTF-8 name validation, which
+is this agent's default too.

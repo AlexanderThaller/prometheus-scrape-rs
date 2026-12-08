@@ -76,6 +76,7 @@ fuzz_target!(|mode: FuzzMode<'_>| {
         native_histograms: true,
         classic_histograms: true,
         bucket_limit: 8,
+        ..protobuf::Options::default()
     };
     match mode {
         FuzzMode::RawWire(data) => {

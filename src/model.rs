@@ -11,6 +11,68 @@ use compact_str::CompactString;
 /// Reserved label name carrying the metric name.
 pub const METRIC_NAME_LABEL: &str = "__name__";
 
+/// Which metric and label names are valid (`metric_name_validation_scheme`).
+///
+/// `Utf8`, Prometheus 3's default, accepts any non-empty UTF-8 name.
+/// `Legacy` restricts metric names to `[a-zA-Z_:][a-zA-Z0-9_:]*` and label
+/// names to `[a-zA-Z_][a-zA-Z0-9_]*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+pub enum NameValidationScheme {
+    #[default]
+    #[serde(rename = "utf8")]
+    Utf8,
+    #[serde(rename = "legacy")]
+    Legacy,
+}
+
+impl NameValidationScheme {
+    #[must_use]
+    #[inline]
+    pub fn is_valid_label_name(self, name: &str) -> bool {
+        match self {
+            Self::Utf8 => !name.is_empty(),
+            Self::Legacy => crate::parser::is_valid_name(name, false),
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_valid_metric_name(self, name: &str) -> bool {
+        match self {
+            Self::Utf8 => !name.is_empty(),
+            Self::Legacy => crate::parser::is_valid_name(name, true),
+        }
+    }
+}
+
+/// How a target should escape names that are not legacy-valid
+/// (`metric_name_escaping_scheme`), sent to it in the `Accept` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
+pub enum NameEscapingScheme {
+    /// Send names unescaped; requires [`NameValidationScheme::Utf8`].
+    #[serde(rename = "allow-utf-8")]
+    AllowUtf8,
+    #[serde(rename = "underscores")]
+    Underscores,
+    #[serde(rename = "dots")]
+    Dots,
+    #[serde(rename = "values")]
+    Values,
+}
+
+impl NameEscapingScheme {
+    /// The value of the `escaping` media-type parameter.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowUtf8 => "allow-utf-8",
+            Self::Underscores => "underscores",
+            Self::Dots => "dots",
+            Self::Values => "values",
+        }
+    }
+}
+
 /// Prometheus staleness marker: a NaN with this exact bit pattern tells the
 /// receiver "this series ended here" instead of applying query lookback.
 /// Must be compared/constructed via bits — `==` on NaN is always false.

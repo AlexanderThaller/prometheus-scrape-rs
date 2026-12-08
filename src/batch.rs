@@ -365,6 +365,12 @@ pub struct SeriesBatch {
     pub labels: Vec<LabelRef>,
     pub series: Vec<SeriesEntry>,
     pub histograms: Vec<Histogram>,
+    /// Whether a metric or label name may fall outside the legacy name rules:
+    /// the text body quoted a name (format 1.0.0), or the body was protobuf
+    /// scraped for a legacy job, which is decoded under UTF-8 rules so metric
+    /// relabeling can still repair names. Legacy validation scans only such
+    /// batches (and those that target labels or relabeling could change).
+    pub may_have_non_legacy_names: bool,
 }
 
 /// Maximum label count per series handled by the stack-resident 2-slot
@@ -504,6 +510,7 @@ impl SeriesBatch {
             labels: Vec::with_capacity(labels_cap),
             series: Vec::with_capacity(series_cap),
             histograms: Vec::new(),
+            may_have_non_legacy_names: false,
         }
     }
 
@@ -527,6 +534,7 @@ impl SeriesBatch {
             labels,
             series: Vec::with_capacity(series_cap),
             histograms: Vec::new(),
+            may_have_non_legacy_names: false,
         }
     }
 
@@ -549,6 +557,7 @@ impl SeriesBatch {
         self.labels.clear();
         self.series.clear();
         self.histograms.clear();
+        self.may_have_non_legacy_names = false;
     }
 
     /// Label slice belonging to `entry`.

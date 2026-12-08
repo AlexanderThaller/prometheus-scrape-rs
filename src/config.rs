@@ -21,14 +21,21 @@ use serde::{
     Deserializer,
 };
 
-use crate::relabel::RelabelConfig;
+use crate::{
+    model::{
+        NameEscapingScheme,
+        NameValidationScheme,
+    },
+    relabel::RelabelConfig,
+};
 
 /// Parse and validate a Prometheus YAML configuration string (expanding
 /// `$(VAR)` environment placeholders).
 pub fn parse_yaml(raw: &str) -> anyhow::Result<Config> {
     let raw = expand_env_vars(raw);
-    let config: Config =
+    let mut config: Config =
         serde_saphyr::from_str(&raw).map_err(|err| anyhow::anyhow!("parsing config: {err}"))?;
+    config.resolve_name_validation();
     config.validate()?;
     Ok(config)
 }
@@ -80,6 +87,28 @@ pub struct Config {
 }
 
 impl Config {
+    /// Hand every relabel rule the name validation scheme that governs it:
+    /// the job's for `relabel_configs` and `metric_relabel_configs`, the
+    /// global one for `write_relabel_configs`, as in Prometheus.
+    fn resolve_name_validation(&mut self) {
+        for job in &mut self.scrape_configs {
+            let scheme = job.name_validation(&self.global);
+            for rule in job
+                .relabel_configs
+                .iter_mut()
+                .chain(&mut job.metric_relabel_configs)
+            {
+                rule.name_validation = scheme;
+            }
+        }
+        let scheme = self.global.name_validation();
+        for remote_write in &mut self.remote_write {
+            for rule in &mut remote_write.write_relabel_configs {
+                rule.name_validation = scheme;
+            }
+        }
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         for (section, value) in [
             ("rule_files", &self.rule_files),
@@ -133,6 +162,12 @@ pub struct GlobalConfig {
     /// Also ingest the classic `_bucket`/`_sum`/`_count` series of
     /// histograms that are ingested as native histograms.
     pub always_scrape_classic_histograms: bool,
+    /// Which metric and label names are valid; unset means UTF-8, as in
+    /// Prometheus 3.
+    pub metric_name_validation_scheme: Option<NameValidationScheme>,
+    /// How targets are asked to escape names; unset follows the validation
+    /// scheme (see [`GlobalConfig::name_escaping`]).
+    pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
     // Accepted but unused, like Prometheus agent mode: rule evaluation and
     // query logging do not exist in a scraping agent.
     evaluation_interval: Option<PromDuration>,
@@ -148,6 +183,8 @@ impl Default for GlobalConfig {
             scrape_protocols: None,
             scrape_native_histograms: false,
             always_scrape_classic_histograms: false,
+            metric_name_validation_scheme: None,
+            metric_name_escaping_scheme: None,
             evaluation_interval: None,
             query_log_file: None,
         }
@@ -193,12 +230,15 @@ impl ScrapeProtocol {
     }
 
     /// Whether this agent can parse the format. The text parser speaks
-    /// 0.0.4; the newer text formats (UTF-8 names, `OpenMetrics` `_created`
-    /// semantics) would be accepted from targets and then mis-parsed, so
-    /// they are refused at config load instead.
+    /// 0.0.4 and 1.0.0 (0.0.4 plus quoted UTF-8 names); `OpenMetrics`
+    /// (`_created` semantics, units, `# EOF`) would be accepted from targets
+    /// and then mis-parsed, so it is refused at config load instead.
     #[must_use]
     pub fn is_supported(self) -> bool {
-        matches!(self, Self::PrometheusProto | Self::PrometheusText0_0_4)
+        matches!(
+            self,
+            Self::PrometheusProto | Self::PrometheusText0_0_4 | Self::PrometheusText1_0_0
+        )
     }
 }
 
@@ -210,7 +250,7 @@ fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> Result<(), String>
         if !protocol.is_supported() {
             return Err(format!(
                 "scrape_protocols: {protocol:?} is not supported (supported: PrometheusProto, \
-                 PrometheusText0.0.4)"
+                 PrometheusText1.0.0, PrometheusText0.0.4)"
             ));
         }
         if protocols[..i].contains(protocol) {
@@ -221,12 +261,29 @@ fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> Result<(), String>
 }
 
 impl GlobalConfig {
+    /// Effective name validation scheme (UTF-8 unless set).
+    #[must_use]
+    pub fn name_validation(&self) -> NameValidationScheme {
+        self.metric_name_validation_scheme.unwrap_or_default()
+    }
+
+    /// Effective escaping scheme: as set, else unescaped UTF-8 names under
+    /// UTF-8 validation and underscores under legacy validation.
+    #[must_use]
+    pub fn name_escaping(&self) -> NameEscapingScheme {
+        self.metric_name_escaping_scheme
+            .unwrap_or(match self.name_validation() {
+                NameValidationScheme::Utf8 => NameEscapingScheme::AllowUtf8,
+                NameValidationScheme::Legacy => NameEscapingScheme::Underscores,
+            })
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         validate_positive_duration("global.scrape_interval", self.scrape_interval.as_duration())?;
         validate_positive_duration("global.scrape_timeout", self.scrape_timeout.as_duration())?;
+        let scheme = self.name_validation();
         for (name, value) in &self.external_labels {
-            if !crate::parser::is_valid_name(name, false) || name == crate::model::METRIC_NAME_LABEL
-            {
+            if !scheme.is_valid_label_name(name) || name == crate::model::METRIC_NAME_LABEL {
                 anyhow::bail!("global.external_labels: invalid label name {name:?}");
             }
             if value.is_empty() {
@@ -271,6 +328,9 @@ pub struct ScrapeConfig {
     /// resolution until they fit, and fail the scrape if they cannot. `0`
     /// disables the limit.
     pub native_histogram_bucket_limit: u32,
+    /// Per-job overrides of the [`GlobalConfig`] name schemes.
+    pub metric_name_validation_scheme: Option<NameValidationScheme>,
+    pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
     pub static_configs: Vec<StaticConfig>,
     pub file_sd_configs: Vec<FileSdConfig>,
     pub kubernetes_sd_configs: Vec<KubernetesSdConfig>,
@@ -300,6 +360,8 @@ impl Default for ScrapeConfig {
             scrape_native_histograms: None,
             always_scrape_classic_histograms: None,
             native_histogram_bucket_limit: 0,
+            metric_name_validation_scheme: None,
+            metric_name_escaping_scheme: None,
             static_configs: Vec::new(),
             file_sd_configs: Vec::new(),
             kubernetes_sd_configs: Vec::new(),
@@ -310,6 +372,29 @@ impl Default for ScrapeConfig {
 }
 
 impl ScrapeConfig {
+    /// Effective name validation scheme: the job's, else the global one.
+    #[must_use]
+    pub fn name_validation(&self, global: &GlobalConfig) -> NameValidationScheme {
+        self.metric_name_validation_scheme
+            .unwrap_or_else(|| global.name_validation())
+    }
+
+    /// Effective escaping scheme, resolved like Prometheus: the job's, else
+    /// the global one when the job does not set its own validation scheme,
+    /// else the default for the job's validation scheme (so a job that only
+    /// opts into legacy validation does not inherit `allow-utf-8`).
+    #[must_use]
+    pub fn name_escaping(&self, global: &GlobalConfig) -> NameEscapingScheme {
+        if let Some(escaping) = self.metric_name_escaping_scheme {
+            return escaping;
+        }
+        match self.metric_name_validation_scheme {
+            None => global.name_escaping(),
+            Some(NameValidationScheme::Utf8) => NameEscapingScheme::AllowUtf8,
+            Some(NameValidationScheme::Legacy) => NameEscapingScheme::Underscores,
+        }
+    }
+
     /// Effective scrape interval, falling back to the global default when
     /// unset.
     #[must_use]
@@ -347,9 +432,10 @@ impl ScrapeConfig {
     }
 
     /// Effective exposition formats, most preferred first: the job's list,
-    /// else the global one, else — like Prometheus — protobuf first when
-    /// native histograms are on (only protobuf carries them) and text only
-    /// otherwise.
+    /// else the global one, else — like Prometheus, minus the `OpenMetrics`
+    /// formats this agent does not parse — protobuf first when native
+    /// histograms are on (only protobuf carries them), then text 1.0.0 and
+    /// 0.0.4.
     #[must_use]
     pub fn protocols(&self, global: &GlobalConfig) -> Vec<ScrapeProtocol> {
         if let Some(protocols) = self
@@ -362,10 +448,14 @@ impl ScrapeConfig {
         if self.native_histograms(global) {
             vec![
                 ScrapeProtocol::PrometheusProto,
+                ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4,
             ]
         } else {
-            vec![ScrapeProtocol::PrometheusText0_0_4]
+            vec![
+                ScrapeProtocol::PrometheusText1_0_0,
+                ScrapeProtocol::PrometheusText0_0_4,
+            ]
         }
     }
 
@@ -393,6 +483,15 @@ impl ScrapeConfig {
         if let Some(protocols) = &self.scrape_protocols {
             validate_scrape_protocols(protocols)
                 .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        }
+        if self.name_escaping(global) == NameEscapingScheme::AllowUtf8
+            && self.name_validation(global) != NameValidationScheme::Utf8
+        {
+            anyhow::bail!(
+                "scrape config {:?}: metric_name_escaping_scheme allow-utf-8 requires \
+                 metric_name_validation_scheme utf8",
+                self.job_name
+            );
         }
         if self.scheme != "http" && self.scheme != "https" {
             anyhow::bail!(
@@ -1165,6 +1264,81 @@ global:
     }
 
     #[test]
+    fn relabel_rules_get_their_scope_name_validation() {
+        let yaml = r"
+global:
+  metric_name_validation_scheme: legacy
+scrape_configs:
+  - job_name: legacy_job
+    relabel_configs:
+      - target_label: t
+        replacement: x
+    metric_relabel_configs:
+      - target_label: t
+        replacement: x
+  - job_name: utf8_job
+    metric_name_validation_scheme: utf8
+    metric_relabel_configs:
+      - target_label: t.x
+        replacement: x
+remote_write:
+  - url: http://rw/api/v1/write
+    write_relabel_configs:
+      - target_label: t
+        replacement: x
+";
+        let config = parse_yaml(yaml).expect("must load");
+        let [legacy_job, utf8_job] = config.scrape_configs.as_slice() else {
+            panic!("two jobs");
+        };
+        assert_eq!(
+            legacy_job.relabel_configs[0].name_validation,
+            NameValidationScheme::Legacy
+        );
+        assert_eq!(
+            legacy_job.metric_relabel_configs[0].name_validation,
+            NameValidationScheme::Legacy
+        );
+        assert_eq!(
+            utf8_job.metric_relabel_configs[0].name_validation,
+            NameValidationScheme::Utf8
+        );
+        assert_eq!(
+            config.remote_write[0].write_relabel_configs[0].name_validation,
+            NameValidationScheme::Legacy
+        );
+
+        // The same UTF-8 target under the legacy scheme fails to load.
+        let err = parse_yaml(
+            r"
+global:
+  metric_name_validation_scheme: legacy
+scrape_configs:
+  - job_name: j
+    metric_relabel_configs:
+      - target_label: t.x
+        replacement: x
+",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("invalid 'target_label'"), "{err}");
+    }
+
+    #[test]
+    fn external_labels_follow_the_name_validation_scheme() {
+        parse_yaml("global:\n  external_labels:\n    cluster.name: a\n")
+            .expect("utf8 label name accepted by default");
+        let err = parse_yaml(
+            "global:\n  metric_name_validation_scheme: legacy\n  external_labels:\n    \
+             cluster.name: a\n",
+        )
+        .expect_err("legacy rejects it")
+        .to_string();
+        assert!(err.contains("invalid label name"), "{err}");
+    }
+
+    #[test]
     fn parses_body_size_limit() {
         for (input, want) in [
             ("0", 0),
@@ -1811,6 +1985,7 @@ scrape_configs:
             inherits.protocols(global),
             [
                 ScrapeProtocol::PrometheusProto,
+                ScrapeProtocol::PrometheusText1_0_0,
                 ScrapeProtocol::PrometheusText0_0_4
             ],
             "native histograms put protobuf first by default"
@@ -1821,7 +1996,10 @@ scrape_configs:
         assert_eq!(overrides.native_histogram_bucket_limit, 160);
         assert_eq!(
             overrides.protocols(global),
-            [ScrapeProtocol::PrometheusText0_0_4]
+            [
+                ScrapeProtocol::PrometheusText1_0_0,
+                ScrapeProtocol::PrometheusText0_0_4
+            ]
         );
 
         assert_eq!(
@@ -1841,7 +2019,10 @@ scrape_configs:
         assert!(!job.native_histograms(&config.global));
         assert_eq!(
             job.protocols(&config.global),
-            [ScrapeProtocol::PrometheusText0_0_4]
+            [
+                ScrapeProtocol::PrometheusText1_0_0,
+                ScrapeProtocol::PrometheusText0_0_4
+            ]
         );
     }
 
@@ -1853,7 +2034,7 @@ scrape_configs:
                 "not supported",
             ),
             (
-                "scrape_configs:\n  - job_name: a\n    scrape_protocols: [PrometheusText1.0.0]\n",
+                "scrape_configs:\n  - job_name: a\n    scrape_protocols: [OpenMetricsText0.0.1]\n",
                 "not supported",
             ),
             (

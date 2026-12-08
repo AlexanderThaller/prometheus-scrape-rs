@@ -106,6 +106,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
             native_histograms: round % 2 == 0,
             classic_histograms: false,
             bucket_limit: 0,
+            name_validation: crate::model::NameValidationScheme::Utf8,
         };
         let mut batch = crate::protobuf::parse_batch_with_options(
             &protobuf_body,
@@ -501,6 +502,7 @@ mod tests {
                 native_histograms,
                 classic_histograms: false,
                 bucket_limit: 0,
+                name_validation: crate::model::NameValidationScheme::Utf8,
             };
             let mut batch = crate::protobuf::parse_batch_with_options(
                 &body,
