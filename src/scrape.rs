@@ -208,12 +208,15 @@ async fn run_job(
             .filter(|key| !desired.contains_key(key))
             .copied()
             .collect();
-        for key in removed {
-            if let Some(target) = running.remove(&key) {
+        let removed_handles: Vec<JoinHandle<()>> = removed
+            .into_iter()
+            .filter_map(|key| {
+                let target = running.remove(&key)?;
                 let _ = target.removed_tx.send(true);
-                let _ = target.handle.await;
-            }
-        }
+                Some(target.handle)
+            })
+            .collect();
+        futures::future::join_all(removed_handles).await;
         for (key, target) in desired {
             running.entry(key).or_insert_with(|| {
                 let (removed_tx, removed_rx) = watch::channel(false);
@@ -622,15 +625,32 @@ fn build_single_target(
     for label in &labels {
         if let Some(param) = label.name.strip_prefix("__param_") {
             params.push((param.to_owned(), label.value.to_string()));
+            // Preserve additional values from multi-valued `job.params` (index
+            // 1..), matching Prometheus where `__param_<k>` overrides only the
+            // first value.
+            if let Some(extra) = job.params.get(param) {
+                for v in extra.iter().skip(1) {
+                    params.push((param.to_owned(), v.clone()));
+                }
+            }
         }
     }
+    params.sort_by(|a, b| a.0.cmp(&b.0));
     add_if_absent(&mut labels, "instance", &address);
 
     labels.retain(|label| !label.name.starts_with("__"));
     sort_labels(&mut labels);
 
     let (report_labels, report_name_pos) = build_report_labels(&labels, external_labels.as_ref());
-    let url = format!("{scheme}://{address}{path}");
+    let host_port = if address.contains(':')
+        && !address.starts_with('[')
+        && address.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        format!("[{address}]")
+    } else {
+        address
+    };
+    let url = format!("{scheme}://{host_port}{path}");
     let request_url = reqwest::Url::parse(&url).ok().map(|mut parsed| {
         if !params.is_empty() {
             parsed
@@ -834,15 +854,25 @@ async fn scrape_loop(
     mut removed: watch::Receiver<bool>,
 ) {
     // Deterministic per-target offset spreads scrapes over the interval,
-    // like Prometheus' scrapeloop offset.
-    let offset_nanos = hash_bytes(target.url.as_bytes())
-        % u64::try_from(target.interval.as_nanos()).unwrap_or(u64::MAX);
+    // like Prometheus' scrapeloop offset (including query params so blackbox
+    // targets sharing a path spread out too).
+    let interval = target.interval.max(Duration::from_millis(1));
+    let mut offset_hasher = crate::hash::FxHasher::default();
+    std::hash::Hasher::write(&mut offset_hasher, target.url.as_bytes());
+    for (k, v) in &target.params {
+        std::hash::Hasher::write(&mut offset_hasher, k.as_bytes());
+        std::hash::Hasher::write(&mut offset_hasher, v.as_bytes());
+    }
+    let offset_nanos = std::hash::Hasher::finish(&offset_hasher)
+        % u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
     tokio::select! {
-        () = tokio::time::sleep(Duration::from_nanos(offset_nanos)) => {}
+        biased;
         _ = shutdown.wait_for(|stop| *stop) => return,
+        _ = removed.wait_for(|gone| *gone) => return,
+        () = tokio::time::sleep(Duration::from_nanos(offset_nanos)) => {}
     }
 
-    let mut ticker = tokio::time::interval(target.interval);
+    let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     debug!(url = target.url, "scrape loop started");
     // Log failures on state transitions only: one warning when a target
@@ -858,7 +888,7 @@ async fn scrape_loop(
     let mut scratch = ScrapeScratch::default();
     loop {
         tokio::select! {
-            _ = ticker.tick() => {}
+            biased;
             _ = shutdown.wait_for(|stop| *stop) => return,
             _ = removed.wait_for(|gone| *gone) => {
                 // Target left the target set: everything it wrote ends now.
@@ -879,6 +909,7 @@ async fn scrape_loop(
                 remote_write.send_batch(markers);
                 return;
             }
+            _ = ticker.tick() => {}
         }
         let outcome = scrape_once(&target, &client, &http, &body_pool, &mut scratch).await;
         crate::telemetry::METRICS.scrapes_total.inc();
@@ -1425,18 +1456,19 @@ async fn scrape_once(
                     crate::telemetry::METRICS
                         .samples_scraped_total
                         .add(scraped as u64);
-                    if target.sample_limit > 0 && scraped as u64 > target.sample_limit {
+                    finalize_batch(&mut parsed, target, scratch);
+                    let final_len = parsed.len();
+                    if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
                         parsed.labels.clear();
                         scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
                         error = Some(format!(
-                            "sample_limit exceeded ({scraped} > {}); scrape discarded",
+                            "sample_limit exceeded ({final_len} > {}); scrape discarded",
                             target.sample_limit
                         ));
                     } else {
                         up = 1.0;
-                        finalize_batch(&mut parsed, target, scratch);
-                        kept = parsed.len();
+                        kept = final_len;
                         batch = parsed;
                         if target.track_staleness {
                             retained_body = Some(body);
@@ -1588,7 +1620,7 @@ async fn read_body(
         .min(MAX_PREALLOCATED_BODY);
     let mut body = body_pool.checkout(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
-        if limit > 0 && body.len() as u64 + chunk.len() as u64 > limit {
+        if limit > 0 && (body.len() as u64).saturating_add(chunk.len() as u64) > limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
         }
         body.extend_from_slice(&chunk);
@@ -1626,7 +1658,13 @@ fn intern_target_and_external_labels(
     }
 
     let pre_external_syms = arena.len();
-    let mut external_conflict_free = target.metric_relabel_configs.is_empty();
+    // When `honor_labels == false && !target_conflict_free`,
+    // `merge_target_label_refs` may synthesize `exported_<name>` labels that
+    // were not in `arena` before interning; disable the blind external-label
+    // append fast path in that case so an external `exported_<name>` label
+    // cannot be duplicated on the wire.
+    let mut external_conflict_free =
+        target.metric_relabel_configs.is_empty() && (target_conflict_free || target.honor_labels);
     scratch.external_refs.clear();
     for label in target.external_labels.iter() {
         let name = scratch.interner.intern(arena, &label.name);
@@ -1845,10 +1883,6 @@ fn now_ms() -> i64 {
         })
 }
 
-fn hash_bytes(data: &[u8]) -> u64 {
-    crate::hash::hash_bytes(data)
-}
-
 /// Hash a label set into `hasher`. [`crate::hash::FxHasher`] folds each
 /// part's length into the state, which keeps `("ab","c")` distinct from
 /// `("a","bc")` without separator bytes. Used for target identities; the
@@ -1958,8 +1992,8 @@ mod tests {
     fn hash_bytes_is_deterministic() {
         // The hash is process-internal: only self-consistency matters,
         // there is no external reference vector to pin.
-        assert_eq!(hash_bytes(b"a"), hash_bytes(b"a"));
-        assert_ne!(hash_bytes(b"a"), hash_bytes(b"b"));
+        assert_eq!(crate::hash::hash_bytes(b"a"), crate::hash::hash_bytes(b"a"));
+        assert_ne!(crate::hash::hash_bytes(b"a"), crate::hash::hash_bytes(b"b"));
     }
 
     /// Minimal target for tracker tests: no relabeling, one external label.
@@ -2590,6 +2624,89 @@ relabel_configs:
         assert_eq!(
             pool.buffers.lock().expect("lock").len(),
             BODY_POOL_MAX_BUFFERS
+        );
+    }
+
+    #[test]
+    fn external_exported_label_never_duplicates_synthesized_exported_label() {
+        let mut scratch = ScrapeScratch::default();
+        let mut parsed = crate::parser::parse_batch_with_options(
+            "m{job=\"scraped-job\"} 1\n",
+            1_700_000_000_000,
+            true,
+            false,
+            &mut scratch.interner,
+        )
+        .expect("parse");
+
+        let external: Arc<[Label]> = Arc::from([Label::new("exported_job", "ext-exported")]);
+        let target_labels = vec![Label::new("job", "target-job")];
+        let (report_labels, report_name_pos) = build_report_labels(&target_labels, &external);
+        let target = Target {
+            url: "http://127.0.0.1:9090/metrics".to_owned(),
+            params: Vec::new(),
+            request_url: None,
+            labels: target_labels,
+            report_labels,
+            report_name_pos,
+            interval: Duration::from_secs(15),
+            honor_labels: false,
+            honor_timestamps: true,
+            sample_limit: 0,
+            body_size_limit: 0,
+            protobuf: crate::protobuf::Options::default(),
+            metric_relabel_configs: Vec::new(),
+            external_labels: external,
+            track_staleness: false,
+        };
+
+        finalize_batch(&mut parsed, &target, &mut scratch);
+        let series = parsed.to_timeseries();
+        assert_eq!(series.len(), 1);
+        let exported_count = series[0]
+            .labels
+            .iter()
+            .filter(|l| l.name == "exported_job")
+            .count();
+        assert_eq!(
+            exported_count, 1,
+            "must not emit duplicate exported_job: {:?}",
+            series[0].labels
+        );
+        assert_eq!(get_label(&series[0].labels, "exported_job"), "scraped-job");
+        assert_eq!(get_label(&series[0].labels, "job"), "target-job");
+    }
+
+    #[test]
+    fn build_targets_preserves_multi_params_and_brackets_ipv6() {
+        let mut params = std::collections::HashMap::new();
+        params.insert(
+            "collect[]".to_owned(),
+            vec!["cpu".to_owned(), "meminfo".to_owned()],
+        );
+        let job = ScrapeConfig {
+            job_name: "ipv6-node".to_owned(),
+            params,
+            ..Default::default()
+        };
+        let global = GlobalConfig::default();
+        let groups = vec![TargetGroup {
+            targets: vec!["fd00::1".to_owned()],
+            labels: std::collections::BTreeMap::new(),
+        }];
+        let targets = build_targets(&job, &global, &groups, &Arc::from([]), false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].url, "http://[fd00::1]/metrics");
+        assert!(targets[0].request_url.is_some());
+        let query = targets[0]
+            .request_url
+            .as_ref()
+            .expect("valid ipv6 url")
+            .query()
+            .expect("query");
+        assert!(
+            query.contains("cpu") && query.contains("meminfo"),
+            "{query}"
         );
     }
 }

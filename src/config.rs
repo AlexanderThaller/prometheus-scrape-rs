@@ -90,7 +90,7 @@ impl Config {
         self.global.validate()?;
         let mut seen_job_names = std::collections::HashSet::new();
         for scrape_config in &self.scrape_configs {
-            scrape_config.validate()?;
+            scrape_config.validate(&self.global)?;
             if !seen_job_names.insert(scrape_config.job_name.as_str()) {
                 anyhow::bail!(
                     "duplicate job_name {:?} in scrape_configs",
@@ -210,6 +210,19 @@ fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> Result<(), String>
 
 impl GlobalConfig {
     fn validate(&self) -> anyhow::Result<()> {
+        validate_positive_duration("global.scrape_interval", self.scrape_interval.as_duration())?;
+        validate_positive_duration("global.scrape_timeout", self.scrape_timeout.as_duration())?;
+        for (name, value) in &self.external_labels {
+            if !crate::parser::is_valid_name(name, false) || name == crate::model::METRIC_NAME_LABEL
+            {
+                anyhow::bail!("global.external_labels: invalid label name {name:?}");
+            }
+            if value.is_empty() {
+                anyhow::bail!(
+                    "global.external_labels: label {name:?} must not have an empty value"
+                );
+            }
+        }
         if let Some(protocols) = &self.scrape_protocols {
             validate_scrape_protocols(protocols).map_err(|err| anyhow::anyhow!("global: {err}"))?;
         }
@@ -341,9 +354,26 @@ impl ScrapeConfig {
         }
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    fn validate(&self, global: &GlobalConfig) -> anyhow::Result<()> {
         if self.job_name.is_empty() {
             anyhow::bail!("job_name must not be empty");
+        }
+        if let Some(interval) = self.scrape_interval {
+            validate_positive_duration("scrape_interval", interval.as_duration())
+                .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        }
+        if let Some(timeout) = self.scrape_timeout {
+            validate_positive_duration("scrape_timeout", timeout.as_duration())
+                .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+            if timeout.as_duration() > self.interval(global) {
+                anyhow::bail!(
+                    "scrape config {:?}: scrape_timeout ({:?}) must not exceed scrape_interval \
+                     ({:?})",
+                    self.job_name,
+                    timeout.as_duration(),
+                    self.interval(global)
+                );
+            }
         }
         if let Some(protocols) = &self.scrape_protocols {
             validate_scrape_protocols(protocols)
@@ -364,8 +394,32 @@ impl ScrapeConfig {
             self.basic_auth.as_ref(),
             self.authorization.as_ref(),
             self.bearer_token.as_ref(),
+            self.bearer_token_file.as_ref(),
         )
         .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        for file_sd in &self.file_sd_configs {
+            validate_positive_duration(
+                "file_sd_configs.refresh_interval",
+                file_sd.refresh_interval.as_duration(),
+            )
+            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        }
+        for (i, rule) in self.relabel_configs.iter().enumerate() {
+            rule.validate().map_err(|err| {
+                anyhow::anyhow!(
+                    "scrape config {:?}: relabel_configs[{i}]: {err}",
+                    self.job_name
+                )
+            })?;
+        }
+        for (i, rule) in self.metric_relabel_configs.iter().enumerate() {
+            rule.validate().map_err(|err| {
+                anyhow::anyhow!(
+                    "scrape config {:?}: metric_relabel_configs[{i}]: {err}",
+                    self.job_name
+                )
+            })?;
+        }
         for kubernetes_sd in &self.kubernetes_sd_configs {
             kubernetes_sd
                 .validate()
@@ -542,6 +596,22 @@ impl RemoteWriteConfig {
     fn validate(&self) -> anyhow::Result<()> {
         validate_url(&self.url)
             .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+        validate_positive_duration("remote_timeout", self.remote_timeout.as_duration())
+            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+        for (name, value) in &self.headers {
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                anyhow::anyhow!(
+                    "remote_write {:?}: invalid header name {name:?}: {err}",
+                    self.url
+                )
+            })?;
+            reqwest::header::HeaderValue::from_str(value).map_err(|err| {
+                anyhow::anyhow!(
+                    "remote_write {:?}: invalid value for header {name:?}: {err}",
+                    self.url
+                )
+            })?;
+        }
         validate_basic_auth(self.basic_auth.as_ref())
             .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
         validate_authorization(self.authorization.as_ref())
@@ -550,8 +620,17 @@ impl RemoteWriteConfig {
             self.basic_auth.as_ref(),
             self.authorization.as_ref(),
             self.bearer_token.as_ref(),
+            None,
         )
         .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+        for (i, rule) in self.write_relabel_configs.iter().enumerate() {
+            rule.validate().map_err(|err| {
+                anyhow::anyhow!(
+                    "remote_write {:?}: write_relabel_configs[{i}]: {err}",
+                    self.url
+                )
+            })?;
+        }
         self.queue_config
             .validate()
             .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
@@ -602,8 +681,34 @@ impl QueueConfig {
         if self.max_shards < self.min_shards {
             anyhow::bail!("queue_config.max_shards must be >= min_shards");
         }
+        validate_positive_duration(
+            "queue_config.batch_send_deadline",
+            self.batch_send_deadline.as_duration(),
+        )?;
+        validate_positive_duration("queue_config.min_backoff", self.min_backoff.as_duration())?;
+        validate_positive_duration("queue_config.max_backoff", self.max_backoff.as_duration())?;
+        if self.min_backoff.as_duration() > self.max_backoff.as_duration() {
+            anyhow::bail!(
+                "queue_config.min_backoff ({:?}) must not exceed max_backoff ({:?})",
+                self.min_backoff.as_duration(),
+                self.max_backoff.as_duration()
+            );
+        }
         Ok(())
     }
+}
+
+/// Reject zero or absurdly huge durations (> 365 days) that would panic
+/// `tokio::time::interval` or overflow `Instant::now() + period`.
+fn validate_positive_duration(field: &str, dur: Duration) -> anyhow::Result<()> {
+    const MAX_DURATION: Duration = Duration::from_hours(8760);
+    if dur.is_zero() {
+        anyhow::bail!("{field} must be greater than 0");
+    }
+    if dur > MAX_DURATION {
+        anyhow::bail!("{field} ({dur:?}) exceeds maximum allowed duration of 365d");
+    }
+    Ok(())
 }
 
 fn validate_basic_auth(basic_auth: Option<&BasicAuth>) -> anyhow::Result<()> {
@@ -630,25 +735,28 @@ fn validate_exclusive_auth(
     basic_auth: Option<&BasicAuth>,
     authorization: Option<&Authorization>,
     bearer_token: Option<&String>,
+    bearer_token_file: Option<&PathBuf>,
 ) -> anyhow::Result<()> {
     let set_count = usize::from(basic_auth.is_some())
         + usize::from(authorization.is_some())
-        + usize::from(bearer_token.is_some());
+        + usize::from(bearer_token.is_some())
+        + usize::from(bearer_token_file.is_some());
     if set_count > 1 {
-        anyhow::bail!("at most one of basic_auth, authorization, or bearer_token may be set");
+        anyhow::bail!(
+            "at most one of basic_auth, authorization, or bearer_token / bearer_token_file may be \
+             set"
+        );
     }
     Ok(())
 }
 
-/// Minimal http(s) URL validation: checks the scheme prefix and a non-empty
-/// host.
+/// Validate that `url` is a parseable `http://` or `https://` URL with a host.
 fn validate_url(url: &str) -> anyhow::Result<()> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .ok_or_else(|| anyhow::anyhow!("url must start with http:// or https://"))?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        anyhow::bail!("url must start with http:// or https://");
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|err| anyhow::anyhow!("invalid url: {err}"))?;
+    if parsed.host_str().is_none() {
         anyhow::bail!("url is missing a host");
     }
     Ok(())
@@ -1074,7 +1182,9 @@ kubernetes_sd_configs:
       node: true
 ";
         let config: ScrapeConfig = serde_saphyr::from_str(yaml).expect("must parse");
-        config.validate().expect("must validate");
+        config
+            .validate(&GlobalConfig::default())
+            .expect("must validate");
         assert_eq!(config.kubernetes_sd_configs.len(), 2);
         assert_eq!(
             config.kubernetes_sd_configs[0].role,
@@ -1095,7 +1205,10 @@ kubernetes_sd_configs:
   - role: ingress
 ";
         let config: ScrapeConfig = serde_saphyr::from_str(yaml).expect("must parse");
-        let err = config.validate().expect_err("must fail").to_string();
+        let err = config
+            .validate(&GlobalConfig::default())
+            .expect_err("must fail")
+            .to_string();
         assert!(err.contains("not supported yet"), "unexpected error: {err}");
     }
 
@@ -1608,5 +1721,60 @@ scrape_configs:
         assert!(
             serde_saphyr::from_str::<Config>("global:\n  scrape_protocols: [Bogus]\n").is_err()
         );
+    }
+
+    #[test]
+    fn rejects_zero_durations_unvalidated_relabels_and_conflicting_auth() {
+        for (yaml, expected) in [
+            ("global:\n  scrape_interval: 0s\n", "greater than 0"),
+            ("global:\n  scrape_timeout: 0s\n", "greater than 0"),
+            (
+                "scrape_configs:\n  - job_name: a\n    scrape_interval: 10s\n    scrape_timeout: \
+                 20s\n",
+                "must not exceed",
+            ),
+            (
+                "global:\n  external_labels:\n    __name__: bad\n",
+                "invalid label name",
+            ),
+            (
+                "global:\n  external_labels:\n    env: \"\"\n",
+                "empty value",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    bearer_token: x\n    bearer_token_file: \
+                 /tmp/tok\n",
+                "at most one",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    relabel_configs:\n      - action: \
+                 hashmod\n        target_label: t\n",
+                "modulus > 0",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    file_sd_configs:\n      - files: \
+                 [\"*.yml\"]\n        refresh_interval: 0s\n",
+                "greater than 0",
+            ),
+            (
+                "remote_write:\n  - url: http://localhost:9090/write\n    queue_config:\n      \
+                 batch_send_deadline: 0s\n",
+                "greater than 0",
+            ),
+            (
+                "remote_write:\n  - url: http://localhost:9090/write\n    queue_config:\n      \
+                 min_backoff: 10s\n      max_backoff: 5s\n",
+                "must not exceed",
+            ),
+            (
+                "remote_write:\n  - url: http://localhost:9090/write\n    \
+                 write_relabel_configs:\n      - action: hashmod\n        target_label: t\n",
+                "modulus > 0",
+            ),
+        ] {
+            let config: Config = serde_saphyr::from_str(yaml).expect("must parse");
+            let err = config.validate().expect_err(expected).to_string();
+            assert!(err.contains(expected), "{err} vs {expected} for {yaml}");
+        }
     }
 }
