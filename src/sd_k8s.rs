@@ -255,24 +255,28 @@ fn spawn_discovery(client: kube::Client, key: &DiscoveryKey) -> SharedDiscovery 
 
     let (tx, groups) = watch::channel(None);
     let task = tokio::spawn(async move {
-        for r in &pod_reflectors {
-            r.store.wait_until_ready().await.ok();
+        let ready = wait_initial_sync(
+            &pod_reflectors,
+            &slice_reflectors,
+            &service_reflectors,
+            node_reflector.as_ref(),
+        )
+        .await;
+        if ready {
+            info!(
+                ?role,
+                namespaces = namespaces.len(),
+                attach_node,
+                "kubernetes_sd synced"
+            );
+        } else {
+            warn!(
+                ?role,
+                namespaces = namespaces.len(),
+                attach_node,
+                "kubernetes_sd initial sync timed out; proceeding with synced stores"
+            );
         }
-        for r in &slice_reflectors {
-            r.store.wait_until_ready().await.ok();
-        }
-        for r in &service_reflectors {
-            r.store.wait_until_ready().await.ok();
-        }
-        if let Some(r) = &node_reflector {
-            r.store.wait_until_ready().await.ok();
-        }
-        info!(
-            ?role,
-            namespaces = namespaces.len(),
-            attach_node,
-            "kubernetes_sd synced"
-        );
 
         let pod_stores: Vec<Store<Pod>> = pod_reflectors.iter().map(|r| r.store.clone()).collect();
         let slice_stores: Vec<Store<EndpointSlice>> =
@@ -317,6 +321,38 @@ fn spawn_discovery(client: kube::Client, key: &DiscoveryKey) -> SharedDiscovery 
 }
 
 const MAX_DEBOUNCE: Duration = Duration::from_secs(5);
+const INITIAL_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait concurrently for all reflectors' initial LIST+WATCH sync up to
+/// [`INITIAL_SYNC_TIMEOUT`], so an RBAC 403 on a single namespace or auxiliary
+/// resource cannot permanently starve all healthy stores.
+async fn wait_initial_sync(
+    pod_reflectors: &[Arc<SharedReflector<Pod>>],
+    slice_reflectors: &[Arc<SharedReflector<EndpointSlice>>],
+    service_reflectors: &[Arc<SharedReflector<Service>>],
+    node_reflector: Option<&Arc<SharedReflector<Node>>>,
+) -> bool {
+    let wait_all = async {
+        futures::future::join4(
+            futures::future::join_all(pod_reflectors.iter().map(|r| r.store.wait_until_ready())),
+            futures::future::join_all(slice_reflectors.iter().map(|r| r.store.wait_until_ready())),
+            futures::future::join_all(
+                service_reflectors
+                    .iter()
+                    .map(|r| r.store.wait_until_ready()),
+            ),
+            async {
+                if let Some(r) = node_reflector {
+                    let _ = r.store.wait_until_ready().await;
+                }
+            },
+        )
+        .await;
+    };
+    tokio::time::timeout(INITIAL_SYNC_TIMEOUT, wait_all)
+        .await
+        .is_ok()
+}
 
 async fn wait_debounced(revisions: &mut Vec<watch::Receiver<u64>>) -> bool {
     if !wait_any_changed(revisions).await {
@@ -487,16 +523,28 @@ fn build(
 }
 
 /// Resolve the namespaces to watch; `None` means all namespaces.
+///
+/// Mirrors upstream Prometheus `discovery/kubernetes`: explicit
+/// `namespaces.names` takes precedence over `own_namespace`; an empty string
+/// `""` represents all namespaces (`None`).
 fn namespaces(config: &KubernetesSdConfig) -> anyhow::Result<Vec<Option<String>>> {
-    let mut names: Vec<Option<String>> =
-        config.namespaces.names.iter().cloned().map(Some).collect();
-    if config.namespaces.own_namespace {
+    let mut names: Vec<Option<String>> = if !config.namespaces.names.is_empty() {
+        config
+            .namespaces
+            .names
+            .iter()
+            .map(|n| (!n.is_empty()).then(|| n.clone()))
+            .collect()
+    } else if config.namespaces.own_namespace {
         let own = std::fs::read_to_string(SERVICE_ACCOUNT_NAMESPACE_FILE)
             .map_err(|err| anyhow::anyhow!("reading {SERVICE_ACCOUNT_NAMESPACE_FILE}: {err}"))?;
-        names.push(Some(own.trim().to_owned()));
-    }
-    if names.is_empty() {
-        names.push(None);
+        let trimmed = own.trim();
+        vec![(!trimmed.is_empty()).then(|| trimmed.to_owned())]
+    } else {
+        vec![None]
+    };
+    if names.iter().any(Option::is_none) {
+        return Ok(vec![None]);
     }
     names.sort();
     names.dedup();
@@ -1011,5 +1059,36 @@ mod tests {
 
         let _d3 = cache.get_or_spawn(key_a, |_| make(Arc::clone(&spawns)));
         assert_eq!(spawns.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn namespaces_prefers_explicit_names_over_own_namespace_and_maps_empty_to_all() {
+        use crate::config::NamespaceDiscovery;
+
+        // Explicit `names` takes precedence over `own_namespace` (does not fail
+        // reading serviceaccount file outside a cluster).
+        let cfg = KubernetesSdConfig {
+            role: KubernetesRole::Pod,
+            namespaces: NamespaceDiscovery {
+                own_namespace: true,
+                names: vec!["prod".to_owned(), "staging".to_owned(), "prod".to_owned()],
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            namespaces(&cfg).expect("explicit names ignore own_namespace"),
+            vec![Some("prod".to_owned()), Some("staging".to_owned())]
+        );
+
+        // Empty string `""` in `names` means all namespaces (`None`).
+        let cfg_all = KubernetesSdConfig {
+            role: KubernetesRole::Pod,
+            namespaces: NamespaceDiscovery {
+                own_namespace: false,
+                names: vec!["prod".to_owned(), String::new()],
+            },
+            ..Default::default()
+        };
+        assert_eq!(namespaces(&cfg_all).expect("empty -> all"), vec![None]);
     }
 }

@@ -348,6 +348,16 @@ fn find_container_id<'a>(
         .unwrap_or("")
 }
 
+fn pod_container_id<'a>(pod: &'a Pod, name: &str, is_init: bool) -> &'a str {
+    let status = pod.status.as_ref();
+    let statuses = if is_init {
+        status.and_then(|s| s.init_container_statuses.as_deref())
+    } else {
+        status.and_then(|s| s.container_statuses.as_deref())
+    };
+    find_container_id(statuses, name)
+}
+
 /// Regular containers followed by init containers, paired with whether each
 /// is an init container. Mirrors `append(pod.Spec.Containers,
 /// pod.Spec.InitContainers...)` plus the `i >= len(Containers)` init check.
@@ -457,6 +467,11 @@ pub fn pod_target_groups<S: BuildHasher>(
         }
     }
 
+    groups.sort_by(|a, b| {
+        a.targets
+            .cmp(&b.targets)
+            .then_with(|| a.labels.cmp(&b.labels))
+    });
     groups
 }
 
@@ -555,23 +570,13 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
                     let addr = join_host_port(pod_ip, &port_number);
 
                     let mut labels = base.clone();
-                    labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
-                    labels.insert(
-                        LBL_POD_CONTAINER_IMAGE.to_owned(),
-                        container.image.clone().unwrap_or_default(),
-                    );
-                    labels.insert(
-                        LBL_POD_CONTAINER_PORT_NAME.to_owned(),
-                        cport.name.clone().unwrap_or_default(),
-                    );
-                    labels.insert(LBL_POD_CONTAINER_PORT_NUMBER.to_owned(), port_number);
-                    labels.insert(
-                        LBL_POD_CONTAINER_PORT_PROTOCOL.to_owned(),
-                        cport.protocol.clone().unwrap_or_default(),
-                    );
-                    labels.insert(
-                        LBL_POD_CONTAINER_INIT.to_owned(),
-                        bool_str(is_init).to_owned(),
+                    insert_container_port_labels(
+                        &mut labels,
+                        pod,
+                        container,
+                        is_init,
+                        cport,
+                        port_number,
                     );
                     groups.push(TargetGroup {
                         targets: vec![addr],
@@ -582,7 +587,44 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
         }
     }
 
+    groups.sort_by(|a, b| {
+        a.targets
+            .cmp(&b.targets)
+            .then_with(|| a.labels.cmp(&b.labels))
+    });
     groups
+}
+
+fn insert_container_port_labels(
+    labels: &mut BTreeMap<String, String>,
+    pod: &Pod,
+    container: &Container,
+    is_init: bool,
+    cport: &k8s_openapi::api::core::v1::ContainerPort,
+    port_number: String,
+) {
+    labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
+    labels.insert(
+        LBL_POD_CONTAINER_ID.to_owned(),
+        pod_container_id(pod, &container.name, is_init).to_owned(),
+    );
+    labels.insert(
+        LBL_POD_CONTAINER_IMAGE.to_owned(),
+        container.image.clone().unwrap_or_default(),
+    );
+    labels.insert(
+        LBL_POD_CONTAINER_PORT_NAME.to_owned(),
+        cport.name.clone().unwrap_or_default(),
+    );
+    labels.insert(LBL_POD_CONTAINER_PORT_NUMBER.to_owned(), port_number);
+    labels.insert(
+        LBL_POD_CONTAINER_PORT_PROTOCOL.to_owned(),
+        cport.protocol.clone().unwrap_or_default(),
+    );
+    labels.insert(
+        LBL_POD_CONTAINER_INIT.to_owned(),
+        bool_str(is_init).to_owned(),
+    );
 }
 
 /// Fill in one endpoint/port target's endpoint, node and (for `Pod`
@@ -721,6 +763,10 @@ fn build_endpoint_target<'a, S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
             for cport in container.ports.as_deref().unwrap_or_default() {
                 if cport.container_port == port_number {
                     labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
+                    labels.insert(
+                        LBL_POD_CONTAINER_ID.to_owned(),
+                        pod_container_id(pod, &container.name, is_init).to_owned(),
+                    );
                     labels.insert(
                         LBL_POD_CONTAINER_IMAGE.to_owned(),
                         container.image.clone().unwrap_or_default(),
