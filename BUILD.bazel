@@ -11,6 +11,20 @@ exports_files([
     ".rustfmt.toml",
 ])
 
+# [package] version from Cargo.toml. rules_rust sets CARGO_PKG_VERSION from
+# the `version` attribute (default 0.0.0) and crate.from_cargo does not expose
+# the manifest's, so `--version` on the image binary relies on this copy. Keep
+# it in step with Cargo.toml.
+VERSION = "0.1.0"
+
+# The committed, pseudonymized scrape bodies: test data for the remote_write
+# tests and the PGO training input for the image (//image:pgo_profile).
+filegroup(
+    name = "pgo_corpus",
+    srcs = glob(["pgo-corpus/*.prom"]),
+    visibility = ["//image:__pkg__"],
+)
+
 rust_library(
     name = "prometheus_scrape_rs",
     srcs = glob(
@@ -20,6 +34,7 @@ rust_library(
     aliases = aliases(),
     edition = edition(),
     lint_config = lint_config(),
+    version = VERSION,
     visibility = ["//visibility:public"],
     deps = all_crate_deps(normal = True),
 )
@@ -30,6 +45,7 @@ rust_binary(
     aliases = aliases(),
     edition = edition(),
     lint_config = lint_config(),
+    version = VERSION,
     visibility = ["//visibility:public"],
     deps = all_crate_deps(normal = True) + [":prometheus_scrape_rs"],
 )
@@ -60,7 +76,7 @@ rust_test(
     size = "small",
     aliases = aliases(),
     crate = ":prometheus_scrape_rs",
-    data = glob(["pgo-corpus/*.prom"]),
+    data = [":pgo_corpus"],
     edition = edition(),
     lint_config = lint_config(),
     # src/remote_write.rs reads env!("CARGO_MANIFEST_DIR") to locate pgo-corpus.
