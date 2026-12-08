@@ -305,17 +305,37 @@ fn spawn_discovery(client: kube::Client, key: &DiscoveryKey) -> SharedDiscovery 
             });
 
             // Wait for any subscribed reflector to advance, then absorb the
-            // burst.
-            if !wait_any_changed(&mut revisions).await {
+            // burst up to a hard maximum deadline so busy clusters cannot
+            // starve discovery rebuilds indefinitely.
+            if !wait_debounced(&mut revisions).await {
                 break;
             }
-            while let Ok(true) =
-                tokio::time::timeout(DEBOUNCE, wait_any_changed(&mut revisions)).await
-            {}
         }
     });
 
     SharedDiscovery { groups, task }
+}
+
+const MAX_DEBOUNCE: Duration = Duration::from_secs(5);
+
+async fn wait_debounced(revisions: &mut Vec<watch::Receiver<u64>>) -> bool {
+    if !wait_any_changed(revisions).await {
+        return false;
+    }
+    let max_deadline = tokio::time::Instant::now() + MAX_DEBOUNCE;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= max_deadline {
+            return true;
+        }
+        let remaining = (max_deadline - now).min(DEBOUNCE);
+        if !matches!(
+            tokio::time::timeout(remaining, wait_any_changed(revisions)).await,
+            Ok(true)
+        ) {
+            return true;
+        }
+    }
 }
 
 async fn shared_client() -> Result<kube::Client, kube::Error> {
@@ -386,14 +406,23 @@ pub async fn run(
 }
 
 /// Wait until at least one subscribed reflector increments its revision.
-/// Returns `false` if all senders have closed.
-async fn wait_any_changed(revisions: &mut [watch::Receiver<u64>]) -> bool {
-    if revisions.is_empty() {
-        return false;
+/// Drops closed receivers and returns `false` only once all senders have
+/// closed.
+async fn wait_any_changed(revisions: &mut Vec<watch::Receiver<u64>>) -> bool {
+    loop {
+        if revisions.is_empty() {
+            return false;
+        }
+        let (res, idx) = {
+            let futs = revisions.iter_mut().map(|rx| Box::pin(rx.changed()));
+            let (res, idx, _) = futures::future::select_all(futs).await;
+            (res, idx)
+        };
+        if res.is_ok() {
+            return true;
+        }
+        revisions.swap_remove(idx);
     }
-    let futs = revisions.iter_mut().map(|rx| Box::pin(rx.changed()));
-    let (res, ..) = futures::future::select_all(futs).await;
-    res.is_ok()
 }
 
 fn build(

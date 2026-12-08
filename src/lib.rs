@@ -18,3 +18,6 @@ pub mod sd;
 pub mod sd_k8s;
 pub mod telemetry;
 pub mod web;
+
+#[cfg(test)]
+mod prop_tests;

@@ -546,9 +546,9 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
                     }
                     let base = merged_base.get_or_insert_with(|| {
                         let mut base = slice_labels.clone();
-                        // Endpoint labels do not apply to these synthetic
-                        // ports; only the pod/container/port set does.
                         insert_pod_labels(&mut base, pod, true);
+                        let node = pod.spec.as_ref().and_then(|s| s.node_name.as_deref());
+                        add_node_labels(&mut base, nodes, node);
                         base
                     });
                     let port_number = cport.container_port.to_string();

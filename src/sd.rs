@@ -28,6 +28,19 @@ pub struct TargetGroup {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Guard owning the background tasks spawned by [`watch`]; dropping it aborts
+/// all discovery tasks so config reloads never leak pollers or K8s watches.
+#[derive(Debug)]
+pub struct DiscoveryGuard(Vec<JoinHandle<()>>);
+
+impl Drop for DiscoveryGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// Start discovery for one scrape config.
 ///
 /// The receiver always holds the current full set of target groups as a shared
@@ -35,7 +48,7 @@ pub struct TargetGroup {
 /// (`file_sd`, one per `kubernetes_sd_configs` entry). Each source pushes
 /// complete snapshots to a merger task which publishes only on change.
 #[must_use]
-pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec<JoinHandle<()>>) {
+pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, DiscoveryGuard) {
     let static_groups: Vec<TargetGroup> = config
         .static_configs
         .iter()
@@ -49,7 +62,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec
     let kubernetes_count = config.kubernetes_sd_configs.len();
     if !has_files && kubernetes_count == 0 {
         let (_tx, rx) = watch::channel(Arc::from(static_groups));
-        return (rx, Vec::new());
+        return (rx, DiscoveryGuard(Vec::new()));
     }
 
     let job = config.job_name.clone();
@@ -70,7 +83,8 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec
                 .iter()
                 .map(|c| c.refresh_interval.as_duration())
                 .min()
-                .unwrap_or(std::time::Duration::from_mins(5));
+                .unwrap_or(std::time::Duration::from_mins(5))
+                .max(std::time::Duration::from_millis(1));
             let mut ticker = tokio::time::interval(refresh);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -100,7 +114,12 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec
             // Fast path for single-source discovery (every ServiceMonitor /
             // PodMonitor job): forward the shared `Arc<[TargetGroup]>` with
             // zero cloning.
-            while let Some((_, groups)) = update_rx.recv().await {
+            loop {
+                let next = tokio::select! {
+                    () = tx.closed() => return,
+                    msg = update_rx.recv() => msg,
+                };
+                let Some((_, groups)) = next else { return };
                 tx.send_if_modified(|current| {
                     if Arc::ptr_eq(current, &groups) || **current == *groups {
                         false
@@ -111,10 +130,14 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec
                     }
                 });
             }
-            return;
         }
         let mut slots: Vec<Arc<[TargetGroup]>> = vec![Arc::from([]); slot_count];
-        while let Some((index, groups)) = update_rx.recv().await {
+        loop {
+            let next = tokio::select! {
+                () = tx.closed() => return,
+                msg = update_rx.recv() => msg,
+            };
+            let Some((index, groups)) = next else { return };
             slots[index] = groups;
             let mut merged = static_groups.clone();
             for source in &slots {
@@ -132,7 +155,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Vec
             });
         }
     }));
-    (rx, tasks)
+    (rx, DiscoveryGuard(tasks))
 }
 
 /// Read and parse all `file_sd` files. Unreadable or malformed files are

@@ -489,11 +489,12 @@ fn read_varint_slow(buf: &mut &[u8]) -> Result<u64, String> {
 #[inline]
 fn read_key(buf: &mut &[u8]) -> Result<(u32, u8), String> {
     let key = read_varint(buf)?;
-    let tag = u32::try_from(key >> 3).map_err(|_| "protobuf tag out of range".to_owned())?;
+    let key_u32 = u32::try_from(key).map_err(|_| "protobuf key out of range".to_owned())?;
+    let tag = key_u32 >> 3;
     if tag == 0 {
         return Err("invalid protobuf tag 0".to_owned());
     }
-    Ok((tag, (key & 0x07) as u8))
+    Ok((tag, (key_u32 & 0x07) as u8))
 }
 
 #[inline]
@@ -617,11 +618,11 @@ fn decode_label_pair(mut buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
         match tag {
             1 => {
                 expect_wire_type(wire, 2)?;
-                name = read_bytes(&mut buf)?;
+                name = read_str(&mut buf)?.as_bytes();
             }
             2 => {
                 expect_wire_type(wire, 2)?;
-                value = read_bytes(&mut buf)?;
+                value = read_str(&mut buf)?.as_bytes();
             }
             _ => skip_wire_field(wire, tag, &mut buf)?,
         }
@@ -1015,6 +1016,7 @@ fn decode_metric_wire<'a>(
     }
     let mut buf = &slice[skip_prefix_bytes..];
     let mut labels_contiguous = true;
+    let mut trailing_label = false;
     let mut prev_label_end = skip_prefix_bytes;
     let mut last_label_end = skip_prefix_bytes;
 
@@ -1026,6 +1028,8 @@ fn decode_metric_wire<'a>(
             if labels_contiguous {
                 prev_label_end = field_start;
                 last_label_end = slice.len() - buf.len();
+            } else {
+                trailing_label = true;
             }
             continue;
         }
@@ -1034,6 +1038,7 @@ fn decode_metric_wire<'a>(
         match (tag, kind) {
             (1, _) => {
                 expect_wire_type(wire, 2)?;
+                trailing_label = true;
                 raw_labels.push(decode_label_pair(read_bytes(&mut buf)?)?);
             }
             (2, MetricType::Gauge) | (3, MetricType::Counter) | (5, MetricType::Untyped) => {
@@ -1061,7 +1066,7 @@ fn decode_metric_wire<'a>(
             _ => skip_wire_field(wire, tag, &mut buf)?,
         }
     }
-    let prefix_end = if last_label_end > prev_label_end {
+    let prefix_end = if !trailing_label && last_label_end > prev_label_end {
         prev_label_end
     } else {
         0
@@ -1255,7 +1260,8 @@ fn convert_family_streaming(
             MetricType::Histogram | MetricType::GaugeHistogram => {
                 if !reserved_histograms && options.native_histograms && state.histogram.is_native()
                 {
-                    batch.histograms.reserve(metric_count - metric_idx);
+                    let cap = (metric_count - metric_idx).min(64);
+                    batch.histograms.reserve(cap);
                     reserved_histograms = true;
                 }
                 emit_histogram_streaming(
@@ -2187,7 +2193,7 @@ fn validate_side(
 /// step down merges pairs of neighbouring buckets; the zero bucket, sum and
 /// count are unaffected.
 fn reduce_resolution(histogram: &mut Histogram, target: i32) -> Result<(), String> {
-    let shift = histogram.schema - target;
+    let shift = i64::from(histogram.schema) - i64::from(target);
     for side in [Side::Negative, Side::Positive] {
         let (spans, deltas, counts) = match side {
             Side::Negative => (
@@ -2207,19 +2213,27 @@ fn reduce_resolution(histogram: &mut Histogram, target: i32) -> Result<(), Strin
             let mut absolute = Vec::with_capacity(deltas.len());
             let mut count = 0i64;
             for delta in deltas.iter() {
-                count += delta;
+                count = count
+                    .checked_add(*delta)
+                    .ok_or_else(|| "histogram bucket count overflows".to_owned())?;
                 absolute.push(count);
             }
-            let (merged_spans, merged) = merge_buckets(spans, &absolute, shift)?;
+            let (merged_spans, merged) = merge_buckets(spans, &absolute, shift, |acc, c| {
+                acc.checked_add(c)
+                    .ok_or_else(|| "histogram bucket count overflows".to_owned())
+            })?;
             *spans = merged_spans;
             deltas.clear();
-            let mut previous = 0;
+            let mut previous = 0i64;
             for count in merged {
-                deltas.push(count - previous);
+                let delta = count
+                    .checked_sub(previous)
+                    .ok_or_else(|| "histogram bucket delta overflows".to_owned())?;
+                deltas.push(delta);
                 previous = count;
             }
         } else {
-            let (merged_spans, merged) = merge_buckets(spans, counts, shift)?;
+            let (merged_spans, merged) = merge_buckets(spans, counts, shift, |acc, c| Ok(acc + c))?;
             *spans = merged_spans;
             *counts = merged;
         }
@@ -2232,13 +2246,15 @@ fn reduce_resolution(histogram: &mut Histogram, target: i32) -> Result<(), Strin
 /// coarser: bucket `i` lands in `((i - 1) >> shift) + 1`, Prometheus'
 /// `targetIdx`. Indices only ever move towards 1, so the output stays in
 /// `i32` when the input does (checked by [`validate_side`]).
-fn merge_buckets<T>(
+fn merge_buckets<T, F>(
     spans: &[BucketSpan],
     counts: &[T],
-    shift: i32,
+    shift: i64,
+    mut add_count: F,
 ) -> Result<(Vec<BucketSpan>, Vec<T>), String>
 where
-    T: Copy + std::ops::AddAssign,
+    T: Copy,
+    F: FnMut(T, T) -> Result<T, String>,
 {
     let mut out_spans: Vec<BucketSpan> = Vec::new();
     let mut out_counts: Vec<T> = Vec::with_capacity(counts.len());
@@ -2253,11 +2269,15 @@ where
             let Some(&count) = counts.next() else {
                 return Err("spans cover more buckets than exposed".to_owned());
             };
-            let target = ((index - 1) >> shift) + 1;
+            let target = if shift >= 64 {
+                i64::from(index >= 1)
+            } else {
+                ((index - 1) >> shift) + 1
+            };
             match last {
                 Some(previous) if previous == target => {
                     if let Some(merged) = out_counts.last_mut() {
-                        *merged += count;
+                        *merged = add_count(*merged, count)?;
                     }
                 }
                 Some(previous) if previous + 1 == target => {
@@ -3275,5 +3295,81 @@ mod tests {
         // Invalid wire type 6.
         assert!(parse_batch(&[1, (1 << 3) | 6], TS, options()).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn native_histogram_extreme_schema_and_bucket_merge_overflow_do_not_panic() {
+        // schema >= 72 (and i32::MAX) used to shift-overflow in merge_buckets.
+        for schema in [72, 100, i32::MAX] {
+            let wire = body(&[family(
+                "extreme_schema",
+                dto::MetricType::Histogram,
+                vec![dto::Metric {
+                    histogram: Some(dto::Histogram {
+                        sample_count: Some(3),
+                        sample_sum: Some(1.0),
+                        schema: Some(schema),
+                        positive_span: vec![dto::BucketSpan {
+                            offset: Some(-2),
+                            length: Some(4),
+                        }],
+                        positive_delta: vec![1, 0, 1, -1],
+                        ..dto::Histogram::default()
+                    }),
+                    ..dto::Metric::default()
+                }],
+            )]);
+            let owned = parse(&wire, TS, options()).expect("extreme schema reduces cleanly");
+            let batch = parse_batch(&wire, TS, options()).expect("batch reduces cleanly");
+            assert_eq!(batch.to_timeseries(), owned);
+            let hist = owned[0].histogram.as_ref().expect("native histogram");
+            assert_eq!(hist.schema, SCHEMA_MAX);
+            // Input indices -2, -1, 0 (counts 1, 1, 2) collapse to bucket 0
+            // (count 4), and index 1 (count 1) lands in bucket 1 (count 1).
+            assert_eq!(
+                hist.positive_spans,
+                vec![BucketSpan {
+                    offset: 0,
+                    length: 2,
+                }]
+            );
+            assert_eq!(hist.positive_deltas, vec![4, -3]);
+            let mut reduced_buckets = Vec::new();
+            let mut idx = 0i32;
+            let mut acc = 0i64;
+            let mut deltas = hist.positive_deltas.iter();
+            for span in &hist.positive_spans {
+                idx += span.offset;
+                for _ in 0..span.length {
+                    acc += *deltas.next().expect("delta for bucket");
+                    reduced_buckets.push((idx, acc));
+                    idx += 1;
+                }
+            }
+            assert_eq!(reduced_buckets, vec![(0, 4), (1, 1)]);
+        }
+
+        // Two adjacent buckets with i64::MAX count merging at schema 9 -> 8
+        // must return Err instead of overflowing i64.
+        let overflow_wire = body(&[family(
+            "overflow_merge",
+            dto::MetricType::Histogram,
+            vec![dto::Metric {
+                histogram: Some(dto::Histogram {
+                    sample_count: Some(u64::MAX),
+                    sample_sum: Some(1.0),
+                    schema: Some(9),
+                    positive_span: vec![dto::BucketSpan {
+                        offset: Some(1),
+                        length: Some(2),
+                    }],
+                    positive_delta: vec![i64::MAX, 0],
+                    ..dto::Histogram::default()
+                }),
+                ..dto::Metric::default()
+            }],
+        )]);
+        assert!(parse(&overflow_wire, TS, options()).is_err());
+        assert!(parse_batch(&overflow_wire, TS, options()).is_err());
     }
 }

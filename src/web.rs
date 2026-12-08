@@ -86,6 +86,7 @@ pub async fn serve(
     let handle = tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
             let state = Arc::clone(&state);
@@ -126,18 +127,20 @@ async fn handle_connection(
         }
     }
 
-    let request_line = std::str::from_utf8(&request)
-        .ok()
-        .and_then(|s| s.lines().next())
-        .unwrap_or("");
+    let line_end = request
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(request.len());
+    let request_line = std::str::from_utf8(&request[..line_end]).unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
 
     let (status, body) = route(method, path, state, lifecycle).await;
+    let body_out = if method == "HEAD" { "" } else { body.as_str() };
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: \
-         {}\r\nconnection: close\r\n\r\n{body}",
+         {}\r\nconnection: close\r\n\r\n{body_out}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
@@ -292,6 +295,39 @@ mod tests {
         assert_eq!(status, 500);
         assert!(body.contains("bad config"));
         handler.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_requests_omit_body_and_binary_post_body_parses_request_line() -> anyhow::Result<()>
+    {
+        let (addr, _server) = serve("127.0.0.1:0", Arc::new(WebState::default()), None).await?;
+
+        // HEAD must return headers with content-length but zero body bytes.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"HEAD /-/healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        let (headers, body) = text.split_once("\r\n\r\n").expect("http headers");
+        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
+        assert!(headers.contains("content-length: 9"), "{headers}");
+        assert!(body.is_empty(), "HEAD must not send body, got {body:?}");
+
+        // Non-UTF-8 bytes after request line must not corrupt request routing.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"POST /-/reload HTTP/1.1\r\nHost: localhost\r\n\r\n\xff\xfe")
+            .await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(
+            text.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403 Forbidden (lifecycle disabled), got {text:?}"
+        );
         Ok(())
     }
 }

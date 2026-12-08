@@ -1,0 +1,44 @@
+[package]
+name = "prometheus-scrape-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+prometheus-scrape-rs = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_text_parser"
+path = "fuzz_targets/fuzz_text_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_protobuf_parser"
+path = "fuzz_targets/fuzz_protobuf_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_relabel"
+path = "fuzz_targets/fuzz_relabel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rw_encode"
+path = "fuzz_targets/fuzz_rw_encode.rs"
+test = false
+doc = false
+bench = false

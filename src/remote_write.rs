@@ -67,6 +67,10 @@ pub struct RemoteWriteHandle {
     senders: Vec<mpsc::Sender<Arc<SeriesBatch>>>,
     /// Total series dropped because an endpoint queue was full.
     dropped: Arc<AtomicU64>,
+    /// Closed automatically when the last handle clone drops so endpoints whose
+    /// `rx.recv()` branch is paused at capacity still wake immediately and
+    /// begin their bounded shutdown drain.
+    _close: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl RemoteWriteHandle {
@@ -139,16 +143,18 @@ pub fn spawn(
 ) -> anyhow::Result<(RemoteWriteHandle, Vec<JoinHandle<()>>)> {
     let mut senders = Vec::with_capacity(configs.len());
     let mut tasks = Vec::with_capacity(configs.len());
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
     for config in configs {
         let endpoint = Endpoint::new(config)?;
         let (tx, rx) = mpsc::channel(queue_slots(config));
         senders.push(tx);
-        tasks.push(tokio::spawn(endpoint.run(rx)));
+        tasks.push(tokio::spawn(endpoint.run(rx, close_rx.clone())));
     }
     Ok((
         RemoteWriteHandle {
             senders,
             dropped: Arc::new(AtomicU64::new(0)),
+            _close: Arc::new(close_tx),
         },
         tasks,
     ))
@@ -281,6 +287,7 @@ struct Endpoint {
     max_in_flight: usize,
     max_samples_per_send: usize,
     batch_send_deadline: Duration,
+    remote_timeout: Duration,
 }
 
 /// Reserved headers must not be overridden per the spec.
@@ -374,8 +381,13 @@ impl Endpoint {
             write_relabel_configs: config.write_relabel_configs.clone(),
             capacity: config.queue_config.capacity,
             max_in_flight: config.queue_config.max_shards.max(1),
-            max_samples_per_send: config.queue_config.max_samples_per_send,
-            batch_send_deadline: config.queue_config.batch_send_deadline.as_duration(),
+            max_samples_per_send: config.queue_config.max_samples_per_send.max(1),
+            batch_send_deadline: config
+                .queue_config
+                .batch_send_deadline
+                .as_duration()
+                .max(Duration::from_millis(1)),
+            remote_timeout: config.remote_timeout.as_duration(),
         })
     }
 
@@ -432,7 +444,11 @@ impl Endpoint {
         dispatched_any
     }
 
-    async fn run(self, mut rx: mpsc::Receiver<Arc<SeriesBatch>>) {
+    async fn run(
+        self,
+        mut rx: mpsc::Receiver<Arc<SeriesBatch>>,
+        mut close_rx: tokio::sync::watch::Receiver<()>,
+    ) {
         info!(
             endpoint = self.sender.name,
             max_in_flight = self.max_in_flight,
@@ -491,6 +507,18 @@ impl Endpoint {
                     }
                     None => break,
                 },
+                // When `pending` is at capacity (`!accept_more`), `rx.recv()` is
+                // disabled; watching `close_rx` wakes immediately on handle drop
+                // so shutdown enters the bounded drain without waiting for a
+                // stuck in-flight delivery to finish.
+                _ = close_rx.changed(), if !accept_more => {
+                    while let Ok(batch) = rx.try_recv() {
+                        if let Some(batch) = self.filter_for_endpoint(batch) {
+                            pending.push(batch);
+                        }
+                    }
+                    break;
+                }
                 _ = deadline.tick(), if arm_deadline => {
                     deadline_due = true;
                     if self.dispatch_ready(
@@ -507,12 +535,20 @@ impl Endpoint {
         }
 
         // Clean shutdown: flush every queued sample and wait for all in-flight
-        // deliveries to finish before exiting.
+        // deliveries to finish before exiting (aborting if delivery stalls).
         self.drain_on_shutdown(&mut pending, &mut taken, &mut state, &mut in_flight)
             .await;
         info!(endpoint = self.sender.name, "remote-write sender stopped");
     }
 
+    /// Flush queued batches and await in-flight deliveries on shutdown.
+    ///
+    /// Uses a progress-based stall timeout (`remote_timeout.max(10s)`) that
+    /// resets whenever any delivery task completes: healthy queues making
+    /// steady progress (and slow healthy requests within `remote_timeout`)
+    /// finish draining cleanly, while unreachable or persistently retrying
+    /// endpoints that stop making progress are aborted instead of deadlocking
+    /// shutdown or config reload.
     async fn drain_on_shutdown(
         &self,
         pending: &mut PendingQueue,
@@ -520,28 +556,41 @@ impl Endpoint {
         state: &mut SenderScratch,
         in_flight: &mut JoinSet<()>,
     ) {
-        while !pending.is_empty() {
-            let mut deadline_due = true;
-            let dispatched =
-                self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due);
-            if !pending.is_empty()
-                && !dispatched
-                && let Some(Err(err)) = in_flight.join_next().await
-            {
-                error!(
-                    endpoint = self.sender.name,
-                    %err,
-                    "remote-write delivery task panicked"
-                );
+        const MIN_SHUTDOWN_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+        let stall_timeout = self.remote_timeout.max(MIN_SHUTDOWN_STALL_TIMEOUT);
+
+        while !pending.is_empty() || !in_flight.is_empty() {
+            if !pending.is_empty() {
+                let mut deadline_due = true;
+                if self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due) {
+                    continue;
+                }
             }
-        }
-        while let Some(joined) = in_flight.join_next().await {
-            if let Err(err) = joined {
-                error!(
-                    endpoint = self.sender.name,
-                    %err,
-                    "remote-write delivery task panicked"
-                );
+            if in_flight.is_empty() {
+                break;
+            }
+            match tokio::time::timeout(stall_timeout, in_flight.join_next()).await {
+                Ok(Some(Ok(()))) => {}
+                Ok(Some(Err(err))) => {
+                    error!(
+                        endpoint = self.sender.name,
+                        %err,
+                        "remote-write delivery task panicked"
+                    );
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    warn!(
+                        endpoint = self.sender.name,
+                        pending_series = pending.len(),
+                        in_flight = in_flight.len(),
+                        stall_timeout_secs = stall_timeout.as_secs(),
+                        "remote-write shutdown drain stalled; aborting remaining deliveries"
+                    );
+                    in_flight.abort_all();
+                    while in_flight.join_next().await.is_some() {}
+                    return;
+                }
             }
         }
     }
@@ -584,11 +633,13 @@ impl Endpoint {
             // Zero-copy fast path for keep/drop/keepequal/dropequal rules:
             // evaluate directly on each segment's arena and encode surviving
             // contiguous runs without re-interning strings, copying labels,
-            // cloning histograms, or re-sorting.
+            // cloning histograms, or re-sorting. Falls back to the general path
+            // only if a surviving series contains an empty-valued label that
+            // relabeling must strip.
             let mut filtered: Vec<(&SeriesBatch, Range<usize>)> = Vec::with_capacity(taken.len());
             let mut series_count = 0usize;
             let mut histogram_count = 0u64;
-            filter_taken_segments(
+            let clean = filter_taken_segments(
                 taken,
                 &self.write_relabel_configs,
                 &mut state.relabel,
@@ -596,34 +647,17 @@ impl Endpoint {
                 &mut series_count,
                 &mut histogram_count,
             );
-            if series_count == 0 {
-                return None;
+            if clean {
+                if series_count == 0 {
+                    return None;
+                }
+                self.encode_segments_proto(&filtered, state);
+                (series_count, histogram_count)
+            } else {
+                self.encode_general_relabel(taken, state)?
             }
-            self.encode_segments_proto(&filtered, state);
-            (series_count, histogram_count)
         } else {
-            relabel_taken_segments(taken, &self.write_relabel_configs, state);
-            let series_count = state.relabel_out.len();
-            if series_count == 0 {
-                return None;
-            }
-            let histogram_count = state.relabel_out.histogram_count(0..series_count);
-            state.proto_buf.clear();
-            match self.sender.protocol {
-                ProtobufMessage::WriteRequestV1 => {
-                    state
-                        .relabel_out
-                        .encode_v1_into(0..series_count, &mut state.proto_buf);
-                }
-                ProtobufMessage::WriteRequestV2 => {
-                    state.relabel_out.encode_v2_into(
-                        0..series_count,
-                        &mut state.proto_buf,
-                        &mut state.v2,
-                    );
-                }
-            }
-            (series_count, histogram_count)
+            self.encode_general_relabel(taken, state)?
         };
 
         let written = Written {
@@ -637,6 +671,9 @@ impl Endpoint {
         ) {
             Ok(compressed) => bytes::Bytes::copy_from_slice(compressed),
             Err(err) => {
+                crate::telemetry::METRICS
+                    .remote_write_failed_batches_total
+                    .inc();
                 error!(
                     endpoint = self.sender.name,
                     %err,
@@ -650,6 +687,34 @@ impl Endpoint {
             written,
             series_count,
         })
+    }
+    fn encode_general_relabel(
+        &self,
+        taken: &[(Arc<SeriesBatch>, Range<usize>)],
+        state: &mut SenderScratch,
+    ) -> Option<(usize, u64)> {
+        relabel_taken_segments(taken, &self.write_relabel_configs, state);
+        let series_count = state.relabel_out.len();
+        if series_count == 0 {
+            return None;
+        }
+        let histogram_count = state.relabel_out.histogram_count(0..series_count);
+        state.proto_buf.clear();
+        match self.sender.protocol {
+            ProtobufMessage::WriteRequestV1 => {
+                state
+                    .relabel_out
+                    .encode_v1_into(0..series_count, &mut state.proto_buf);
+            }
+            ProtobufMessage::WriteRequestV2 => {
+                state.relabel_out.encode_v2_into(
+                    0..series_count,
+                    &mut state.proto_buf,
+                    &mut state.v2,
+                );
+            }
+        }
+        Some((series_count, histogram_count))
     }
 }
 
@@ -689,18 +754,23 @@ impl HttpSender {
                     );
                     return;
                 }
-                Err(SendError::Recoverable(message)) => {
+                Err(SendError::Recoverable {
+                    message,
+                    retry_after,
+                }) => {
                     retrying_guard.mark_retrying();
                     crate::telemetry::METRICS.remote_write_retries_total.inc();
+                    let delay =
+                        retry_after.map_or(backoff, |ra| ra.max(backoff).min(self.max_backoff));
                     warn!(
                         endpoint = self.name,
                         attempt,
-                        backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                        backoff_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         error = message,
                         "remote-write failed; retrying"
                     );
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(self.max_backoff);
+                    tokio::time::sleep(delay).await;
+                    backoff = backoff.saturating_mul(2).min(self.max_backoff);
                 }
             }
         }
@@ -713,7 +783,10 @@ impl HttpSender {
             .body(body)
             .send()
             .await
-            .map_err(|err| SendError::Recoverable(err.to_string()))?;
+            .map_err(|err| SendError::Recoverable {
+                message: err.to_string(),
+                retry_after: None,
+            })?;
         let status = response.status();
         if status.is_success() {
             // Remote-write 2.0 receivers report what they actually wrote;
@@ -746,10 +819,19 @@ impl HttpSender {
             }
             return Ok(());
         }
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(Duration::from_secs);
         let detail = response.text().await.unwrap_or_default();
         let message = format!("HTTP {status}: {}", detail.trim());
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            Err(SendError::Recoverable(message))
+            Err(SendError::Recoverable {
+                message,
+                retry_after,
+            })
         } else {
             Err(SendError::Unrecoverable(message))
         }
@@ -818,6 +900,9 @@ impl Default for SenderScratch {
 /// Zero-copy filter for filter-only `write_relabel_configs` (`Keep`, `Drop`,
 /// `KeepEqual`, `DropEqual`): evaluates rules directly against each segment's
 /// `SeriesBatch` and coalesces surviving series into contiguous ranges.
+///
+/// Returns `false` if any surviving series contains an empty-valued label
+/// (`label.value == 0`) that must be stripped by the general relabel path.
 fn filter_taken_segments<'a>(
     taken: &'a [(Arc<SeriesBatch>, Range<usize>)],
     configs: &[RelabelConfig],
@@ -825,7 +910,7 @@ fn filter_taken_segments<'a>(
     out: &mut Vec<(&'a SeriesBatch, Range<usize>)>,
     series_count: &mut usize,
     histogram_count: &mut u64,
-) {
+) -> bool {
     out.clear();
     *series_count = 0;
     *histogram_count = 0;
@@ -840,7 +925,11 @@ fn filter_taken_segments<'a>(
         let mut run_start: Option<usize> = None;
         for idx in range.clone() {
             let entry = &batch.series[idx];
-            if relabeler.keep_readonly(batch.entry_labels(entry), &batch.arena, configs) {
+            let labels = batch.entry_labels(entry);
+            if relabeler.keep_readonly(labels, &batch.arena, configs) {
+                if labels.iter().any(|l| l.value == 0) {
+                    return false;
+                }
                 *series_count += 1;
                 if entry.histogram_idx != 0 {
                     *histogram_count += 1;
@@ -856,6 +945,7 @@ fn filter_taken_segments<'a>(
             out.push((batch.as_ref(), start..range.end));
         }
     }
+    true
 }
 
 fn relabel_taken_segments(
@@ -938,6 +1028,13 @@ fn relabel_taken_segments(
 #[derive(Default)]
 pub struct BenchWriteRelabelScratch(SenderScratch);
 
+#[cfg(test)]
+impl BenchWriteRelabelScratch {
+    pub(crate) fn encoded_bytes(&self) -> &[u8] {
+        &self.0.proto_buf
+    }
+}
+
 impl std::fmt::Debug for BenchWriteRelabelScratch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BenchWriteRelabelScratch")
@@ -958,27 +1055,31 @@ pub fn bench_write_relabel_v2(
         let mut filtered = Vec::with_capacity(taken.len());
         let mut series_count = 0usize;
         let mut histogram_count = 0u64;
-        filter_taken_segments(
+        if filter_taken_segments(
             taken,
             configs,
             &mut state.relabel,
             &mut filtered,
             &mut series_count,
             &mut histogram_count,
-        );
-        SeriesBatch::encode_v2_segments(&filtered, &mut state.proto_buf, &mut state.v2);
-    } else {
-        relabel_taken_segments(taken, configs, state);
-        let count = state.relabel_out.len();
-        state
-            .relabel_out
-            .encode_v2_into(0..count, &mut state.proto_buf, &mut state.v2);
+        ) {
+            SeriesBatch::encode_v2_segments(&filtered, &mut state.proto_buf, &mut state.v2);
+            return state.proto_buf.len();
+        }
     }
+    relabel_taken_segments(taken, configs, state);
+    let count = state.relabel_out.len();
+    state
+        .relabel_out
+        .encode_v2_into(0..count, &mut state.proto_buf, &mut state.v2);
     state.proto_buf.len()
 }
 
 enum SendError {
-    Recoverable(String),
+    Recoverable {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     Unrecoverable(String),
 }
 
@@ -1845,9 +1946,11 @@ mod tests {
     fn send_batch_fans_out_zero_copy_arc_to_multiple_endpoints() {
         let (tx1, mut rx1) = mpsc::channel(4);
         let (tx2, mut rx2) = mpsc::channel(4);
+        let (close_tx, _close_rx) = tokio::sync::watch::channel(());
         let handle = RemoteWriteHandle {
             senders: vec![tx1, tx2],
             dropped: Arc::new(AtomicU64::new(0)),
+            _close: Arc::new(close_tx),
         };
         let batch = SeriesBatch::from_timeseries(&[series("up", 1), series("down", 2)]);
         handle.send_batch(batch);
