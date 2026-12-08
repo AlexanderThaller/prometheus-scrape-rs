@@ -348,9 +348,13 @@ pub struct SeriesEntry {
     /// `0` for a float sample, or `idx + 1` indexing
     /// [`SeriesBatch::histograms`].
     pub histogram_idx: u32,
+    /// `true` when the exposition carried an explicit timestamp that was
+    /// honored (`honor_timestamps: true`); exempts the series from staleness
+    /// tracking even when that timestamp happens to equal `start_ms`.
+    pub has_explicit_timestamp: bool,
     pub sample: Sample,
-    /// Raw-line staleness identity hash (0 when staleness tracking is off or
-    /// for synthetic series).
+    /// Staleness identity hash (0 when staleness tracking is off or for
+    /// synthetic series).
     pub identity_hash: u64,
 }
 
@@ -586,6 +590,20 @@ impl SeriesBatch {
         identity_hash: u64,
         histogram: Option<Histogram>,
     ) {
+        self.push_series_with_explicit_ts(labels, sample, false, identity_hash, histogram);
+    }
+
+    /// Append one series, explicitly recording whether `sample.timestamp` came
+    /// from an honored exposition timestamp.
+    #[inline]
+    pub(crate) fn push_series_with_explicit_ts(
+        &mut self,
+        labels: &[LabelRef],
+        sample: Sample,
+        has_explicit_timestamp: bool,
+        identity_hash: u64,
+        histogram: Option<Histogram>,
+    ) {
         let label_start = u32::try_from(self.labels.len()).unwrap_or(u32::MAX);
         let label_len = u32::try_from(labels.len()).unwrap_or(u32::MAX);
         self.labels.extend_from_slice(labels);
@@ -600,6 +618,7 @@ impl SeriesBatch {
             label_start,
             label_len,
             histogram_idx,
+            has_explicit_timestamp,
             sample,
             identity_hash,
         });
@@ -689,6 +708,7 @@ impl SeriesBatch {
                 label_start,
                 label_len: entry.label_len,
                 histogram_idx,
+                has_explicit_timestamp: entry.has_explicit_timestamp,
                 sample: entry.sample.clone(),
                 identity_hash: entry.identity_hash,
             });

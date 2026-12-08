@@ -312,13 +312,13 @@ impl RawSummary {
 #[derive(Default)]
 struct RawHistogram {
     sample_count: u64,
-    sample_count_float: f64,
+    sample_count_float: Option<f64>,
     sample_sum: f64,
     buckets: Vec<RawBucket>,
     schema: i32,
     zero_threshold: f64,
     zero_count: u64,
-    zero_count_float: f64,
+    zero_count_float: Option<f64>,
     negative_spans: Vec<BucketSpan>,
     negative_deltas: Vec<i64>,
     negative_counts: Vec<f64>,
@@ -330,13 +330,13 @@ struct RawHistogram {
 impl RawHistogram {
     fn clear(&mut self) {
         self.sample_count = 0;
-        self.sample_count_float = 0.0;
+        self.sample_count_float = None;
         self.sample_sum = 0.0;
         self.buckets.clear();
         self.schema = 0;
         self.zero_threshold = 0.0;
         self.zero_count = 0;
-        self.zero_count_float = 0.0;
+        self.zero_count_float = None;
         self.negative_spans.clear();
         self.negative_deltas.clear();
         self.negative_counts.clear();
@@ -350,54 +350,11 @@ impl RawHistogram {
             || !self.negative_spans.is_empty()
             || self.zero_threshold > 0.0
             || self.zero_count > 0
-            || self.zero_count_float > 0.0
+            || self.zero_count_float.unwrap_or_default() > 0.0
     }
 }
 
-/// Per-scrape cache of `(hash_bytes(arena.get_bytes(sym)), len)` indexed by
-/// `sym`, avoiding repeated `hash_bytes` calls on recurring label names/values
-/// when computing staleness identity hashes.
-#[derive(Default)]
-struct SymHashCache {
-    entries: Vec<(u64, u32)>,
-}
-
-impl SymHashCache {
-    #[inline]
-    fn write_sym(
-        &mut self,
-        arena: &crate::batch::StringArena,
-        sym: u32,
-        hasher: &mut crate::hash::FxHasher,
-    ) {
-        let idx = sym as usize;
-        if let Some(&(h, len)) = self.entries.get(idx)
-            && len != u32::MAX
-        {
-            hasher.write_prehashed(h, len as usize);
-            return;
-        }
-        self.write_sym_miss(arena, sym, idx, hasher);
-    }
-
-    #[cold]
-    fn write_sym_miss(
-        &mut self,
-        arena: &crate::batch::StringArena,
-        sym: u32,
-        idx: usize,
-        hasher: &mut crate::hash::FxHasher,
-    ) {
-        if idx >= self.entries.len() {
-            self.entries.resize(arena.len().max(idx + 1), (0, u32::MAX));
-        }
-        let bytes = arena.get_bytes(sym);
-        let h = crate::hash::hash_bytes(bytes);
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX - 1);
-        self.entries[idx] = (h, len);
-        hasher.write_prehashed(h, bytes.len());
-    }
-}
+use crate::hash::SymHashCache;
 
 /// Reusable scratch state for streaming protobuf-to-[`SeriesBatch`] parsing,
 /// avoiding intermediate `dto::MetricFamily` / `String` / `Vec` AST
@@ -833,7 +790,7 @@ fn decode_histogram(mut buf: &[u8], out: &mut RawHistogram) -> Result<(), String
             }
             4 => {
                 expect_wire_type(wire, 1)?;
-                out.sample_count_float = read_f64(&mut buf)?;
+                out.sample_count_float = Some(read_f64(&mut buf)?);
             }
             5 => {
                 expect_wire_type(wire, 0)?;
@@ -849,7 +806,7 @@ fn decode_histogram(mut buf: &[u8], out: &mut RawHistogram) -> Result<(), String
             }
             8 => {
                 expect_wire_type(wire, 1)?;
-                out.zero_count_float = read_f64(&mut buf)?;
+                out.zero_count_float = Some(read_f64(&mut buf)?);
             }
             9 => {
                 expect_wire_type(wire, 2)?;
@@ -1229,52 +1186,28 @@ fn convert_family_streaming(
             interner,
             &mut state.base,
         )?;
-        let timestamp = match timestamp_ms {
-            Some(ts) if options.honor_timestamps && ts != 0 => ts,
-            _ => default_timestamp_ms,
+        let (timestamp, has_explicit_timestamp) = match timestamp_ms {
+            Some(ts) if options.honor_timestamps && ts != 0 => (ts, true),
+            _ => (default_timestamp_ms, false),
         };
         let emitted_start = batch.len();
-        match kind {
-            MetricType::Counter | MetricType::Gauge | MetricType::Untyped => push_batch_series(
-                batch,
-                &state.base,
-                scalar_val,
-                timestamp,
-                None,
-                compute_identity_hash,
-                &mut state.sym_hashes,
-            ),
-            MetricType::Summary => {
-                let c_sym = syms.count(name, batch, interner, state);
-                let s_sym = syms.sum(name, batch, interner, state);
-                emit_summary_streaming(
-                    c_sym,
-                    s_sym,
-                    timestamp,
-                    compute_identity_hash,
-                    batch,
-                    interner,
-                    state,
-                )?;
-            }
-            MetricType::Histogram | MetricType::GaugeHistogram => {
-                if !reserved_histograms && options.native_histograms && state.histogram.is_native()
-                {
-                    let cap = (metric_count - metric_idx).min(64);
-                    batch.histograms.reserve(cap);
-                    reserved_histograms = true;
-                }
-                emit_histogram_streaming(
-                    name,
-                    kind == MetricType::GaugeHistogram,
-                    options,
-                    timestamp,
-                    compute_identity_hash,
-                    &mut syms,
-                    batch,
-                    interner,
-                    state,
-                )?;
+        emit_metric_streaming(
+            kind,
+            name,
+            scalar_val,
+            options,
+            timestamp,
+            compute_identity_hash,
+            metric_count - metric_idx,
+            &mut reserved_histograms,
+            &mut syms,
+            batch,
+            interner,
+            state,
+        )?;
+        if has_explicit_timestamp {
+            for entry in &mut batch.series[emitted_start..] {
+                entry.has_explicit_timestamp = true;
             }
         }
         prev_label_start = Some(emitted_start);
@@ -1283,6 +1216,69 @@ fn convert_family_streaming(
         } else {
             (&[][..], 0)
         };
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal streaming protobuf emission helper sharing family state"
+)]
+fn emit_metric_streaming(
+    kind: dto::MetricType,
+    name: &str,
+    scalar_val: f64,
+    options: Options,
+    timestamp: i64,
+    compute_identity_hash: bool,
+    remaining_metrics: usize,
+    reserved_histograms: &mut bool,
+    syms: &mut FamilyDerivedSyms,
+    batch: &mut SeriesBatch,
+    interner: &mut StringInterner,
+    state: &mut StreamParseState<'_>,
+) -> Result<(), String> {
+    use dto::MetricType;
+    match kind {
+        MetricType::Counter | MetricType::Gauge | MetricType::Untyped => push_batch_series(
+            batch,
+            &state.base,
+            scalar_val,
+            timestamp,
+            None,
+            compute_identity_hash,
+            &mut state.sym_hashes,
+        ),
+        MetricType::Summary => {
+            let c_sym = syms.count(name, batch, interner, state);
+            let s_sym = syms.sum(name, batch, interner, state);
+            emit_summary_streaming(
+                c_sym,
+                s_sym,
+                timestamp,
+                compute_identity_hash,
+                batch,
+                interner,
+                state,
+            )?;
+        }
+        MetricType::Histogram | MetricType::GaugeHistogram => {
+            if !*reserved_histograms && options.native_histograms && state.histogram.is_native() {
+                batch.histograms.reserve(remaining_metrics.min(64));
+                *reserved_histograms = true;
+            }
+            emit_histogram_streaming(
+                name,
+                kind == MetricType::GaugeHistogram,
+                options,
+                timestamp,
+                compute_identity_hash,
+                syms,
+                batch,
+                interner,
+                state,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1547,10 +1543,9 @@ fn emit_classic_histogram_streaming(
 ) -> Result<(), String> {
     let le_name_sym = state.le_sym(batch, interner);
     let inf_val_sym = state.inf_sym(batch, interner);
-    let count = if state.histogram.sample_count_float > 0.0 {
-        state.histogram.sample_count_float
-    } else {
-        to_f64(state.histogram.sample_count)
+    let count = match state.histogram.sample_count_float {
+        Some(count) if count > 0.0 => count,
+        _ => to_f64(state.histogram.sample_count),
     };
 
     let bucket_len = state.histogram.buckets.len();
@@ -1658,7 +1653,10 @@ fn native_histogram_raw(
             exposed.schema
         ));
     }
-    let float = exposed.sample_count_float > 0.0 || exposed.zero_count_float > 0.0;
+    let float = exposed.sample_count_float.is_some()
+        || exposed.zero_count_float.is_some()
+        || !exposed.negative_counts.is_empty()
+        || !exposed.positive_counts.is_empty();
     let mut histogram = Histogram {
         sum: exposed.sample_sum,
         schema: exposed.schema,
@@ -1673,8 +1671,8 @@ fn native_histogram_raw(
         ..Histogram::default()
     };
     if float {
-        histogram.count = HistogramCount::Float(exposed.sample_count_float);
-        histogram.zero_count = HistogramCount::Float(exposed.zero_count_float);
+        histogram.count = HistogramCount::Float(exposed.sample_count_float.unwrap_or_default());
+        histogram.zero_count = HistogramCount::Float(exposed.zero_count_float.unwrap_or_default());
         histogram.negative_counts = std::mem::take(&mut exposed.negative_counts);
         histogram.positive_counts = std::mem::take(&mut exposed.positive_counts);
     } else {
@@ -2061,10 +2059,12 @@ fn native_histogram(
             })
             .collect()
     };
-    // Prometheus' rule: any float count makes it a float histogram, whose
+    // Any present float count or float bucket marks a float histogram, whose
     // buckets are absolute counts instead of deltas.
-    let float = exposed.sample_count_float.unwrap_or_default() > 0.0
-        || exposed.zero_count_float.unwrap_or_default() > 0.0;
+    let float = exposed.sample_count_float.is_some()
+        || exposed.zero_count_float.is_some()
+        || !exposed.negative_count.is_empty()
+        || !exposed.positive_count.is_empty();
     let mut histogram = Histogram {
         sum: exposed.sample_sum.unwrap_or_default(),
         schema,
@@ -2096,17 +2096,39 @@ fn finish_native_histogram(
     mut histogram: Histogram,
     bucket_limit: u32,
 ) -> Result<Histogram, String> {
+    if histogram.zero_threshold.is_nan() || histogram.zero_threshold < 0.0 {
+        return Err(format!(
+            "native histogram zero_threshold {} must be non-negative",
+            histogram.zero_threshold
+        ));
+    }
+    if let HistogramCount::Float(v) = histogram.count
+        && (v.is_nan() || v < 0.0)
+    {
+        return Err(format!(
+            "native histogram sample_count_float {v} must be non-negative"
+        ));
+    }
+    if let HistogramCount::Float(v) = histogram.zero_count
+        && (v.is_nan() || v < 0.0)
+    {
+        return Err(format!(
+            "native histogram zero_count_float {v} must be non-negative"
+        ));
+    }
     validate_side(
         "negative",
         &histogram.negative_spans,
         bucket_len(&histogram, Side::Negative),
         &histogram.negative_deltas,
+        &histogram.negative_counts,
     )?;
     validate_side(
         "positive",
         &histogram.positive_spans,
         bucket_len(&histogram, Side::Positive),
         &histogram.positive_deltas,
+        &histogram.positive_counts,
     )?;
 
     if histogram.schema > SCHEMA_MAX {
@@ -2153,6 +2175,7 @@ fn validate_side(
     spans: &[BucketSpan],
     buckets: usize,
     deltas: &[i64],
+    counts: &[f64],
 ) -> Result<(), String> {
     let mut covered = 0u64;
     // Index of the bucket right after the previous span.
@@ -2184,6 +2207,13 @@ fn validate_side(
             .ok_or_else(|| format!("{side} bucket count overflows"))?;
         if count < 0 {
             return Err(format!("{side} bucket count {count} is negative"));
+        }
+    }
+    for &c in counts {
+        if c.is_nan() || c < 0.0 {
+            return Err(format!(
+                "{side} float bucket count {c} must be non-negative"
+            ));
         }
     }
     Ok(())
@@ -3371,5 +3401,87 @@ mod tests {
         )]);
         assert!(parse(&overflow_wire, TS, options()).is_err());
         assert!(parse_batch(&overflow_wire, TS, options()).is_err());
+    }
+
+    #[test]
+    fn float_native_histogram_detection_and_validation() {
+        // Valid zero-count float histogram with positive_count must parse as
+        // Float.
+        let zero_float = body(&[family(
+            "zero_float_hist",
+            dto::MetricType::Histogram,
+            vec![dto::Metric {
+                histogram: Some(dto::Histogram {
+                    schema: Some(0),
+                    sample_count_float: Some(0.0),
+                    zero_count_float: Some(0.0),
+                    zero_threshold: Some(0.001),
+                    positive_span: vec![dto::BucketSpan {
+                        offset: Some(0),
+                        length: Some(1),
+                    }],
+                    positive_count: vec![0.0],
+                    ..dto::Histogram::default()
+                }),
+                ..dto::Metric::default()
+            }],
+        )]);
+        let owned = parse(&zero_float, TS, options()).expect("valid zero float histogram");
+        let batch = parse_batch(&zero_float, TS, options()).expect("batch valid zero float");
+        assert_eq!(batch.to_timeseries(), owned);
+        let hist = owned[0].histogram.as_ref().expect("native histogram");
+        assert_eq!(hist.count, HistogramCount::Float(0.0));
+        assert_eq!(hist.zero_count, HistogramCount::Float(0.0));
+        assert_eq!(hist.positive_counts, vec![0.0]);
+
+        // Negative and NaN float counts or zero_threshold must be rejected.
+        let invalid_cases = [
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(1.0),
+                zero_threshold: Some(-0.1),
+                positive_span: vec![dto::BucketSpan {
+                    offset: Some(0),
+                    length: Some(1),
+                }],
+                positive_count: vec![1.0],
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(1.0),
+                zero_threshold: Some(0.001),
+                positive_span: vec![dto::BucketSpan {
+                    offset: Some(0),
+                    length: Some(1),
+                }],
+                positive_count: vec![-1.0],
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(f64::NAN),
+                zero_threshold: Some(0.001),
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(-5.0),
+                zero_threshold: Some(0.001),
+                ..dto::Histogram::default()
+            },
+        ];
+        for bad in invalid_cases {
+            let wire = body(&[family(
+                "bad_float_hist",
+                dto::MetricType::Histogram,
+                vec![dto::Metric {
+                    histogram: Some(bad),
+                    ..dto::Metric::default()
+                }],
+            )]);
+            assert!(parse(&wire, TS, options()).is_err());
+            assert!(parse_batch(&wire, TS, options()).is_err());
+        }
     }
 }

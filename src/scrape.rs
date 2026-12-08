@@ -789,6 +789,7 @@ struct ScrapeScratch {
     external_refs: Vec<LabelRef>,
     relabel: relabel::BatchRelabeler,
     sort: SortScratch,
+    sym_hashes: crate::hash::SymHashCache,
     exported_buf: String,
     remap: Vec<u32>,
     /// Decoded byte length of the previous successful scrape body; seeds
@@ -826,7 +827,7 @@ fn parse_body(
                 text,
                 default_timestamp_ms,
                 target.honor_timestamps,
-                target.track_staleness,
+                false,
                 interner,
                 labels_buf,
             )
@@ -836,7 +837,7 @@ fn parse_body(
             body,
             default_timestamp_ms,
             target.protobuf,
-            target.track_staleness,
+            false,
             interner,
             labels_buf,
         )
@@ -925,8 +926,15 @@ async fn scrape_loop(
         last_error = outcome.error;
 
         let mut batch = outcome.series;
+        let mut report_values = outcome.report_values;
         if let Some(tracker) = &mut tracker {
-            let markers = tracker.advance(&target, &batch, outcome.retained_body, outcome.start_ms);
+            let (markers, added) = tracker.advance_with_added(
+                &target,
+                &batch,
+                outcome.retained_body,
+                outcome.start_ms,
+            );
+            report_values[4] = to_f64(added);
             crate::telemetry::METRICS
                 .staleness_markers_total
                 .add(markers.len() as u64);
@@ -939,7 +947,7 @@ async fn scrape_loop(
             &mut batch,
             &target,
             outcome.start_ms,
-            outcome.report_values,
+            report_values,
             &mut scratch.interner,
             &mut scratch.line_labels,
         );
@@ -1026,12 +1034,12 @@ fn mix64_b(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn fingerprint_batch(batch: &SeriesBatch, start_ms: i64) -> SeriesFingerprint {
+fn fingerprint_batch(batch: &SeriesBatch) -> SeriesFingerprint {
     let mut count = 0usize;
     let mut sum1 = 0u64;
     let mut sum2 = 0u64;
     for entry in &batch.series {
-        if entry.sample.timestamp == start_ms {
+        if !entry.has_explicit_timestamp {
             count += 1;
             let h = entry.identity_hash;
             sum1 = sum1.wrapping_add(mix64_a(h));
@@ -1096,14 +1104,27 @@ impl SeriesTracker {
         retained_body: Option<ScrapeBody>,
         start_ms: i64,
     ) -> SeriesBatch {
+        self.advance_with_added(target, batch, retained_body, start_ms)
+            .0
+    }
+
+    /// Like [`Self::advance`], also returning the count of newly appeared
+    /// scrape-timestamped series for `scrape_series_added`.
+    fn advance_with_added(
+        &mut self,
+        target: &Target,
+        batch: &SeriesBatch,
+        retained_body: Option<ScrapeBody>,
+        start_ms: i64,
+    ) -> (SeriesBatch, usize) {
         // O(N) steady-state fast path: when the order-independent 128-bit
         // multiset fingerprint matches the previous scrape, the series set is
         // unchanged — skip collecting, sorting, deduping, diffing, and
         // recompressing the retained body.
-        let fp = fingerprint_batch(batch, start_ms);
+        let fp = fingerprint_batch(batch);
         if self.last_fingerprint == Some(fp) {
             self.update_retained(target, retained_body, start_ms, true);
-            return SeriesBatch::default();
+            return (SeriesBatch::default(), 0);
         }
 
         self.scratch_hashes.clear();
@@ -1112,7 +1133,7 @@ impl SeriesTracker {
             batch
                 .series
                 .iter()
-                .filter(|entry| entry.sample.timestamp == start_ms)
+                .filter(|entry| !entry.has_explicit_timestamp)
                 .map(|entry| entry.identity_hash),
         );
         self.scratch_hashes.sort_unstable();
@@ -1122,16 +1143,21 @@ impl SeriesTracker {
         // previously carried duplicate series that disappeared), no series
         // vanished and the already-retained body stays valid.
         let unchanged = self.hashes == self.scratch_hashes;
-        let markers = if unchanged || self.hashes.is_empty() {
-            SeriesBatch::default()
+        let (markers, added) = if unchanged {
+            (SeriesBatch::default(), 0)
+        } else if self.hashes.is_empty() {
+            (SeriesBatch::default(), self.scratch_hashes.len())
         } else {
-            // Linear O(N) two-pointer merge diff over two sorted slices
-            // instead of N binary searches.
+            // Linear O(N) two-pointer merge diff over two sorted slices:
+            // finds both vanished hashes (in old, not in new) and newly added
+            // series count (in new, not in old) in a single pass.
             let mut vanished = Vec::new();
+            let mut added = 0usize;
             let mut curr = self.scratch_hashes.iter().copied().peekable();
             for &old_hash in &self.hashes {
                 while curr.peek().is_some_and(|&new_hash| new_hash < old_hash) {
                     curr.next();
+                    added += 1;
                 }
                 if curr.peek() == Some(&old_hash) {
                     curr.next();
@@ -1139,12 +1165,24 @@ impl SeriesTracker {
                     vanished.push(old_hash);
                 }
             }
-            if vanished.is_empty() {
+            added += curr.count();
+            // Do not emit StaleNaN for a previously-tracked series that is
+            // still live in this scrape carrying an explicit timestamp.
+            if !vanished.is_empty() && batch.series.iter().any(|e| e.has_explicit_timestamp) {
+                vanished.retain(|&h| {
+                    !batch
+                        .series
+                        .iter()
+                        .any(|e| e.has_explicit_timestamp && e.identity_hash == h)
+                });
+            }
+            let markers = if vanished.is_empty() {
                 SeriesBatch::default()
             } else {
                 let mut scratch = ScrapeScratch::default();
                 self.rederive_markers(target, &vanished, start_ms, &mut scratch)
-            }
+            };
+            (markers, added)
         };
 
         self.update_retained(target, retained_body, start_ms, unchanged);
@@ -1153,7 +1191,7 @@ impl SeriesTracker {
             self.update_gauge();
         }
         self.last_fingerprint = Some(fp);
-        markers
+        (markers, added)
     }
 
     /// Update the retained compressed body. While the series set is unchanged —
@@ -1266,66 +1304,41 @@ impl SeriesTracker {
                 return SeriesBatch::default();
             }
         };
-        let (target_conflict_free, external_conflict_free) =
-            intern_target_and_external_labels(target, &mut parsed.arena, scratch);
-        if !target.metric_relabel_configs.is_empty() {
-            scratch.relabel.prepare(
-                &target.metric_relabel_configs,
-                &parsed.arena,
-                &scratch.interner,
-            );
-        }
-        let mut old_labels = std::mem::take(&mut parsed.labels);
-        let old_series = std::mem::take(&mut parsed.series);
+        // Finalize through the exact same pipeline as live scrapes so
+        // canonical post-relabel, sorted `identity_hash` values match even when
+        // `metric_relabel_configs` drops/rewrites labels or exporters reorder
+        // labels across scrapes.
+        finalize_batch(&mut parsed, target, scratch);
         parsed.histograms.clear();
-        parsed.series.reserve(vanished.len());
-        scratch.sort.reset();
 
         let mut consumed = vec![false; vanished.len()];
-        for entry in old_series {
-            if entry.sample.timestamp != retained.start_ms {
+        let mut write_idx = 0usize;
+        for read_idx in 0..parsed.series.len() {
+            let entry = &parsed.series[read_idx];
+            if entry.has_explicit_timestamp {
                 continue;
             }
-            // Identity is the parser's raw-line hash, so matching happens
-            // before label finalization — only vanished series pay for the
-            // merge/relabel/sort pipeline here.
             let Ok(index) = vanished.binary_search(&entry.identity_hash) else {
                 continue;
             };
             if consumed[index] {
                 continue;
             }
-            let start = entry.label_start as usize;
-            let raw = &old_labels[start..start + entry.label_len as usize];
-            if !finalize_one_series_labels(
-                raw,
-                target,
-                target_conflict_free,
-                external_conflict_free,
-                &mut parsed.arena,
-                scratch,
-            ) {
-                continue;
-            }
             consumed[index] = true;
-            let label_start = u32::try_from(parsed.labels.len()).unwrap_or(u32::MAX);
-            let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
-            scratch
-                .sort
-                .push_sorted(&parsed.arena, &scratch.line_labels, &mut parsed.labels);
-            parsed.series.push(SeriesEntry {
-                label_start,
-                label_len,
+            parsed.series[write_idx] = SeriesEntry {
+                label_start: entry.label_start,
+                label_len: entry.label_len,
                 histogram_idx: 0,
+                has_explicit_timestamp: false,
                 sample: Sample {
                     value: crate::model::stale_nan(),
                     timestamp,
                 },
                 identity_hash: 0,
-            });
+            };
+            write_idx += 1;
         }
-        old_labels.clear();
-        scratch.raw_labels = old_labels;
+        parsed.series.truncate(write_idx);
         parsed
     }
 
@@ -1700,6 +1713,9 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         (old_labels.len() + batch.series.len() * extra_per_series).max(scratch.last_final_labels);
     batch.labels.reserve(reserve_labels);
     scratch.sort.reset();
+    if target.track_staleness {
+        scratch.sym_hashes.clear();
+    }
 
     let mut write_idx = 0usize;
     let total = batch.series.len();
@@ -1708,8 +1724,8 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         let start = entry.label_start as usize;
         let raw = &old_labels[start..start + entry.label_len as usize];
         let histogram_idx = entry.histogram_idx;
+        let has_explicit_timestamp = entry.has_explicit_timestamp;
         let sample = entry.sample.clone();
-        let identity_hash = entry.identity_hash;
         if !finalize_one_series_labels(
             raw,
             target,
@@ -1720,15 +1736,32 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         ) {
             continue;
         }
-        let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
+        let sorted_start = batch.labels.len();
+        let label_start = u32::try_from(sorted_start).unwrap_or(u32::MAX);
         let label_len = u32::try_from(scratch.line_labels.len()).unwrap_or(u32::MAX);
         scratch
             .sort
             .push_sorted(&batch.arena, &scratch.line_labels, &mut batch.labels);
+        let identity_hash = if target.track_staleness {
+            let mut hasher = crate::hash::FxHasher::default();
+            for label in &batch.labels[sorted_start..] {
+                scratch
+                    .sym_hashes
+                    .write_sym(&batch.arena, label.name, &mut hasher);
+                scratch
+                    .sym_hashes
+                    .write_sym(&batch.arena, label.value, &mut hasher);
+            }
+            hasher.write_u8(u8::from(histogram_idx != 0));
+            hasher.finish()
+        } else {
+            0
+        };
         batch.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
             histogram_idx,
+            has_explicit_timestamp,
             sample,
             identity_hash,
         };
@@ -1893,6 +1926,109 @@ fn hash_labels_into(hasher: &mut crate::hash::FxHasher, labels: &[Label]) {
         hasher.write(label.name.as_bytes());
         hasher.write(label.value.as_bytes());
     }
+}
+
+/// Test helper exposing `finalize_batch` to property tests in
+/// `src/prop_tests.rs`.
+#[cfg(test)]
+pub(crate) fn finalize_for_test(
+    body: &str,
+    target_labels: Vec<Label>,
+    external_labels: Vec<Label>,
+    honor_labels: bool,
+    metric_relabel_configs: Vec<RelabelConfig>,
+) -> Vec<crate::model::TimeSeries> {
+    let mut scratch = ScrapeScratch::default();
+    let mut parsed = crate::parser::parse_batch_with_options(
+        body,
+        1_700_000_000_000,
+        true,
+        false,
+        &mut scratch.interner,
+    )
+    .expect("test body must parse");
+    let external: Arc<[Label]> = Arc::from(external_labels);
+    let (report_labels, report_name_pos) = build_report_labels(&target_labels, &external);
+    let target = Target {
+        url: "http://127.0.0.1:9090/metrics".to_owned(),
+        params: Vec::new(),
+        request_url: None,
+        labels: target_labels,
+        report_labels,
+        report_name_pos,
+        interval: Duration::from_secs(15),
+        honor_labels,
+        honor_timestamps: true,
+        sample_limit: 0,
+        body_size_limit: 0,
+        protobuf: crate::protobuf::Options::default(),
+        metric_relabel_configs,
+        external_labels: external,
+        track_staleness: true,
+    };
+    finalize_batch(&mut parsed, &target, &mut scratch);
+    parsed.to_timeseries()
+}
+
+/// Test helper running a multi-scrape staleness sequence through the real
+/// `parse_body` -> `finalize_batch` -> `SeriesTracker::advance_with_added`
+/// pipeline, returning `(live_series, stale_markers, added_count)` per scrape.
+#[cfg(test)]
+pub(crate) fn run_staleness_sequence_for_test(
+    scrapes: &[(&str, i64)],
+    metric_relabel_configs: Vec<RelabelConfig>,
+) -> Vec<(
+    Vec<crate::model::TimeSeries>,
+    Vec<crate::model::TimeSeries>,
+    usize,
+)> {
+    let pool = Arc::new(BodyBufferPool::default());
+    let target_labels = vec![Label::new("job", "staleness-prop")];
+    let external: Arc<[Label]> = Arc::from([]);
+    let (report_labels, report_name_pos) = build_report_labels(&target_labels, &external);
+    let target = Target {
+        url: "http://127.0.0.1:9090/metrics".to_owned(),
+        params: Vec::new(),
+        request_url: None,
+        labels: target_labels,
+        report_labels,
+        report_name_pos,
+        interval: Duration::from_secs(15),
+        honor_labels: false,
+        honor_timestamps: true,
+        sample_limit: 0,
+        body_size_limit: 0,
+        protobuf: crate::protobuf::Options::default(),
+        metric_relabel_configs,
+        external_labels: external,
+        track_staleness: true,
+    };
+    let mut tracker = SeriesTracker::default();
+    let mut scratch = ScrapeScratch::default();
+    let mut out = Vec::with_capacity(scrapes.len());
+    for &(body, start_ms) in scrapes {
+        let mut buf = pool.checkout(body.len());
+        buf.extend_from_slice(body.as_bytes());
+        let raw_labels = std::mem::take(&mut scratch.raw_labels);
+        let mut parsed = parse_body(
+            &target,
+            &buf,
+            BodyFormat::Text,
+            start_ms,
+            &mut scratch.interner,
+            raw_labels,
+        )
+        .expect("test scrape parses");
+        finalize_batch(&mut parsed, &target, &mut scratch);
+        let retained = ScrapeBody {
+            bytes: buf,
+            format: BodyFormat::Text,
+        };
+        let (markers, added) =
+            tracker.advance_with_added(&target, &parsed, Some(retained), start_ms);
+        out.push((parsed.to_timeseries(), markers.to_timeseries(), added));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2708,5 +2844,61 @@ relabel_configs:
             query.contains("cpu") && query.contains("meminfo"),
             "{query}"
         );
+    }
+
+    #[test]
+    fn staleness_handles_label_reorder_relabel_collapse_explicit_ts_and_added_count() {
+        let drop_tmp: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r"
+- action: labeldrop
+  regex: tmp
+",
+        )
+        .expect("valid yaml");
+        let steps = run_staleness_sequence_for_test(
+            &[
+                // Scrape 1: 2 scrape-timestamped series + 1 explicit ts ==
+                // start_ms (1000).
+                (
+                    "m{a=\"1\",b=\"2\",tmp=\"x\"} 1\nkeep_me 10\nexplicit_eq 5 1000\n",
+                    1_000,
+                ),
+                // Scrape 2: `m` has reordered labels AND changed `tmp`,
+                // `explicit_eq` gone, `new_one` added.
+                (
+                    "m{b=\"2\",a=\"1\",tmp=\"y\"} 2\nkeep_me 11\nnew_one 9\n",
+                    2_000,
+                ),
+                // Scrape 3: identical series set -> 0 markers, 0 added.
+                (
+                    "m{a=\"1\",b=\"2\",tmp=\"z\"} 3\nkeep_me 12\nnew_one 10\n",
+                    3_000,
+                ),
+                // Scrape 4: `m` actually vanishes -> exactly 1 stale marker for
+                // `m`.
+                ("keep_me 13\nnew_one 11\n", 4_000),
+            ],
+            drop_tmp,
+        );
+        // Scrape 1: 2 tracked series added, 0 markers.
+        assert_eq!(steps[0].1.len(), 0);
+        assert_eq!(steps[0].2, 2);
+        // Scrape 2: NO false StaleNaN for `m` or `explicit_eq`; 1 newly added
+        // (`new_one`).
+        assert_eq!(
+            steps[1].1.len(),
+            0,
+            "unexpected stale markers: {:?}",
+            steps[1].1
+        );
+        assert_eq!(steps[1].2, 1);
+        // Scrape 3: steady state -> 0 markers, 0 added.
+        assert_eq!(steps[2].1.len(), 0);
+        assert_eq!(steps[2].2, 0);
+        // Scrape 4: `m` vanished -> 1 StaleNaN marker for `m`, 0 added.
+        assert_eq!(steps[3].1.len(), 1);
+        assert_eq!(get_label(&steps[3].1[0].labels, "__name__"), "m");
+        assert!(crate::model::is_stale_nan(steps[3].1[0].sample.value));
+        assert_eq!(steps[3].2, 0);
     }
 }

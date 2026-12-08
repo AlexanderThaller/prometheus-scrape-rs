@@ -560,6 +560,7 @@ fn run_batch_cilium_relabel(
             label_start,
             label_len,
             histogram_idx,
+            has_explicit_timestamp: false,
             sample,
             identity_hash,
         };

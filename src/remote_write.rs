@@ -133,6 +133,17 @@ impl RemoteWriteHandle {
     }
 }
 
+/// Validate that every configured remote-write endpoint can construct its HTTP
+/// client, TLS configuration (including CA files), and credentials without
+/// spawning background tasks. Used on config reload before accepting the new
+/// configuration.
+pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
+    for config in configs {
+        let _ = Endpoint::new(config)?;
+    }
+    Ok(())
+}
+
 /// Spawn one sender task per remote-write endpoint.
 ///
 /// Dropping all clones of the returned handle closes the queues; the tasks
@@ -1014,6 +1025,7 @@ fn relabel_taken_segments(
             label_start,
             label_len,
             histogram_idx,
+            has_explicit_timestamp: false,
             sample,
             identity_hash,
         };
