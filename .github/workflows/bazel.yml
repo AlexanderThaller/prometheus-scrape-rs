@@ -51,9 +51,10 @@ jobs:
           disk-cache: ${{ github.workflow }}
           cache-save: ${{ github.event_name != 'pull_request' }}
 
-      # Remote cache and build event upload to bazelbuilds.thaller.ws. Writes
-      # the token into user.bazelrc; skipped with a notice when the secret is
-      # unavailable (fork pull requests). See tools/ci_bazelbuilds.sh.
+      # Remote cache and build event upload to bazelbuilds.thaller.ws: stores
+      # the token for the credential helper and opts in via user.bazelrc;
+      # skipped with a notice when the secret is unavailable (fork pull
+      # requests). See tools/ci_bazelbuilds.sh.
       - name: Configure bazelbuilds
         env:
           BAZELBUILDS_AUTH: ${{ secrets.BAZELBUILDS_AUTH }}
@@ -105,9 +106,10 @@ jobs:
           disk-cache: ${{ github.workflow }}-image
           cache-save: ${{ github.event_name != 'pull_request' }}
 
-      # Remote cache and build event upload to bazelbuilds.thaller.ws. Writes
-      # the token into user.bazelrc; skipped with a notice when the secret is
-      # unavailable (fork pull requests). See tools/ci_bazelbuilds.sh.
+      # Remote cache and build event upload to bazelbuilds.thaller.ws: stores
+      # the token for the credential helper and opts in via user.bazelrc;
+      # skipped with a notice when the secret is unavailable (fork pull
+      # requests). See tools/ci_bazelbuilds.sh.
       - name: Configure bazelbuilds
         env:
           BAZELBUILDS_AUTH: ${{ secrets.BAZELBUILDS_AUTH }}
