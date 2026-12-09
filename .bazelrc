@@ -105,3 +105,43 @@ build --@rules_rust//rust/settings:rustfmt.toml=//:.rustfmt.toml
 
 build --verbose_failures
 test --test_output=errors
+
+# Remote cache and build event reporting on bazelbuilds.thaller.ws.
+#
+# Opt-in, not global: a plain `bazel build` talks to nothing. The build event
+# stream carries full command lines, file paths, environment and test logs, so
+# uploading it should be a decision, not a default. CI opts in from its own
+# user.bazelrc (see .github/workflows/bazel.yml); locally, put the token and
+# the opt-in in a user.bazelrc (gitignored, imported at the end of this file):
+#
+#   common --remote_header=authorization="Bearer <token>"
+#   common --bes_header=authorization="Bearer <token>"
+#   common --config=bazelbuilds
+#
+# The token is needed: the server rejects unauthenticated calls with
+# "missing bearer token". It cannot live here because rc files do not expand
+# environment variables.
+#
+# gRPC is on haproxy's port 1986, not 443: 443 is the web UI behind the OIDC
+# login and answers every request, gRPC included, with a redirect.
+#
+# `common` rather than `build` so test, run and cquery reach the cache and
+# stream their invocation too.
+common:bazelbuilds --remote_cache=grpcs://bazelbuilds.thaller.ws:1986
+common:bazelbuilds --bes_backend=grpcs://bazelbuilds.thaller.ws:1986
+common:bazelbuilds --bes_results_url=https://bazelbuilds.thaller.ws/invocation/
+common:bazelbuilds --remote_timeout=10m
+# zstd on the wire. Below ~100 bytes the frame header costs more than it saves,
+# and a Rust build produces many tiny outputs, hence the threshold.
+common:bazelbuilds --remote_cache_compression
+common:bazelbuilds --experimental_remote_cache_compression_threshold=100
+# The legacy important_outputs field duplicates the output groups' file lists
+# on every upload; the build event server is the only consumer of the stream.
+common:bazelbuilds --nolegacy_important_outputs
+# Target labels and primary outputs in the timing profile, so the UI can break
+# action time down per target instead of listing anonymous actions.
+common:bazelbuilds --noslim_profile
+common:bazelbuilds --experimental_profile_include_target_label
+common:bazelbuilds --experimental_profile_include_primary_output
+
+try-import %workspace%/user.bazelrc
