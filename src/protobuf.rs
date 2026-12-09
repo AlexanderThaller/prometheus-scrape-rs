@@ -1480,6 +1480,11 @@ fn emit_summary_streaming(
     if q_len == 0 {
         return Ok(());
     }
+    if state.derived.len() >= MAX_LABELS_PER_SERIES {
+        return Err(format!(
+            "series has more than {MAX_LABELS_PER_SERIES} labels"
+        ));
+    }
     state.derived[0].value = state.base[0].value;
     let prefix_hash = if compute_identity_hash {
         let mut h = hash_labels_prefix(&batch.arena, &state.derived, &mut state.sym_hashes);
@@ -1584,6 +1589,11 @@ fn emit_classic_histogram_streaming(
 
     if state.base.iter().any(|l| l.name == le_name_sym) {
         return Err("label \"le\" collides with the \"le\" the series derives".to_owned());
+    }
+    if state.derived.len() >= MAX_LABELS_PER_SERIES {
+        return Err(format!(
+            "series has more than {MAX_LABELS_PER_SERIES} labels"
+        ));
     }
 
     state.derived[0].value = bucket_sym;
@@ -1964,6 +1974,11 @@ impl SeriesBuilder<'_> {
             if labels.iter().any(|label| label.name == name) {
                 return Err(format!(
                     "label {name:?} collides with the {name:?} the series derives"
+                ));
+            }
+            if labels.len() >= MAX_LABELS_PER_SERIES {
+                return Err(format!(
+                    "series has more than {MAX_LABELS_PER_SERIES} labels"
                 ));
             }
             labels.push(Label::new(name, value));
@@ -3492,5 +3507,55 @@ mod tests {
         assert_eq!(hist.zero_count, HistogramCount::Int(2));
         assert_eq!(hist.positive_deltas, vec![3]);
         assert_eq!(hist.positive_counts, [] as [f64; 0]);
+    }
+
+    #[test]
+    fn summary_and_classic_histogram_enforce_max_labels_including_derived_label() {
+        let labels_127: Vec<dto::LabelPair> = (0..MAX_LABELS_PER_SERIES - 1)
+            .map(|i| dto::LabelPair {
+                name: Some(format!("l{i}")),
+                value: Some("v".to_owned()),
+            })
+            .collect();
+
+        let summary_wire = body(&[family(
+            "too_many_summary",
+            dto::MetricType::Summary,
+            vec![dto::Metric {
+                label: labels_127.clone(),
+                summary: Some(dto::Summary {
+                    sample_count: Some(1),
+                    sample_sum: Some(1.0),
+                    quantile: vec![dto::Quantile {
+                        quantile: Some(0.5),
+                        value: Some(1.0),
+                    }],
+                }),
+                ..dto::Metric::default()
+            }],
+        )]);
+        assert!(parse(&summary_wire, TS, options()).is_err());
+        assert!(parse_batch(&summary_wire, TS, options()).is_err());
+
+        let hist_wire = body(&[family(
+            "too_many_hist",
+            dto::MetricType::Histogram,
+            vec![dto::Metric {
+                label: labels_127,
+                histogram: Some(dto::Histogram {
+                    sample_count: Some(1),
+                    sample_sum: Some(1.0),
+                    bucket: vec![dto::Bucket {
+                        cumulative_count: Some(1),
+                        upper_bound: Some(1.0),
+                        ..dto::Bucket::default()
+                    }],
+                    ..dto::Histogram::default()
+                }),
+                ..dto::Metric::default()
+            }],
+        )]);
+        assert!(parse(&hist_wire, TS, options()).is_err());
+        assert!(parse_batch(&hist_wire, TS, options()).is_err());
     }
 }

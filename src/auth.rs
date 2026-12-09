@@ -73,11 +73,14 @@ fn base_client_builder(tls: &TlsConfig) -> anyhow::Result<reqwest::ClientBuilder
     if let Some(ca_file) = &tls.ca_file {
         let pem = std::fs::read(ca_file)
             .with_context(|| format!("reading ca_file {}", ca_file.display()))?;
-        for cert in reqwest::Certificate::from_pem_bundle(&pem)
-            .with_context(|| format!("parsing ca_file {}", ca_file.display()))?
-        {
-            builder = builder.add_root_certificate(cert);
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("parsing ca_file {}", ca_file.display()))?;
+        if certs.is_empty() {
+            anyhow::bail!("ca_file {} contains no PEM certificates", ca_file.display());
         }
+        // Match Prometheus: setting `ca_file` replaces the system root pool
+        // with only the configured CA bundle.
+        builder = builder.tls_certs_only(certs);
     }
     if tls.cert_file.is_some() || tls.key_file.is_some() {
         anyhow::bail!("tls_config cert_file/key_file (client certificates) are not supported yet");
@@ -233,7 +236,8 @@ fn basic_auth_header(username: &str, password: &str) -> String {
 fn read_secret_file(path: &Path) -> anyhow::Result<String> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("reading credentials file {}", path.display()))?;
-    Ok(contents.trim_end_matches(['\n', '\r']).to_owned())
+    // Match Prometheus's `strings.TrimSpace` on secret files.
+    Ok(contents.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -319,5 +323,34 @@ mod tests {
             creds.header_value().expect("header present"),
             "Bearer secret-token"
         );
+    }
+
+    #[test]
+    fn empty_ca_file_is_rejected_and_secret_file_trims_whitespace() {
+        let dir =
+            std::env::temp_dir().join(format!("prom-scrape-auth-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ca_path = dir.join("empty-ca.pem");
+        std::fs::write(&ca_path, "# no certs here\n").expect("write empty ca");
+        let tls = TlsConfig {
+            ca_file: Some(ca_path.clone()),
+            ..TlsConfig::default()
+        };
+        let err = build_scrape_client(&tls)
+            .expect_err("empty ca_file must fail")
+            .to_string();
+        assert!(err.contains("no PEM certificates"), "{err}");
+
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "\n  secret-token \t\r\n").expect("write token");
+        let creds = Credentials::resolve(None, None, None, Some(&token_path))
+            .expect("trimmed token resolves");
+        assert_eq!(
+            creds.header_value().expect("header present"),
+            "Bearer secret-token"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

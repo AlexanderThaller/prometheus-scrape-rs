@@ -56,10 +56,13 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
 /// a warning) so a stray `$(...)` in a regex cannot silently vanish.
 fn expand_env_vars(raw: &str) -> String {
     #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-    let pattern = regex::Regex::new(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)").unwrap();
+    let pattern = regex::Regex::new(r"(\$\$|\$)\(([A-Za-z_][A-Za-z0-9_]*)\)").unwrap();
     pattern
         .replace_all(raw, |caps: &regex::Captures<'_>| {
-            let name = &caps[1];
+            let name = &caps[2];
+            if &caps[1] == "$$" {
+                return format!("$({name})");
+            }
             std::env::var(name).unwrap_or_else(|_| {
                 tracing::warn!(
                     variable = name,
@@ -73,7 +76,7 @@ fn expand_env_vars(raw: &str) -> String {
 }
 
 /// Deserialize a YAML null (a key without a value) as `T::default()`.
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -88,7 +91,9 @@ pub struct Config {
     /// Prometheus.
     #[serde(deserialize_with = "null_as_default")]
     pub global: GlobalConfig,
+    #[serde(deserialize_with = "null_as_default")]
     pub scrape_configs: Vec<ScrapeConfig>,
+    #[serde(deserialize_with = "null_as_default")]
     pub remote_write: Vec<RemoteWriteConfig>,
     // Server-only sections. Parsed so a server config is diagnosed with a
     // clear "not supported in agent mode" error instead of a generic
@@ -159,7 +164,7 @@ impl Config {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(from = "RawGlobalConfig")]
 pub struct GlobalConfig {
     pub scrape_interval: PromDuration,
     pub scrape_timeout: PromDuration,
@@ -180,10 +185,71 @@ pub struct GlobalConfig {
     /// How targets are asked to escape names; unset follows the validation
     /// scheme (see [`GlobalConfig::name_escaping`]).
     pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
+}
+
+/// Deserialization wire view of [`GlobalConfig`] that tracks whether
+/// `scrape_timeout` was explicitly set, matching Prometheus: when omitted,
+/// `scrape_timeout` defaults to `min(10s, scrape_interval)`, while an explicit
+/// timeout exceeding `scrape_interval` is rejected by
+/// [`GlobalConfig::validate`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawGlobalConfig {
+    scrape_interval: PromDuration,
+    scrape_timeout: Option<PromDuration>,
+    #[serde(deserialize_with = "null_as_default")]
+    external_labels: BTreeMap<String, String>,
+    scrape_protocols: Option<Vec<ScrapeProtocol>>,
+    scrape_native_histograms: bool,
+    always_scrape_classic_histograms: bool,
+    metric_name_validation_scheme: Option<NameValidationScheme>,
+    metric_name_escaping_scheme: Option<NameEscapingScheme>,
     // Accepted but unused, like Prometheus agent mode: rule evaluation and
     // query logging do not exist in a scraping agent.
     evaluation_interval: Option<PromDuration>,
     query_log_file: Option<String>,
+}
+
+impl Default for RawGlobalConfig {
+    fn default() -> Self {
+        Self {
+            scrape_interval: PromDuration::from_secs(60),
+            scrape_timeout: None,
+            external_labels: BTreeMap::new(),
+            scrape_protocols: None,
+            scrape_native_histograms: false,
+            always_scrape_classic_histograms: false,
+            metric_name_validation_scheme: None,
+            metric_name_escaping_scheme: None,
+            evaluation_interval: None,
+            query_log_file: None,
+        }
+    }
+}
+
+impl From<RawGlobalConfig> for GlobalConfig {
+    fn from(raw: RawGlobalConfig) -> Self {
+        let _ = (raw.evaluation_interval, raw.query_log_file);
+        let default_timeout = Duration::from_secs(10);
+        let scrape_timeout = raw.scrape_timeout.unwrap_or_else(|| {
+            let interval = raw.scrape_interval.as_duration();
+            if interval.is_zero() || interval >= default_timeout {
+                PromDuration::from_secs(10)
+            } else {
+                raw.scrape_interval
+            }
+        });
+        Self {
+            scrape_interval: raw.scrape_interval,
+            scrape_timeout,
+            external_labels: raw.external_labels,
+            scrape_protocols: raw.scrape_protocols,
+            scrape_native_histograms: raw.scrape_native_histograms,
+            always_scrape_classic_histograms: raw.always_scrape_classic_histograms,
+            metric_name_validation_scheme: raw.metric_name_validation_scheme,
+            metric_name_escaping_scheme: raw.metric_name_escaping_scheme,
+        }
+    }
 }
 
 impl Default for GlobalConfig {
@@ -197,8 +263,6 @@ impl Default for GlobalConfig {
             always_scrape_classic_histograms: false,
             metric_name_validation_scheme: None,
             metric_name_escaping_scheme: None,
-            evaluation_interval: None,
-            query_log_file: None,
         }
     }
 }
@@ -270,8 +334,16 @@ impl GlobalConfig {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
-        validate_positive_duration("global.scrape_interval", self.scrape_interval.as_duration())?;
-        validate_positive_duration("global.scrape_timeout", self.scrape_timeout.as_duration())?;
+        let interval = self.scrape_interval.as_duration();
+        let timeout = self.scrape_timeout.as_duration();
+        validate_positive_duration("global.scrape_interval", interval)?;
+        validate_positive_duration("global.scrape_timeout", timeout)?;
+        if timeout > interval {
+            anyhow::bail!(
+                "global: scrape_timeout ({timeout:?}) must not exceed scrape_interval \
+                 ({interval:?})"
+            );
+        }
         let scheme = self.name_validation();
         for (name, value) in &self.external_labels {
             if !scheme.is_valid_label_name(name) || name == crate::model::METRIC_NAME_LABEL {
@@ -306,6 +378,7 @@ pub struct ScrapeConfig {
     pub scrape_timeout: Option<PromDuration>,
     pub metrics_path: String,
     pub scheme: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub params: HashMap<String, Vec<String>>,
     pub honor_labels: bool,
     pub honor_timestamps: bool,
@@ -313,6 +386,7 @@ pub struct ScrapeConfig {
     pub authorization: Option<Authorization>,
     pub bearer_token: Option<String>,
     pub bearer_token_file: Option<PathBuf>,
+    #[serde(deserialize_with = "null_as_default")]
     pub tls_config: TlsConfig,
     pub sample_limit: u64,
     /// Maximum decoded scrape body accepted from a target. `0` disables the
@@ -330,10 +404,15 @@ pub struct ScrapeConfig {
     /// Per-job overrides of the [`GlobalConfig`] name schemes.
     pub metric_name_validation_scheme: Option<NameValidationScheme>,
     pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
+    #[serde(deserialize_with = "null_as_default")]
     pub static_configs: Vec<StaticConfig>,
+    #[serde(deserialize_with = "null_as_default")]
     pub file_sd_configs: Vec<FileSdConfig>,
+    #[serde(deserialize_with = "null_as_default")]
     pub kubernetes_sd_configs: Vec<KubernetesSdConfig>,
+    #[serde(deserialize_with = "null_as_default")]
     pub relabel_configs: Vec<RelabelConfig>,
+    #[serde(deserialize_with = "null_as_default")]
     pub metric_relabel_configs: Vec<RelabelConfig>,
 }
 
@@ -513,19 +592,13 @@ impl ScrapeConfig {
             self.bearer_token_file.as_ref(),
         )
         .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        for static_config in &self.static_configs {
-            for target in &static_config.targets {
-                // A target is a `host:port` address; a URL here would be
-                // scraped as a nonsensical host. Same check as Prometheus.
-                if target.contains('/') {
-                    anyhow::bail!(
-                        "scrape config {:?}: static target {target:?} is not a valid hostname \
-                         (targets are host:port; set scheme and metrics_path separately)",
-                        self.job_name
-                    );
-                }
-            }
-        }
+        validate_tls_config(&self.tls_config)
+            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        validate_static_configs(
+            &self.static_configs,
+            self.name_validation(global),
+            &self.job_name,
+        )?;
         for file_sd in &self.file_sd_configs {
             validate_positive_duration(
                 "file_sd_configs.refresh_interval",
@@ -568,7 +641,9 @@ impl ScrapeConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct KubernetesSdConfig {
     pub role: KubernetesRole,
+    #[serde(deserialize_with = "null_as_default")]
     pub namespaces: NamespaceDiscovery,
+    #[serde(deserialize_with = "null_as_default")]
     pub attach_metadata: AttachMetadata,
 }
 
@@ -603,6 +678,7 @@ pub struct NamespaceDiscovery {
     /// account namespace file).
     pub own_namespace: bool,
     /// Namespaces to discover in; empty means all namespaces.
+    #[serde(deserialize_with = "null_as_default")]
     pub names: Vec<String>,
 }
 
@@ -616,13 +692,16 @@ pub struct AttachMetadata {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StaticConfig {
+    #[serde(deserialize_with = "null_as_default")]
     pub targets: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FileSdConfig {
+    #[serde(deserialize_with = "null_as_default")]
     pub files: Vec<String>,
     pub refresh_interval: PromDuration,
 }
@@ -700,12 +779,16 @@ pub struct RemoteWriteConfig {
     pub url: String,
     pub name: Option<String>,
     pub remote_timeout: PromDuration,
+    #[serde(deserialize_with = "null_as_default")]
     pub headers: HashMap<String, String>,
     pub basic_auth: Option<BasicAuth>,
     pub authorization: Option<Authorization>,
     pub bearer_token: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     pub tls_config: TlsConfig,
+    #[serde(deserialize_with = "null_as_default")]
     pub write_relabel_configs: Vec<RelabelConfig>,
+    #[serde(deserialize_with = "null_as_default")]
     pub queue_config: QueueConfig,
     /// Remote-write protocol: the 1.0 `prometheus.WriteRequest` (default)
     /// or the 2.0 `io.prometheus.write.v2.Request` with its symbol table.
@@ -791,6 +874,8 @@ impl RemoteWriteConfig {
             None,
         )
         .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+        validate_tls_config(&self.tls_config)
+            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
         for (i, rule) in self.write_relabel_configs.iter().enumerate() {
             rule.validate().map_err(|err| {
                 anyhow::anyhow!(
@@ -890,11 +975,56 @@ fn validate_basic_auth(basic_auth: Option<&BasicAuth>) -> anyhow::Result<()> {
 }
 
 fn validate_authorization(authorization: Option<&Authorization>) -> anyhow::Result<()> {
-    if let Some(authorization) = authorization
-        && authorization.credentials.is_some()
-        && authorization.credentials_file.is_some()
-    {
-        anyhow::bail!("authorization: credentials and credentials_file are mutually exclusive");
+    if let Some(authorization) = authorization {
+        if authorization.r#type.to_lowercase() == "basic" {
+            anyhow::bail!("authorization: cannot set type to Basic, use basic_auth instead");
+        }
+        if authorization.r#type.chars().any(char::is_whitespace) {
+            anyhow::bail!(
+                "authorization: type {:?} must not contain whitespace",
+                authorization.r#type
+            );
+        }
+        if authorization.credentials.is_some() && authorization.credentials_file.is_some() {
+            anyhow::bail!("authorization: credentials and credentials_file are mutually exclusive");
+        }
+    }
+    Ok(())
+}
+
+fn validate_static_configs(
+    static_configs: &[StaticConfig],
+    name_validation: NameValidationScheme,
+    job_name: &str,
+) -> anyhow::Result<()> {
+    for static_config in static_configs {
+        for target in &static_config.targets {
+            if target.is_empty() {
+                anyhow::bail!("scrape config {job_name:?}: static target must not be empty");
+            }
+            // A target is a `host:port` address; a URL here would be scraped as
+            // a nonsensical host. Same check as Prometheus.
+            if target.contains('/') {
+                anyhow::bail!(
+                    "scrape config {job_name:?}: static target {target:?} is not a valid hostname \
+                     (targets are host:port; set scheme and metrics_path separately)"
+                );
+            }
+        }
+        for name in static_config.labels.keys() {
+            if !name_validation.is_valid_label_name(name) {
+                anyhow::bail!(
+                    "scrape config {job_name:?}: static_configs: invalid label name {name:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tls_config(tls: &TlsConfig) -> anyhow::Result<()> {
+    if tls.cert_file.is_some() || tls.key_file.is_some() {
+        anyhow::bail!("tls_config cert_file/key_file (client certificates) are not supported yet");
     }
     Ok(())
 }
@@ -2143,6 +2273,84 @@ scrape_configs:
         assert_eq!(
             config.scrape_configs[1].timeout(&config.global),
             Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn validates_global_timeout_auth_tls_static_and_accepts_null_sections() {
+        for (yaml, expected) in [
+            (
+                "global:\n  scrape_interval: 5s\n  scrape_timeout: 20s\n",
+                "must not exceed",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    authorization:\n      type: Basic\n      \
+                 credentials: user:pass\n",
+                "cannot set type to Basic",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    authorization:\n      type: \"Bad \
+                 Scheme\"\n      credentials: tok\n",
+                "must not contain whitespace",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    tls_config:\n      cert_file: /tmp/c.pem\n",
+                "not supported yet",
+            ),
+            (
+                "remote_write:\n  - url: http://localhost:9090/write\n    tls_config:\n      \
+                 key_file: /tmp/k.pem\n",
+                "not supported yet",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    static_configs:\n      - targets: [\"\"]\n",
+                "must not be empty",
+            ),
+            (
+                "global:\n  metric_name_validation_scheme: legacy\nscrape_configs:\n  - job_name: \
+                 a\n    static_configs:\n      - targets: [\"localhost:9100\"]\n        \
+                 labels:\n          \"bad.label\": x\n",
+                "invalid label name",
+            ),
+            (
+                "scrape_configs:\n  - job_name: a\n    static_configs:\n      - targets: \
+                 [\"localhost:9100\"]\n        labels:\n          \"\": broken\n",
+                "invalid label name",
+            ),
+        ] {
+            let config: Config = serde_saphyr::from_str(yaml).expect("must parse");
+            let err = config.validate().expect_err(expected).to_string();
+            assert!(err.contains(expected), "{err} vs {expected} for {yaml}");
+        }
+
+        // Empty YAML sections (null) default cleanly, omitted global
+        // scrape_timeout clamps to scrape_interval, and `$$(VAR)` escapes.
+        let yaml = r#"
+global:
+  scrape_interval: 2s
+  external_labels:
+scrape_configs:
+  - job_name: node
+    tls_config:
+    params:
+    relabel_configs:
+    metric_relabel_configs:
+    static_configs:
+      - targets: ["localhost:9100"]
+        labels:
+remote_write:
+"#;
+        let config = parse_yaml(yaml).expect("null sections must parse");
+        assert_eq!(
+            config.global.scrape_timeout.as_duration(),
+            Duration::from_secs(2)
+        );
+        assert!(config.global.external_labels.is_empty());
+        assert_eq!(config.scrape_configs.len(), 1);
+        assert!(config.remote_write.is_empty());
+        assert_eq!(
+            expand_env_vars("literal $$(HOME) stay"),
+            "literal $(HOME) stay"
         );
     }
 }

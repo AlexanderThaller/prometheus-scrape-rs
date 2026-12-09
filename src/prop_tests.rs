@@ -1480,20 +1480,27 @@ fn reference_finalize(
         // Strip empty scraped labels before merging target labels, matching
         // Prometheus's data model where empty labels are equivalent to absent.
         ts.labels.retain(|l| !l.value.is_empty());
-        // Merge target labels.
+        // Merge target labels matching Prometheus's `applyTargetLabels` +
+        // `resolveConflictingExposedLabels`.
+        let mut conflicts: Vec<(String, compact_str::CompactString)> = Vec::new();
         for t in target_labels {
             if let Some(pos) = ts.labels.iter().position(|l| l.name == t.name) {
                 if !honor_labels {
                     let old_val = std::mem::replace(&mut ts.labels[pos].value, t.value.clone());
-                    let exported = format!("exported_{}", t.name);
-                    if let Some(slot) = ts.labels.iter_mut().find(|l| l.name == exported.as_str()) {
-                        slot.value = old_val;
-                    } else {
-                        ts.labels.push(Label::new(exported, old_val));
-                    }
+                    conflicts.push((t.name.to_string(), old_val));
                 }
             } else {
                 ts.labels.push(t.clone());
+            }
+        }
+        conflicts.sort_by_key(|(name, _)| name.len());
+        for (mut name, old_val) in conflicts {
+            loop {
+                name.insert_str(0, "exported_");
+                if !ts.labels.iter().any(|l| l.name == name.as_str()) {
+                    ts.labels.push(Label::new(name, old_val));
+                    break;
+                }
             }
         }
         // Relabel + empty strip.

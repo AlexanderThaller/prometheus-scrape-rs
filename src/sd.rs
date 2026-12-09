@@ -1,7 +1,12 @@
 //! Target discovery: `static_configs` and `file_sd_configs`.
 
 use std::{
-    collections::BTreeMap,
+    collections::{
+        BTreeMap,
+        HashMap,
+        HashSet,
+    },
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -23,8 +28,9 @@ use crate::config::ScrapeConfig;
 /// JSON or YAML — JSON parses as YAML).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TargetGroup {
+    #[serde(default, deserialize_with = "crate::config::null_as_default")]
     pub targets: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::config::null_as_default")]
     pub labels: BTreeMap<String, String>,
 }
 
@@ -73,28 +79,13 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
     let mut slot = 0;
 
     if has_files {
-        let file_sd_configs = config.file_sd_configs.clone();
-        let job = job.clone();
-        let update = update_tx.clone();
-        let file_slot = slot;
+        tasks.push(spawn_file_sd_poller(
+            config.file_sd_configs.clone(),
+            job.clone(),
+            slot,
+            update_tx.clone(),
+        ));
         slot += 1;
-        tasks.push(tokio::spawn(async move {
-            let refresh = file_sd_configs
-                .iter()
-                .map(|c| c.refresh_interval.as_duration())
-                .min()
-                .unwrap_or(std::time::Duration::from_mins(5))
-                .max(std::time::Duration::from_millis(1));
-            let mut ticker = tokio::time::interval(refresh);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                let groups: Arc<[TargetGroup]> = Arc::from(read_file_sd(&file_sd_configs, &job));
-                if update.send((file_slot, groups)).await.is_err() {
-                    return;
-                }
-            }
-        }));
     }
     for kubernetes_sd in &config.kubernetes_sd_configs {
         tasks.push(tokio::spawn(crate::sd_k8s::run(
@@ -158,11 +149,44 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
     (rx, DiscoveryGuard(tasks))
 }
 
-/// Read and parse all `file_sd` files. Unreadable or malformed files are
-/// skipped with a warning, matching Prometheus (a bad file must not take
-/// down targets discovered from other files).
-fn read_file_sd(configs: &[crate::config::FileSdConfig], job: &str) -> Vec<TargetGroup> {
+fn spawn_file_sd_poller(
+    file_sd_configs: Vec<crate::config::FileSdConfig>,
+    job: String,
+    file_slot: usize,
+    update: tokio::sync::mpsc::Sender<(usize, Arc<[TargetGroup]>)>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let refresh = file_sd_configs
+            .iter()
+            .map(|c| c.refresh_interval.as_duration())
+            .min()
+            .unwrap_or(std::time::Duration::from_mins(5))
+            .max(std::time::Duration::from_millis(1));
+        let mut ticker = tokio::time::interval(refresh);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut file_cache: HashMap<PathBuf, Vec<TargetGroup>> = HashMap::new();
+        loop {
+            ticker.tick().await;
+            let groups: Arc<[TargetGroup]> =
+                Arc::from(read_file_sd(&file_sd_configs, &job, &mut file_cache));
+            if update.send((file_slot, groups)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Read and parse all `file_sd` files, populating `__meta_filepath` on each
+/// discovered group and retaining the last valid target groups per file on
+/// transient read/parse errors (matching Prometheus so a non-atomic write does
+/// not wipe targets and emit bogus staleness markers).
+fn read_file_sd(
+    configs: &[crate::config::FileSdConfig],
+    job: &str,
+    cache: &mut HashMap<PathBuf, Vec<TargetGroup>>,
+) -> Vec<TargetGroup> {
     let mut groups = Vec::new();
+    let mut seen_paths = HashSet::new();
     for config in configs {
         for pattern in &config.files {
             let paths = match glob::glob(pattern) {
@@ -180,22 +204,42 @@ fn read_file_sd(configs: &[crate::config::FileSdConfig], job: &str) -> Vec<Targe
                         continue;
                     }
                 };
+                if !seen_paths.insert(path.clone()) {
+                    continue;
+                }
                 let contents = match std::fs::read_to_string(&path) {
                     Ok(contents) => contents,
                     Err(err) => {
                         warn!(job, path = %path.display(), %err, "reading file_sd file");
+                        if let Some(prev) = cache.get(&path) {
+                            groups.extend(prev.iter().cloned());
+                        }
                         continue;
                     }
                 };
-                match serde_saphyr::from_str::<Vec<TargetGroup>>(&contents) {
-                    Ok(parsed) => groups.extend(parsed),
+                match serde_saphyr::from_str::<Option<Vec<TargetGroup>>>(&contents) {
+                    Ok(parsed) => {
+                        let mut parsed = parsed.unwrap_or_default();
+                        let filepath = path.display().to_string();
+                        for group in &mut parsed {
+                            group
+                                .labels
+                                .insert("__meta_filepath".to_owned(), filepath.clone());
+                        }
+                        cache.insert(path, parsed.clone());
+                        groups.extend(parsed);
+                    }
                     Err(err) => {
                         warn!(job, path = %path.display(), %err, "parsing file_sd file");
+                        if let Some(prev) = cache.get(&path) {
+                            groups.extend(prev.iter().cloned());
+                        }
                     }
                 }
             }
         }
     }
+    cache.retain(|path, _| seen_paths.contains(path));
     groups
 }
 
@@ -212,6 +256,48 @@ mod tests {
         assert_eq!(from_json, from_yaml);
         assert_eq!(from_json[0].targets.len(), 2);
         assert_eq!(from_json[0].labels["env"], "prod");
+        Ok(())
+    }
+
+    #[test]
+    fn file_sd_handles_nulls_empty_yaml_meta_filepath_and_retains_cache_on_error()
+    -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("prom-scrape-sd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("targets.yml");
+        let empty_path = dir.join("empty.yml");
+
+        // Null labels/targets and empty YAML file all parse cleanly.
+        std::fs::write(
+            &path,
+            r#"[{"targets": ["127.0.0.1:9100"], "labels": null}, {"targets": null, "labels": {"a": "1"}}]"#,
+        )?;
+        std::fs::write(&empty_path, "# just a comment\n")?;
+
+        let configs = vec![crate::config::FileSdConfig {
+            files: vec![dir.join("*.yml").display().to_string()],
+            refresh_interval: crate::config::PromDuration::from_secs(60),
+        }];
+        let mut cache = HashMap::new();
+        let groups = read_file_sd(&configs, "test-job", &mut cache);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].targets, vec!["127.0.0.1:9100"]);
+        assert_eq!(
+            groups[0].labels.get("__meta_filepath").map(String::as_str),
+            Some(path.to_string_lossy().as_ref())
+        );
+
+        // Transient malformed write must retain the previous valid targets.
+        std::fs::write(&path, "[{broken yaml")?;
+        let retained = read_file_sd(&configs, "test-job", &mut cache);
+        assert_eq!(retained, groups);
+
+        // Removing the file evicts it from the cache.
+        std::fs::remove_file(&path)?;
+        let after_delete = read_file_sd(&configs, "test-job", &mut cache);
+        assert_eq!(after_delete, [] as [TargetGroup; 0]);
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

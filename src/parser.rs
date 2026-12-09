@@ -2486,21 +2486,28 @@ fn parse_label_value(
 
 #[cold]
 fn parse_value_slow(tok: &str) -> Option<f64> {
-    // `f64::from_str` rejects a leading '+' on infinities in some Rust
-    // versions; strip it for the special forms. It DOES accept "+1.0" etc., so
-    // try direct parse first.
-    if let Ok(v) = tok.parse::<f64>() {
-        return Some(v);
-    }
-    // Fallback: strip a single leading '+' and retry (covers "+Inf"), without
-    // accepting double-signed tokens such as "+-1.0" or "++Inf".
-    if let Some(rest) = tok.strip_prefix('+')
-        && !rest.starts_with(['+', '-'])
-        && let Ok(v) = rest.parse::<f64>()
+    let unsigned = tok.strip_prefix(['+', '-']);
+    // Reject double-signed tokens such as "+-1.0" or "++Inf".
+    if let Some(rest) = unsigned
+        && rest.starts_with(['+', '-'])
     {
-        return Some(v);
+        return None;
     }
-    None
+    // `f64::from_str` rejects a leading '+' on infinities in some Rust
+    // versions; strip it for the special forms after trying direct parse.
+    let v = match tok.parse::<f64>() {
+        Ok(v) => v,
+        Err(_) => tok.strip_prefix('+')?.parse::<f64>().ok()?,
+    };
+    // Match Go's `strconv.ParseFloat` / Prometheus / OpenMetrics: reject
+    // signed NaN (`+NaN`, `-NaN`) and overflowing decimals (`1e400`).
+    if v.is_nan() && unsigned.is_some() {
+        return None;
+    }
+    if v.is_infinite() && !unsigned.unwrap_or(tok).starts_with(['i', 'I']) {
+        return None;
+    }
+    Some(v)
 }
 
 /// Parse an `OpenMetrics` timestamp token, seconds since the epoch (integer
@@ -3717,5 +3724,38 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
             .find(|l| l.name == "le")
             .map(|l| l.value.as_str());
         assert_eq!(le, Some("1.0"));
+    }
+
+    #[test]
+    fn rejects_signed_nan_and_overflowing_floats() {
+        for bad in [
+            "m +NaN\n",
+            "m -NaN\n",
+            "m +nan\n",
+            "m -nan\n",
+            "m 1e400\n",
+            "m -1e400\n",
+            "m 1.8e308\n",
+        ] {
+            assert!(parse(bad, 0, true).is_err(), "owned accepted {bad:?}");
+            assert!(parse_batch(bad, 0, true).is_err(), "batch accepted {bad:?}");
+            let om = format!("{bad}# EOF\n");
+            assert!(
+                parse_openmetrics(&om, 0, true).is_err(),
+                "openmetrics owned accepted {bad:?}"
+            );
+            assert!(
+                parse_batch_openmetrics(&om, 0, true).is_err(),
+                "openmetrics batch accepted {bad:?}"
+            );
+        }
+        // Unsigned NaN and signed/unsigned Inf remain valid.
+        for good in ["m NaN\n", "m nan\n", "m +Inf\n", "m -Inf\n", "m Inf\n"] {
+            assert!(parse(good, 0, true).is_ok(), "owned rejected {good:?}");
+            assert!(
+                parse_batch(good, 0, true).is_ok(),
+                "batch rejected {good:?}"
+            );
+        }
     }
 }

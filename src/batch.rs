@@ -201,6 +201,16 @@ impl StringInterner {
         self.clear();
     }
 
+    /// Ensure every symbol already present in `arena` is indexed in this
+    /// interner. In the steady-state synced path this is a single integer
+    /// comparison.
+    #[inline]
+    pub fn sync_with(&mut self, arena: &StringArena) {
+        if self.len < arena.len().saturating_sub(1) {
+            self.grow(arena);
+        }
+    }
+
     /// Intern `text` into `arena`, returning its `u32` symbol ID (`0` for
     /// `""`).
     #[inline]
@@ -315,7 +325,12 @@ impl StringInterner {
         )]
         let mut idx = (hash as usize) & mask;
         let generation = self.generation;
+        let text_bytes = text.as_bytes();
         while self.slots[idx].generation == generation {
+            let slot = self.slots[idx];
+            if slot.tag == tag && arena.get_bytes(slot.sym) == text_bytes {
+                return slot.sym;
+            }
             idx = (idx + 1) & mask;
         }
         let sym = arena.push_raw(text);
@@ -693,6 +708,7 @@ impl SeriesBatch {
         if slice.is_empty() {
             return;
         }
+        interner.sync_with(&self.arena);
         remap.clear();
         remap.resize(other.arena.len(), u32::MAX);
         remap[0] = 0;
@@ -2296,5 +2312,50 @@ mod tests {
         let req = WriteRequest { timeseries: series };
         req.encode_into(&mut expected);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn append_batch_with_fresh_interner_deduplicates_arena_symbols() {
+        let s1 = TimeSeries {
+            labels: vec![Label::new("__name__", "up"), Label::new("job", "a")],
+            sample: Sample {
+                value: 1.0,
+                timestamp: 1_000,
+            },
+            identity_hash: 0,
+            histogram: None,
+        };
+        let s2 = TimeSeries {
+            labels: vec![Label::new("__name__", "up"), Label::new("job", "b")],
+            sample: Sample {
+                value: 1.0,
+                timestamp: 1_000,
+            },
+            identity_hash: 0,
+            histogram: None,
+        };
+        let mut combined = SeriesBatch::from_timeseries(std::slice::from_ref(&s1));
+        let other = SeriesBatch::from_timeseries(std::slice::from_ref(&s2));
+        let mut fresh_interner = StringInterner::default();
+        let mut remap = Vec::new();
+        combined.append_batch(&other, &mut fresh_interner, &mut remap);
+
+        // Arena must contain each distinct string exactly once:
+        // "", "__name__", "up", "job", "a", "b".
+        assert_eq!(combined.arena.len(), 6);
+        let direct = SeriesBatch::from_timeseries(&[s1, s2]);
+        let mut combined_v2 = Vec::new();
+        let mut direct_v2 = Vec::new();
+        combined.encode_v2_into(
+            0..combined.len(),
+            &mut combined_v2,
+            &mut BatchV2Scratch::default(),
+        );
+        direct.encode_v2_into(
+            0..direct.len(),
+            &mut direct_v2,
+            &mut BatchV2Scratch::default(),
+        );
+        assert_eq!(combined_v2, direct_v2);
     }
 }

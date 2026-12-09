@@ -63,6 +63,11 @@ impl WebState {
         let _ = tokio::time::timeout(timeout, async {
             while self.active_connections.load(Ordering::Acquire) > 0 {
                 let notified = self.drained.notified();
+                tokio::pin!(notified);
+                // Register with `Notify` before re-checking
+                // `active_connections` so a concurrent `notify_waiters()`
+                // cannot be missed.
+                notified.as_mut().enable();
                 if self.active_connections.load(Ordering::Acquire) == 0 {
                     break;
                 }
@@ -97,6 +102,9 @@ pub struct LifecycleRequest {
     pub respond: oneshot::Sender<Result<(), String>>,
 }
 
+/// Upper bound on concurrently handled probe/lifecycle TCP connections.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
 /// Bind `listen_address` and serve probes forever.
 ///
 /// `lifecycle` is `None` when `--web.enable-lifecycle` is not set; the
@@ -114,9 +122,14 @@ pub async fn serve(
         .context("resolving web listen address")?;
     info!(address = %local_addr, lifecycle = lifecycle.is_some(), "web endpoint listening");
 
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let handle = tokio::spawn(async move {
         loop {
+            let Ok(permit) = Arc::clone(&conn_limit).acquire_owned().await else {
+                break;
+            };
             let Ok((stream, peer)) = listener.accept().await else {
+                drop(permit);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
@@ -124,6 +137,7 @@ pub async fn serve(
             let lifecycle = lifecycle.clone();
             state.active_connections.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
+                let _permit = permit;
                 let _guard = ActiveConnGuard(&state);
                 let served = tokio::time::timeout(
                     Duration::from_secs(5),
@@ -147,30 +161,75 @@ async fn handle_connection(
     lifecycle: Option<&mpsc::Sender<LifecycleRequest>>,
 ) -> std::io::Result<()> {
     // Read until end of headers; probe requests have no meaningful body.
+    const MAX_HEADER_BYTES: usize = 8192;
     let mut request = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
+    let mut found_end = false;
     loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
         request.extend_from_slice(&chunk[..n]);
-        if request.windows(4).any(|w| w == b"\r\n\r\n") || request.len() > 8192 {
+        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+            found_end = true;
             break;
         }
+        if request.len() > MAX_HEADER_BYTES {
+            break;
+        }
+    }
+
+    if !found_end {
+        if request.is_empty() {
+            return stream.shutdown().await;
+        }
+        let (status, body) = if request.len() > MAX_HEADER_BYTES {
+            (
+                "431 Request Header Fields Too Large",
+                "Request header fields too large.\n",
+            )
+        } else {
+            ("400 Bad Request", "Incomplete HTTP request.\n")
+        };
+        return write_response(&mut stream, status, body, false).await;
     }
 
     let line_end = request
         .iter()
         .position(|&b| b == b'\r' || b == b'\n')
         .unwrap_or(request.len());
-    let request_line = std::str::from_utf8(&request[..line_end]).unwrap_or("");
+    let Ok(request_line) = std::str::from_utf8(&request[..line_end]) else {
+        return write_response(&mut stream, "400 Bad Request", "Bad request line.\n", false).await;
+    };
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return write_response(&mut stream, "400 Bad Request", "Bad request line.\n", false).await;
+    };
+    if !version.starts_with("HTTP/1.") {
+        return write_response(
+            &mut stream,
+            "400 Bad Request",
+            "Unsupported HTTP version.\n",
+            false,
+        )
+        .await;
+    }
+    let path = target.split('?').next().unwrap_or("");
 
     let (status, body) = route(method, path, state, lifecycle).await;
-    let body_out = if method == "HEAD" { "" } else { body.as_str() };
+    write_response(&mut stream, status, &body, method == "HEAD").await
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    head_only: bool,
+) -> std::io::Result<()> {
+    let body_out = if head_only { "" } else { body };
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: \
          {}\r\nconnection: close\r\n\r\n{body_out}",
@@ -361,6 +420,40 @@ mod tests {
             text.starts_with("HTTP/1.1 403 Forbidden"),
             "expected 403 Forbidden (lifecycle disabled), got {text:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incomplete_and_oversized_requests_do_not_trigger_lifecycle() -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (addr, _server) = serve("127.0.0.1:0", Arc::new(WebState::default()), Some(tx)).await?;
+
+        // Truncated request without `\r\n\r\n` or HTTP version must return 400
+        // and must NOT enqueue a lifecycle quit.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(b"POST /-/quit").await?;
+        stream.shutdown().await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text:?}");
+        assert!(rx.try_recv().is_err(), "truncated request must not quit");
+
+        // Oversized header block without `\r\n\r\n` must return 431 and must
+        // NOT enqueue a lifecycle reload.
+        let mut stream = TcpStream::connect(addr).await?;
+        let mut oversized = b"POST /-/reload HTTP/1.1\r\nX-Pad: ".to_vec();
+        oversized.resize(9000, b'a');
+        stream.write_all(&oversized).await?;
+        stream.shutdown().await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(
+            text.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "{text:?}"
+        );
+        assert!(rx.try_recv().is_err(), "oversized request must not reload");
         Ok(())
     }
 }
