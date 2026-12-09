@@ -159,7 +159,12 @@ impl Credentials {
                     "authorization: credentials and credentials_file are mutually exclusive"
                 ),
             };
-            Some(format!("{} {credentials}", authorization.r#type))
+            let scheme = if authorization.r#type.is_empty() {
+                "Bearer"
+            } else {
+                authorization.r#type.as_str()
+            };
+            Some(format!("{scheme} {credentials}"))
         } else if let Some(token) = bearer_token {
             Some(format!("Bearer {token}"))
         } else if let Some(file) = bearer_token_file {
@@ -299,5 +304,20 @@ mod tests {
         };
         assert!(pool.get_or_build(&broken_tls).is_err());
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn empty_authorization_type_defaults_to_bearer() {
+        let auth = Authorization {
+            r#type: String::new(),
+            credentials: Some("secret-token".to_owned()),
+            credentials_file: None,
+        };
+        let creds = Credentials::resolve(None, Some(&auth), None, None)
+            .expect("empty authorization type resolves");
+        assert_eq!(
+            creds.header_value().expect("header present"),
+            "Bearer secret-token"
+        );
     }
 }

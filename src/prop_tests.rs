@@ -1477,13 +1477,18 @@ fn reference_finalize(
     let parsed = parser::parse(body, 1_700_000_000_000, true).expect("parse");
     let mut out = Vec::new();
     for mut ts in parsed {
+        // Strip empty scraped labels before merging target labels, matching
+        // Prometheus's data model where empty labels are equivalent to absent.
+        ts.labels.retain(|l| !l.value.is_empty());
         // Merge target labels.
         for t in target_labels {
             if let Some(pos) = ts.labels.iter().position(|l| l.name == t.name) {
                 if !honor_labels {
                     let old_val = std::mem::replace(&mut ts.labels[pos].value, t.value.clone());
                     let exported = format!("exported_{}", t.name);
-                    if !ts.labels.iter().any(|l| l.name == exported.as_str()) {
+                    if let Some(slot) = ts.labels.iter_mut().find(|l| l.name == exported.as_str()) {
+                        slot.value = old_val;
+                    } else {
                         ts.labels.push(Label::new(exported, old_val));
                     }
                 }
@@ -1495,6 +1500,9 @@ fn reference_finalize(
         let Some(mut labels) = relabel::process(ts.labels, relabels) else {
             continue;
         };
+        if labels.is_empty() {
+            continue;
+        }
         // External labels (only where absent).
         for ext in external_labels {
             if !labels.iter().any(|l| l.name == ext.name) {

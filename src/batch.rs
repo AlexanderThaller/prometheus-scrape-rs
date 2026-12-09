@@ -284,6 +284,7 @@ impl StringInterner {
             .max(Self::INITIAL_CAPACITY);
         self.slots = vec![InternSlot::default(); new_cap];
         self.generation = 1;
+        self.len = arena.len().saturating_sub(1);
         let mask = new_cap - 1;
         for sym_idx in 1..arena.len() {
             let sym = u32::try_from(sym_idx).unwrap_or(0);

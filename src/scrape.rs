@@ -439,7 +439,9 @@ fn initial_target_label<'a>(
     if name == "__address__" {
         return address;
     }
-    if let Some(value) = group.labels.get(name) {
+    if let Some(value) = group.labels.get(name)
+        && !value.is_empty()
+    {
         return value.as_str();
     }
     match name {
@@ -591,24 +593,26 @@ fn build_single_target(
     let mut labels: Vec<Label> = Vec::with_capacity(group.labels.len() + 4 + job_params.len());
     labels.push(Label::new("__address__", address));
     // `group.labels` is a `BTreeMap`, so keys are already unique and cannot
-    // duplicate anything other than `__address__`.
+    // duplicate anything other than `__address__`. Empty-valued labels are
+    // treated as absent per Prometheus' data model.
     for (name, value) in &group.labels {
-        if name != "__address__" {
+        if name != "__address__" && !value.is_empty() {
             labels.push(Label::new(name.as_str(), value.as_str()));
         }
     }
+    let has_group_label = |name: &str| group.labels.get(name).is_some_and(|v| !v.is_empty());
     // Scrape-config defaults only where discovery did not set them.
-    if !group.labels.contains_key("job") {
+    if !has_group_label("job") {
         labels.push(Label::new("job", job.job_name.as_str()));
     }
-    if !group.labels.contains_key("__scheme__") {
+    if !has_group_label("__scheme__") {
         labels.push(Label::new("__scheme__", job.scheme.as_str()));
     }
-    if !group.labels.contains_key("__metrics_path__") {
+    if !has_group_label("__metrics_path__") {
         labels.push(Label::new("__metrics_path__", job.metrics_path.as_str()));
     }
     for (param_label, first) in job_params {
-        if !group.labels.contains_key(param_label) {
+        if !has_group_label(param_label) {
             labels.push(Label::new(param_label.as_str(), *first));
         }
     }
@@ -834,6 +838,9 @@ struct ScrapeScratch {
     /// metric or label name of the finalized series, before external labels,
     /// that the legacy rules reject.
     invalid_legacy_name: Option<String>,
+    /// Set by [`finalize_batch`] when `metric_relabel_configs` removed
+    /// `__name__` from a surviving series.
+    missing_metric_name: bool,
 }
 
 /// Parse a scrape body into a flat [`SeriesBatch`]. Shared by live scrapes
@@ -939,27 +946,32 @@ async fn scrape_loop(
             biased;
             _ = shutdown.wait_for(|stop| *stop) => return,
             _ = removed.wait_for(|gone| *gone) => {
-                // Target left the target set: everything it wrote ends now.
-                let Some(tracker) = &mut tracker else { return };
-                let timestamp = now_ms();
-                let mut markers = tracker.drain_all(&target, timestamp, &mut scratch);
-                if report_emitted {
-                    append_report_series(
-                        &mut markers,
-                        &target,
-                        timestamp,
-                        [crate::model::stale_nan(); 5],
-                        &mut scratch.interner,
-                        &mut scratch.line_labels,
-                    );
-                }
-                debug!(url = target.url, series = markers.len(), "target removed; staleness markers sent");
-                remote_write.send_batch(markers);
+                emit_removed_markers(
+                    &mut tracker,
+                    &target,
+                    report_emitted,
+                    &mut scratch,
+                    &remote_write,
+                );
                 return;
             }
             _ = ticker.tick() => {}
         }
-        let outcome = scrape_once(&target, &client, &http, &body_pool, &mut scratch).await;
+        let Some(outcome) = (tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return,
+            _ = removed.wait_for(|gone| *gone) => None,
+            outcome = scrape_once(&target, &client, &http, &body_pool, &mut scratch) => Some(outcome),
+        }) else {
+            emit_removed_markers(
+                &mut tracker,
+                &target,
+                report_emitted,
+                &mut scratch,
+                &remote_write,
+            );
+            return;
+        };
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
             crate::telemetry::METRICS.scrape_failures_total.inc();
@@ -1000,6 +1012,38 @@ async fn scrape_loop(
         );
         remote_write.send_batch(batch);
     }
+}
+
+/// Emit staleness markers for all series (and report metrics) previously
+/// written by a target that has left the target set.
+fn emit_removed_markers(
+    tracker: &mut Option<SeriesTracker>,
+    target: &Target,
+    report_emitted: bool,
+    scratch: &mut ScrapeScratch,
+    remote_write: &RemoteWriteHandle,
+) {
+    let Some(tracker) = tracker.as_mut() else {
+        return;
+    };
+    let timestamp = now_ms();
+    let mut markers = tracker.drain_all(target, timestamp, scratch);
+    if report_emitted {
+        append_report_series(
+            &mut markers,
+            target,
+            timestamp,
+            [crate::model::stale_nan(); 5],
+            &mut scratch.interner,
+            &mut scratch.line_labels,
+        );
+    }
+    debug!(
+        url = target.url,
+        series = markers.len(),
+        "target removed; staleness markers sent"
+    );
+    remote_write.send_batch(markers);
 }
 
 fn log_scrape_transition(
@@ -1522,7 +1566,15 @@ async fn scrape_once(
                         .add(scraped as u64);
                     finalize_batch(&mut parsed, target, scratch);
                     let final_len = parsed.len();
-                    if let Some(name) = scratch.invalid_legacy_name.take() {
+                    if scratch.missing_metric_name {
+                        parsed.labels.clear();
+                        scratch.raw_labels = parsed.labels;
+                        scratch.interner.clear();
+                        error = Some(
+                            "metric name removed by metric_relabel_configs; scrape discarded"
+                                .to_owned(),
+                        );
+                    } else if let Some(name) = scratch.invalid_legacy_name.take() {
                         parsed.labels.clear();
                         scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
@@ -1791,14 +1843,18 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
     let (target_conflict_free, external_conflict_free) =
         intern_target_and_external_labels(target, &mut batch.arena, scratch);
     scratch.invalid_legacy_name = None;
+    scratch.missing_metric_name = false;
     let check_names = needs_legacy_name_check(batch, target);
-    if !target.metric_relabel_configs.is_empty() {
+    let metric_name_sym = if target.metric_relabel_configs.is_empty() {
+        None
+    } else {
         scratch.relabel.prepare(
             &target.metric_relabel_configs,
             &batch.arena,
             &scratch.interner,
         );
-    }
+        Some(scratch.interner.intern(&mut batch.arena, METRIC_NAME_LABEL))
+    };
     let mut old_labels = std::mem::take(&mut batch.labels);
     let extra_per_series = target.labels.len() + target.external_labels.len();
     let reserve_labels =
@@ -1824,6 +1880,7 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
             target_conflict_free,
             external_conflict_free,
             check_names,
+            metric_name_sym,
             &mut batch.arena,
             scratch,
         ) {
@@ -1880,12 +1937,17 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
 ///
 /// Leaves the finalized (unsorted) labels in `scratch.line_labels` and returns
 /// `false` if metric relabeling dropped the series.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot per-series pipeline helper passing precomputed batch flags and scratch buffers"
+)]
 fn finalize_one_series_labels(
     raw: &[LabelRef],
     target: &Target,
     target_conflict_free: bool,
     external_conflict_free: bool,
     check_names: bool,
+    metric_name_sym: Option<u32>,
     arena: &mut StringArena,
     scratch: &mut ScrapeScratch,
 ) -> bool {
@@ -1893,7 +1955,13 @@ fn finalize_one_series_labels(
     scratch
         .line_labels
         .reserve(raw.len() + target.labels.len() + target.external_labels.len());
-    scratch.line_labels.extend_from_slice(raw);
+    // In Prometheus's data model an empty label value is equivalent to the
+    // label being absent. Strip empty scraped labels before merging target
+    // labels so `foo{job=""}` does not suppress target `job` (honor_labels:
+    // true) or clobber `exported_job` with `""` (honor_labels: false).
+    scratch
+        .line_labels
+        .extend(raw.iter().copied().filter(|label| label.value != 0));
     if target_conflict_free {
         scratch.line_labels.extend_from_slice(&scratch.target_refs);
     } else {
@@ -1916,6 +1984,20 @@ fn finalize_one_series_labels(
         &target.metric_relabel_configs,
     ) {
         return false;
+    }
+    // Prometheus drops series whose label set becomes completely empty after
+    // metric relabeling (`if lset.IsEmpty() { continue }`).
+    if scratch.line_labels.is_empty() {
+        return false;
+    }
+    if let Some(name_sym) = metric_name_sym
+        && !scratch.missing_metric_name
+        && !scratch
+            .line_labels
+            .iter()
+            .any(|label| label.name == name_sym)
+    {
+        scratch.missing_metric_name = true;
     }
     if check_names && scratch.invalid_legacy_name.is_none() {
         scratch.invalid_legacy_name = invalid_legacy_name(&scratch.line_labels, arena);
@@ -3209,5 +3291,158 @@ relabel_configs:
         assert_eq!(get_label(&steps[3].1[0].labels, "__name__"), "m");
         assert!(crate::model::is_stale_nan(steps[3].1[0].sample.value));
         assert_eq!(steps[3].2, 0);
+    }
+
+    #[test]
+    fn empty_scraped_labels_do_not_clobber_target_or_exported_labels() {
+        let target_labels = vec![Label::new("job", "node")];
+
+        // honor_labels: true — empty scraped `job=""` is absent, so target
+        // `job="node"` applies.
+        let honored = finalize_for_test(
+            "foo{job=\"\",env=\"prod\"} 1\n",
+            target_labels.clone(),
+            Vec::new(),
+            true,
+            Vec::new(),
+        );
+        assert_eq!(honored.len(), 1);
+        assert_eq!(get_label(&honored[0].labels, "job"), "node");
+        assert_eq!(get_label(&honored[0].labels, "env"), "prod");
+
+        // honor_labels: false — empty scraped `job=""` must not clobber an
+        // existing `exported_job="real"` label or synthesize `exported_job=""`.
+        let unhonored = finalize_for_test(
+            "foo{job=\"\",exported_job=\"real\"} 1\n",
+            target_labels,
+            Vec::new(),
+            false,
+            Vec::new(),
+        );
+        assert_eq!(unhonored.len(), 1);
+        assert_eq!(get_label(&unhonored[0].labels, "job"), "node");
+        assert_eq!(get_label(&unhonored[0].labels, "exported_job"), "real");
+    }
+
+    #[test]
+    fn build_targets_empty_group_labels_fall_back_to_job_defaults() {
+        let job = ScrapeConfig {
+            job_name: "app".to_owned(),
+            metrics_path: "/custom".to_owned(),
+            scheme: "https".to_owned(),
+            ..Default::default()
+        };
+        let global = GlobalConfig::default();
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("job".to_owned(), String::new());
+        labels.insert("__scheme__".to_owned(), String::new());
+        labels.insert("__metrics_path__".to_owned(), String::new());
+        let groups = vec![TargetGroup {
+            targets: vec!["127.0.0.1:9100".to_owned()],
+            labels,
+        }];
+        let targets = build_targets(&job, &global, &groups, &Arc::from([]), false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].url, "https://127.0.0.1:9100/custom");
+        assert_eq!(get_label(&targets[0].labels, "job"), "app");
+    }
+
+    #[test]
+    fn metric_relabel_empty_labelset_drops_series_and_missing_name_flags_error() {
+        let drop_all: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r#"
+- action: labeldrop
+  regex: ".*"
+"#,
+        )
+        .expect("valid yaml");
+        let mut target = test_target();
+        target.metric_relabel_configs = drop_all;
+        let mut scratch = ScrapeScratch::default();
+        let mut batch = parse_body(
+            &target,
+            b"foo{a=\"1\"} 1\n",
+            BodyFormat::Text,
+            1_000,
+            &mut scratch.interner,
+            Vec::new(),
+        )
+        .expect("parse");
+        finalize_batch(&mut batch, &target, &mut scratch);
+        assert!(batch.is_empty(), "0-label series must be dropped");
+        assert!(!scratch.missing_metric_name);
+
+        let drop_name: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r#"
+- action: labeldrop
+  regex: "__name__"
+"#,
+        )
+        .expect("valid yaml");
+        target.metric_relabel_configs = drop_name;
+        scratch.interner.clear();
+        let mut batch = parse_body(
+            &target,
+            b"foo{a=\"1\"} 1\n",
+            BodyFormat::Text,
+            1_000,
+            &mut scratch.interner,
+            Vec::new(),
+        )
+        .expect("parse");
+        finalize_batch(&mut batch, &target, &mut scratch);
+        assert!(
+            scratch.missing_metric_name,
+            "removing __name__ while other labels remain must flag missing_metric_name"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrape_loop_cancels_inflight_scrape_on_target_removal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let mut target = test_target();
+        target.url = format!("http://{addr}/metrics");
+        target.request_url = None;
+        target.interval = Duration::from_millis(10);
+        target.track_staleness = true;
+
+        let http = Arc::new(JobHttpConfig {
+            timeout: Duration::from_secs(30),
+            accept: reqwest::header::HeaderValue::from_static("text/plain"),
+            timeout_header: reqwest::header::HeaderValue::from_static("30"),
+            authorization: None,
+        });
+        let (remote_write, _rw_tasks) = crate::remote_write::spawn(&[]).expect("noop remote_write");
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (removed_tx, removed_rx) = watch::channel(false);
+
+        let handle = tokio::spawn(scrape_loop(
+            Arc::new(target),
+            reqwest::Client::new(),
+            http,
+            Arc::new(BodyBufferPool::default()),
+            remote_write,
+            shutdown_rx,
+            removed_rx,
+        ));
+
+        // Wait until the scrape loop actually connects and hangs waiting for a
+        // response body (keeping `_conn` alive so the server never closes it).
+        let (_conn, _peer) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("scrape should connect promptly")
+            .expect("accept");
+
+        // Removing the target must abort the in-flight scrape immediately
+        // instead of waiting for the 30s scrape_timeout.
+        let _ = removed_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("scrape_loop should cancel in-flight fetch on removal")
+            .expect("scrape_loop task panicked");
     }
 }

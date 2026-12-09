@@ -997,7 +997,8 @@ fn relabel_taken_segments(
             &mut state.relabel_out.arena,
             &mut state.relabel_interner,
             configs,
-        ) {
+        ) || state.relabel_labels.is_empty()
+        {
             continue;
         }
         let label_start = u32::try_from(state.relabel_out.labels.len()).unwrap_or(u32::MAX);
@@ -2180,5 +2181,30 @@ queue_config:
                 assert_eq!(fast_v1, gen_v1, "RW1 mismatch for rules:\n{yaml}");
             }
         }
+    }
+
+    #[test]
+    fn write_relabel_dropping_all_labels_drops_series() {
+        let batch = Arc::new(SeriesBatch::from_timeseries(&[labeled_series(
+            "http_requests_total",
+            "prod",
+            "app",
+            1.0,
+            1_000,
+        )]));
+        let configs: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r#"
+- action: labeldrop
+  regex: ".*"
+"#,
+        )
+        .expect("valid yaml");
+        let taken = vec![(batch, 0..1)];
+        let mut state = SenderScratch::default();
+        relabel_taken_segments(&taken, &configs, &mut state);
+        assert!(
+            state.relabel_out.is_empty(),
+            "0-label series after write_relabel_configs must be dropped"
+        );
     }
 }

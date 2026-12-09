@@ -218,7 +218,11 @@ impl FloatLabel {
         let rest = skip_required_space(line.strip_prefix(b"#")?)?;
         let rest = skip_required_space(rest.strip_prefix(b"TYPE")?)?;
         let rest = skip_required_space(skip_type_name(rest)?)?;
-        Some(match rest.trim_ascii_end() {
+        let kind = rest.trim_ascii_end();
+        if kind.is_empty() {
+            return None;
+        }
+        Some(match kind {
             b"histogram" => Self::Le,
             b"summary" => Self::Quantile,
             _ => Self::None,
@@ -3697,5 +3701,21 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
             assert!(parse(bad, 0, true).is_err(), "owned accepted {bad:?}");
             assert!(parse_batch(bad, 0, true).is_err(), "batch accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn type_comment_with_trailing_space_and_no_kind_does_not_reset_float_label() {
+        let body = "# TYPE h histogram\n# TYPE incomplete \nh_bucket{le=\"1.00\"} 1\n";
+        let owned = parse(body, 0, true).expect("owned parses");
+        let batch = parse_batch(body, 0, true)
+            .expect("batch parses")
+            .to_timeseries();
+        assert_eq!(batch, owned);
+        let le = owned[0]
+            .labels
+            .iter()
+            .find(|l| l.name == "le")
+            .map(|l| l.value.as_str());
+        assert_eq!(le, Some("1.0"));
     }
 }

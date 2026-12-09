@@ -286,6 +286,14 @@ impl GlobalConfig {
         if let Some(protocols) = &self.scrape_protocols {
             validate_scrape_protocols(protocols).map_err(|err| anyhow::anyhow!("global: {err}"))?;
         }
+        if self.name_escaping() == NameEscapingScheme::AllowUtf8
+            && self.name_validation() != NameValidationScheme::Utf8
+        {
+            anyhow::bail!(
+                "global: metric_name_escaping_scheme allow-utf-8 requires \
+                 metric_name_validation_scheme utf8"
+            );
+        }
         Ok(())
     }
 }
@@ -2094,6 +2102,17 @@ scrape_configs:
                 "remote_write:\n  - url: http://localhost:9090/write\n    \
                  write_relabel_configs:\n      - action: hashmod\n        target_label: t\n",
                 "modulus > 0",
+            ),
+            (
+                "global:\n  metric_name_validation_scheme: legacy\n  metric_name_escaping_scheme: \
+                 allow-utf-8\n",
+                "allow-utf-8 requires",
+            ),
+            (
+                "global:\n  metric_name_validation_scheme: legacy\n  metric_name_escaping_scheme: \
+                 allow-utf-8\nscrape_configs:\n  - job_name: a\n    \
+                 metric_name_validation_scheme: utf8\n",
+                "allow-utf-8 requires",
             ),
         ] {
             let config: Config = serde_saphyr::from_str(yaml).expect("must parse");
