@@ -211,9 +211,10 @@ impl FloatLabel {
 
     /// `Some` for a `# TYPE <name> <type>` line, with what its type
     /// normalizes. Other comments, and `TYPE` lines too malformed to name a
-    /// type, are `None`. As in upstream's lexer, `#` and `TYPE` must be
-    /// followed by whitespace.
+    /// type, are `None`. As in upstream's lexer, the line may be indented,
+    /// and `#` and `TYPE` must be followed by whitespace.
     fn from_comment(line: &[u8]) -> Option<Self> {
+        let line = &line[line.iter().take_while(|&&b| is_space(b)).count()..];
         let rest = skip_required_space(line.strip_prefix(b"#")?)?;
         let rest = skip_required_space(rest.strip_prefix(b"TYPE")?)?;
         let rest = skip_required_space(skip_type_name(rest)?)?;
@@ -494,7 +495,9 @@ pub fn parse_batch_with_labels(
         if end > line_start && bytes[end - 1] == b'\r' {
             end -= 1;
         }
-        if line_start >= end || bytes[line_start] == b'#' {
+        // An indented line may be a `# TYPE` line too; any other indented
+        // line still goes to the line parser.
+        if line_start >= end || bytes[line_start] == b'#' || is_space(bytes[line_start]) {
             let line = &bytes[line_start..end];
             if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
                 seen_eof = true;
@@ -508,7 +511,9 @@ pub fn parse_batch_with_labels(
                 prev_prefix = &[];
                 prev_brace = &[];
             }
-            continue;
+            if line_start >= end || bytes[line_start] == b'#' {
+                continue;
+            }
         }
 
         let mut ctx = BatchLineCtx {
@@ -1375,14 +1380,19 @@ pub(crate) fn parse_with_options(
             end -= 1;
         }
 
-        if bytes.get(line_start) == Some(&b'#') {
+        // As in the batch path, an indented line may be a `# TYPE` line.
+        if let Some(&first) = bytes.get(line_start)
+            && (first == b'#' || is_space(first))
+        {
             let line = &bytes[line_start..end];
             if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
                 seen_eof = true;
             } else if let Some(kind) = FloatLabel::from_comment(line) {
                 float_label = kind;
             }
-            continue;
+            if first == b'#' {
+                continue;
+            }
         }
 
         let prev_labels = out.last().map_or(&[][..], |s| s.labels.as_slice());
@@ -3278,6 +3288,10 @@ g{le="1",quantile="1"} 1
 # TYPEx gauge
 # TYPE x
 y{le="1"} 1
+  # TYPE g gauge
+z{le="1"} 1
+	# TYPE s summary
+ z{quantile="1"} 1
 "#;
         let want: Vec<Vec<(&str, &str)>> = vec![
             vec![("__name__", "h_bucket"), ("le", "1")],
@@ -3292,6 +3306,8 @@ y{le="1"} 1
             vec![("__name__", "gh_bucket"), ("le", "1")],
             vec![("__name__", "g"), ("le", "1"), ("quantile", "1")],
             vec![("__name__", "y"), ("le", "1.0")],
+            vec![("__name__", "z"), ("le", "1")],
+            vec![("__name__", "z"), ("quantile", "1.0")],
         ];
         let (series, _) = parse_both(body);
         assert_eq!(series.iter().map(label_pairs).collect::<Vec<_>>(), want);
