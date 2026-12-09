@@ -1659,9 +1659,11 @@ fn emit_classic_histogram_streaming(
 
 fn validate_optional_float_count(field: &str, value: Option<f64>) -> Result<(), String> {
     if let Some(v) = value
-        && (v.is_nan() || v < 0.0)
+        && (!v.is_finite() || v < 0.0)
     {
-        return Err(format!("native histogram {field} {v} must be non-negative"));
+        return Err(format!(
+            "native histogram {field} {v} must be finite and non-negative"
+        ));
     }
     Ok(())
 }
@@ -2137,24 +2139,24 @@ fn finish_native_histogram(
     mut histogram: Histogram,
     bucket_limit: u32,
 ) -> Result<Histogram, String> {
-    if histogram.zero_threshold.is_nan() || histogram.zero_threshold < 0.0 {
+    if !histogram.zero_threshold.is_finite() || histogram.zero_threshold < 0.0 {
         return Err(format!(
-            "native histogram zero_threshold {} must be non-negative",
+            "native histogram zero_threshold {} must be finite and non-negative",
             histogram.zero_threshold
         ));
     }
     if let HistogramCount::Float(v) = histogram.count
-        && (v.is_nan() || v < 0.0)
+        && (!v.is_finite() || v < 0.0)
     {
         return Err(format!(
-            "native histogram sample_count_float {v} must be non-negative"
+            "native histogram sample_count_float {v} must be finite and non-negative"
         ));
     }
     if let HistogramCount::Float(v) = histogram.zero_count
-        && (v.is_nan() || v < 0.0)
+        && (!v.is_finite() || v < 0.0)
     {
         return Err(format!(
-            "native histogram zero_count_float {v} must be non-negative"
+            "native histogram zero_count_float {v} must be finite and non-negative"
         ));
     }
     validate_side(
@@ -2251,9 +2253,9 @@ fn validate_side(
         }
     }
     for &c in counts {
-        if c.is_nan() || c < 0.0 {
+        if !c.is_finite() || c < 0.0 {
             return Err(format!(
-                "{side} float bucket count {c} must be non-negative"
+                "{side} float bucket count {c} must be finite and non-negative"
             ));
         }
     }
@@ -2304,7 +2306,13 @@ fn reduce_resolution(histogram: &mut Histogram, target: i32) -> Result<(), Strin
                 previous = count;
             }
         } else {
-            let (merged_spans, merged) = merge_buckets(spans, counts, shift, |acc, c| Ok(acc + c))?;
+            let (merged_spans, merged) = merge_buckets(spans, counts, shift, |acc, c| {
+                let sum = acc + c;
+                if !sum.is_finite() {
+                    return Err("histogram float bucket count overflows".to_owned());
+                }
+                Ok(sum)
+            })?;
             *spans = merged_spans;
             *counts = merged;
         }
@@ -3557,5 +3565,65 @@ mod tests {
         )]);
         assert!(parse(&hist_wire, TS, options()).is_err());
         assert!(parse_batch(&hist_wire, TS, options()).is_err());
+    }
+
+    #[test]
+    fn native_histogram_rejects_non_finite_zero_threshold_and_float_counts() {
+        let invalid_cases = [
+            dto::Histogram {
+                schema: Some(0),
+                zero_threshold: Some(f64::INFINITY),
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(f64::INFINITY),
+                zero_threshold: Some(0.001),
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(1.0),
+                zero_count_float: Some(f64::INFINITY),
+                zero_threshold: Some(0.001),
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                sample_count_float: Some(1.0),
+                zero_threshold: Some(0.001),
+                positive_span: vec![dto::BucketSpan {
+                    offset: Some(0),
+                    length: Some(1),
+                }],
+                positive_count: vec![f64::INFINITY],
+                ..dto::Histogram::default()
+            },
+            // Merging two `f64::MAX` buckets when reducing schema 9 -> 8
+            // overflows to +Inf.
+            dto::Histogram {
+                schema: Some(9),
+                sample_count_float: Some(f64::MAX),
+                zero_threshold: Some(0.001),
+                positive_span: vec![dto::BucketSpan {
+                    offset: Some(1),
+                    length: Some(2),
+                }],
+                positive_count: vec![f64::MAX, f64::MAX],
+                ..dto::Histogram::default()
+            },
+        ];
+        for bad in invalid_cases {
+            let wire = body(&[family(
+                "inf_hist",
+                dto::MetricType::Histogram,
+                vec![dto::Metric {
+                    histogram: Some(bad),
+                    ..dto::Metric::default()
+                }],
+            )]);
+            assert!(parse(&wire, TS, options()).is_err());
+            assert!(parse_batch(&wire, TS, options()).is_err());
+        }
     }
 }

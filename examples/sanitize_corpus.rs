@@ -304,12 +304,8 @@ fn main() -> anyhow::Result<()> {
         .map(|p| fs::read_to_string(p).with_context(|| format!("reading {}", p.display())))
         .collect::<anyhow::Result<_>>()?;
 
-    // Pass 1: the public vocabulary — every value that occurs in an allowlisted
-    // label somewhere in the corpus. Redacting such a value where it *also*
-    // appears in an unlisted label would gain nothing (the allowlisted copy
-    // survives regardless) while splitting one distinct string into two, which
-    // inflates cardinality and skews the interning hit rate.
-    let public = public_vocabulary(&bodies);
+    // Pass 1: the public vocabulary and corpus-wide high-risk identity set.
+    let (public, mut high_risk) = public_vocabulary(&bodies);
 
     // Seeding `taken` keeps the raw -> output mapping injective across *both*
     // kept and pseudonymized values, so distinct-value counts survive exactly.
@@ -317,16 +313,17 @@ fn main() -> anyhow::Result<()> {
         taken: public.clone(),
         ..Pseudonymizer::default()
     };
-    // Identity values seen in the raw input, so the scan can prove none
-    // survived.
-    let mut high_risk = BTreeSet::new();
     let mut report = BTreeMap::<String, usize>::new();
 
-    // Pass 2: rewrite.
+    // Pass 2: rewrite every file, then verify all outputs against the complete
+    // corpus-wide `high_risk` set before writing any file to disk.
+    let mut sanitized_outputs = Vec::with_capacity(inputs.len());
     for (path, raw) in inputs.iter().zip(&bodies) {
         let clean = sanitize(raw, &public, &mut pseudonyms, &mut high_risk, &mut report);
+        sanitized_outputs.push((path, raw.len(), clean));
+    }
 
-        // The scan runs per file, on the text we are about to write.
+    for (path, raw_len, clean) in sanitized_outputs {
         leak_scan(&clean, &high_risk)
             .with_context(|| format!("leak scan failed for {}", path.display()))?;
 
@@ -338,7 +335,7 @@ fn main() -> anyhow::Result<()> {
         println!(
             "{:<24} {:>7} B -> {:>7} B",
             path.file_name().unwrap_or_default().to_string_lossy(),
-            raw.len(),
+            raw_len,
             clean.len(),
         );
     }
@@ -367,7 +364,7 @@ fn main() -> anyhow::Result<()> {
 /// can never be blessed into the vocabulary by an allowlisting mistake. If that
 /// ever happens the value still reaches the output through the allowlisted
 /// label, and [`leak_scan`] fails the run.
-fn public_vocabulary(bodies: &[String]) -> BTreeSet<String> {
+fn public_vocabulary(bodies: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut public = BTreeSet::new();
     let mut identity = BTreeSet::new();
 
@@ -400,7 +397,7 @@ fn public_vocabulary(bodies: &[String]) -> BTreeSet<String> {
     // label while the allowlisted label kept them verbatim — splitting one raw
     // value into two output values for no privacy gain. See [`is_distinctive`].
     public.retain(|v| !(identity.contains(v) && is_distinctive(v)));
-    public
+    (public, identity)
 }
 
 /// Rewrite one exposition body, replacing denied label values in place.
@@ -583,8 +580,21 @@ fn substitute(value: &str, salt: u32) -> String {
     let digest = Md5::digest(format!("{salt}\u{1}{value}").as_bytes());
     let mut state = u64::from_le_bytes(digest[..8].try_into().unwrap_or_default());
     let mut out = String::with_capacity(value.len());
+    let mut escaped = false;
 
-    for &b in value.as_bytes() {
+    for ch in value.chars() {
+        if escaped {
+            // Preserve Prometheus escape sequences (`\n`, `\\`, `\"`) verbatim
+            // so sanitized bodies always remain valid exposition text.
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
         // xorshift64: cheap, deterministic, and no cryptographic strength is
         // needed here — the digest above already destroyed the input.
         state ^= state << 13;
@@ -592,14 +602,14 @@ fn substitute(value: &str, salt: u32) -> String {
         state ^= state << 17;
         let roll = usize::try_from(state >> 32).unwrap_or(0);
 
-        out.push(char::from(match b {
-            b'a'..=b'z' => LOWER[roll % LOWER.len()],
-            b'A'..=b'Z' => UPPER[roll % UPPER.len()],
-            b'0'..=b'9' => DIGIT[roll % DIGIT.len()],
-            // Separators and any non-ASCII byte pass through: they carry the
-            // shape (and the byte length) but none of the identity.
+        out.push(match ch {
+            'a'..='z' => char::from(LOWER[roll % LOWER.len()]),
+            'A'..='Z' => char::from(UPPER[roll % UPPER.len()]),
+            '0'..='9' => char::from(DIGIT[roll % DIGIT.len()]),
+            // Separators and any non-ASCII scalar pass through untouched so
+            // UTF-8 validity and byte length are both preserved.
             other => other,
-        }));
+        });
     }
     out
 }
@@ -748,7 +758,7 @@ mod tests {
     }
 
     fn run(body: &str) -> String {
-        let public = public_vocabulary(std::slice::from_ref(&body.to_owned()));
+        let (public, _) = public_vocabulary(std::slice::from_ref(&body.to_owned()));
         let mut p = Pseudonymizer {
             taken: public.clone(),
             ..Pseudonymizer::default()
@@ -803,5 +813,33 @@ mod tests {
         // A redacted MAC stays MAC-shaped; that must not trip the scan.
         let clean = "x{mac_address=\"A1:B2:C3:D4:E5:F6\"} 1\n";
         assert!(leak_scan(clean, &BTreeSet::new()).is_ok());
+    }
+
+    #[test]
+    fn substitute_preserves_utf8_and_prometheus_escapes() {
+        // Non-ASCII UTF-8 must stay valid UTF-8 with identical byte length.
+        let raw_utf8 = "node-ü-01";
+        let out_utf8 = substitute(raw_utf8, 0);
+        assert_eq!(out_utf8.len(), raw_utf8.len());
+        assert!(out_utf8.contains('ü'), "got {out_utf8:?}");
+
+        // Escaped newlines/quotes/backslashes must survive so sanitized output
+        // remains valid Prometheus exposition text.
+        let body = "x{msg=\"line1\\nline2\\\"quoted\\\\end\"} 1\n";
+        let out = run(body);
+        assert_eq!(out.len(), body.len());
+        assert!(
+            prometheus_scrape_rs::parser::parse(&out, 0, true).is_ok(),
+            "sanitized body failed to parse: {out:?}"
+        );
+
+        // Corpus-wide high-risk values from later files must be caught in
+        // earlier files by `public_vocabulary` + `leak_scan`.
+        let files = vec![
+            "# HELP foo metrics for prod-acme-01\nfoo{code=\"200\"} 1\n".to_owned(),
+            "bar{cluster=\"prod-acme-01\"} 1\n".to_owned(),
+        ];
+        let (_public, high_risk) = public_vocabulary(&files);
+        assert!(leak_scan(&files[0], &high_risk).is_err());
     }
 }
