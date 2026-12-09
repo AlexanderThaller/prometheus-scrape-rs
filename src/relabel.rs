@@ -1562,6 +1562,9 @@ fn apply_batch_labelmap(
         _ => None,
     };
     for label in labels.iter() {
+        if label.value == 0 {
+            continue;
+        }
         let idx = label.name as usize;
         if idx >= rule.sym_out.len() {
             rule.sym_out
@@ -1803,6 +1806,9 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
         && !repl_prefix.contains('$')
     {
         for label in &set.labels {
+            if label.value.is_empty() {
+                continue;
+            }
             if let Some(rest) = label.name.strip_prefix(prefix.as_str()) {
                 let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
                 name.push_str(repl_prefix);
@@ -1816,6 +1822,9 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
         let re = &config.regex.regex;
         let mut name = String::new();
         for label in &set.labels {
+            if label.value.is_empty() {
+                continue;
+            }
             if let Some(caps) = re.captures(&label.name) {
                 name.clear();
                 caps.expand(&config.replacement, &mut name);
@@ -2926,5 +2935,51 @@ mod tests {
         .expect("valid yaml");
         let drop_results = run_batch_relabel_cases(&cases, &drop_all_cfg);
         assert!(drop_results.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn labelmap_skips_empty_source_labels_and_preserves_existing_target() {
+        for yaml in [
+            // Fast-path `$1` replacement.
+            r#"
+- action: labelmap
+  regex: "src_(.*)"
+  replacement: "$1"
+"#,
+            // General non-`$1` replacement.
+            r#"
+- action: labelmap
+  regex: "src_(.*)"
+  replacement: "mapped_$1"
+"#,
+        ] {
+            let configs: Vec<RelabelConfig> = serde_saphyr::from_str(yaml).expect("valid yaml");
+            let target_name = if yaml.contains("mapped_") {
+                "mapped_env"
+            } else {
+                "env"
+            };
+            let input = labels(&[
+                ("__name__", "m"),
+                ("src_env", ""),
+                (target_name, "prod"),
+                ("src_keep", "yes"),
+            ]);
+            let owned = process(input.clone(), &configs).expect("series kept");
+            let batch = run_batch_relabel_cases(std::slice::from_ref(&input), &configs)
+                .into_iter()
+                .next()
+                .flatten()
+                .expect("batch series kept");
+            assert_labels_eq(batch, owned.clone());
+            assert_eq!(
+                owned
+                    .iter()
+                    .find(|l| l.name == target_name)
+                    .map(|l| l.value.as_str()),
+                Some("prod"),
+                "empty source label must not delete existing {target_name}"
+            );
+        }
     }
 }

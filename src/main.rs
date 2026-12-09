@@ -261,7 +261,10 @@ async fn self_monitor_loop(
     remote_write: RemoteWriteHandle,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_owned());
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "localhost".to_owned());
     let mut labels = vec![
         Label::new("job", "prometheus-scrape-rs"),
         Label::new("instance", hostname),
@@ -327,6 +330,9 @@ async fn wait_for_stop(
                     lifecycle_open = false;
                     continue;
                 };
+                if request.respond.is_closed() {
+                    continue;
+                }
                 match request.command {
                     LifecycleCommand::Quit => {
                         info!("termination requested via /-/quit");
