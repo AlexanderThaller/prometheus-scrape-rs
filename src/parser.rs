@@ -13,7 +13,10 @@
 //!
 //! Reference: <https://prometheus.io/docs/instrumenting/exposition_formats/>
 
-use std::collections::HashSet;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 use compact_str::CompactString;
 
@@ -29,6 +32,7 @@ use crate::{
         Sample,
         TimeSeries,
     },
+    openmetrics_float,
 };
 
 /// Hard cap on the labels of a single series, `__name__` included.
@@ -181,6 +185,178 @@ fn check_openmetrics_end(
     Ok(())
 }
 
+/// The label whose values a sample line has re-spelled in canonical float
+/// form ([`openmetrics_float::normalize`]), per the last `# TYPE` line:
+/// classic histograms' `le` and summaries' `quantile`, as upstream's
+/// `normalizeFloatsInLabelValues` does.
+///
+/// Like upstream, this follows the last `# TYPE` line whatever family it
+/// named, and a `gaugehistogram` normalizes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FloatLabel {
+    #[default]
+    None,
+    Le,
+    Quantile,
+}
+
+impl FloatLabel {
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Le => Some("le"),
+            Self::Quantile => Some("quantile"),
+        }
+    }
+
+    /// `Some` for a `# TYPE <name> <type>` line, with what its type
+    /// normalizes. Other comments, and `TYPE` lines too malformed to name a
+    /// type, are `None`. As in upstream's lexer, `#` and `TYPE` must be
+    /// followed by whitespace.
+    fn from_comment(line: &[u8]) -> Option<Self> {
+        let rest = skip_required_space(line.strip_prefix(b"#")?)?;
+        let rest = skip_required_space(rest.strip_prefix(b"TYPE")?)?;
+        let rest = skip_required_space(skip_type_name(rest)?)?;
+        Some(match rest.trim_ascii_end() {
+            b"histogram" => Self::Le,
+            b"summary" => Self::Quantile,
+            _ => Self::None,
+        })
+    }
+
+    /// Owned path: re-spell this line's matching label value, remembering
+    /// each spelling seen in `cache` (a histogram's bucket bounds repeat on
+    /// every series).
+    fn normalize(
+        self,
+        labels: &mut [Label],
+        cache: &mut HashMap<CompactString, Option<CompactString>>,
+    ) {
+        let Some(name) = self.name() else {
+            return;
+        };
+        // Label names are unique within a line, so there is at most one.
+        let Some(label) = labels.iter_mut().find(|label| label.name == name) else {
+            return;
+        };
+        let canonical = if let Some(canonical) = cache.get(&label.value) {
+            canonical.clone()
+        } else {
+            let canonical = openmetrics_float::normalize(&label.value);
+            cache.insert(label.value.clone(), canonical.clone());
+            canonical
+        };
+        if let Some(value) = canonical {
+            label.value = value;
+        }
+    }
+}
+
+/// `bytes` past at least one space or tab, or `None` if it starts with
+/// neither.
+fn skip_required_space(bytes: &[u8]) -> Option<&[u8]> {
+    let skipped = bytes.iter().take_while(|&&b| is_space(b)).count();
+    (skipped > 0).then(|| &bytes[skipped..])
+}
+
+/// `bytes` past the metric name a `# TYPE` line starts with: a quoted string
+/// (text format 1.0.0) or a run up to the next space or tab.
+fn skip_type_name(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.first() == Some(&b'"') {
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => return Some(&bytes[i + 1..]),
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    let len = bytes.iter().take_while(|&&b| !is_space(b)).count();
+    (len > 0).then(|| &bytes[len..])
+}
+
+/// Batch path of [`FloatLabel`]: the current kind, the interned label name
+/// it matches, and a direct-mapped cache from a raw value's symbol to its
+/// canonical one (a histogram's bucket bounds repeat on every series).
+struct FloatLabelNormalizer {
+    kind: FloatLabel,
+    name_sym: u32,
+    cache: [(u32, u32); 64],
+}
+
+impl Default for FloatLabelNormalizer {
+    fn default() -> Self {
+        Self {
+            kind: FloatLabel::None,
+            name_sym: u32::MAX,
+            cache: [(u32::MAX, 0); 64],
+        }
+    }
+}
+
+impl FloatLabelNormalizer {
+    /// Switch to `kind`; `true` if that changed it.
+    fn set(
+        &mut self,
+        kind: FloatLabel,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+    ) -> bool {
+        if kind == self.kind {
+            return false;
+        }
+        self.kind = kind;
+        self.name_sym = kind
+            .name()
+            .map_or(u32::MAX, |name| interner.intern(&mut batch.arena, name));
+        true
+    }
+
+    /// Re-spell the matching values among `batch.labels[start..start + len]`.
+    #[inline]
+    fn apply(
+        &mut self,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+        start: usize,
+        len: usize,
+    ) {
+        if self.kind == FloatLabel::None {
+            return;
+        }
+        // Label names are unique within a line, so there is at most one.
+        let Some(i) = batch.labels[start..start + len]
+            .iter()
+            .position(|label| label.name == self.name_sym)
+        else {
+            return;
+        };
+        let sym = batch.labels[start + i].value;
+        let entry = self.cache[sym as usize % 64];
+        batch.labels[start + i].value = if entry.0 == sym {
+            entry.1
+        } else {
+            self.canonical_miss(sym, batch, interner)
+        };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn canonical_miss(
+        &mut self,
+        sym: u32,
+        batch: &mut SeriesBatch,
+        interner: &mut StringInterner,
+    ) -> u32 {
+        let canonical = openmetrics_float::normalize(batch.arena.get(sym))
+            .map_or(sym, |text| interner.intern(&mut batch.arena, &text));
+        self.cache[sym as usize % 64] = (sym, canonical);
+        canonical
+    }
+}
+
 /// Lightweight schema hint carried from the previous parsed line so
 /// consecutive series in the same metric family can match metric names via
 /// SIMD `memcmp` and skip redundant name scans, duplicate checks, and
@@ -279,6 +455,7 @@ pub fn parse_batch_with_labels(
     );
     interner.clear();
     let metric_name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);
+    let mut float_label = FloatLabelNormalizer::default();
 
     let mut unescape_buf = String::new();
     let mut prev_label_start: usize = 0;
@@ -318,10 +495,18 @@ pub fn parse_batch_with_labels(
             end -= 1;
         }
         if line_start >= end || bytes[line_start] == b'#' {
-            if format == TextFormat::OpenMetrics
-                && is_openmetrics_eof(&bytes[line_start..end], pos, len, line_no)?
-            {
+            let line = &bytes[line_start..end];
+            if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
                 seen_eof = true;
+            } else if let Some(kind) = FloatLabel::from_comment(line)
+                && float_label.set(kind, &mut batch, interner)
+            {
+                // The previous line's labels were normalized for the old
+                // kind, so they must not be copied by raw-byte match.
+                prev_label_len = 0;
+                prev_metric = &[];
+                prev_prefix = &[];
+                prev_brace = &[];
             }
             continue;
         }
@@ -350,6 +535,7 @@ pub fn parse_batch_with_labels(
             },
         };
         if let Some(parsed) = parse_line_into_batch(&mut ctx, line_start, end)? {
+            float_label.apply(&mut batch, interner, parsed.label_start, parsed.label_len);
             prev_label_start = parsed.label_start;
             prev_label_len = parsed.label_len;
             prev_metric = parsed.metric_bytes;
@@ -1163,6 +1349,8 @@ pub(crate) fn parse_with_options(
     let mut line_no: usize = 0;
     let mut pos: usize = 0;
     let len = bytes.len();
+    let mut float_label = FloatLabel::None;
+    let mut float_label_cache = HashMap::new();
     let mut prev = PrevLine {
         metric_name: &[],
         unescaped_mask: 0,
@@ -1187,11 +1375,13 @@ pub(crate) fn parse_with_options(
             end -= 1;
         }
 
-        if format == TextFormat::OpenMetrics
-            && bytes.get(line_start) == Some(&b'#')
-            && is_openmetrics_eof(&bytes[line_start..end], pos, len, line_no)?
-        {
-            seen_eof = true;
+        if bytes.get(line_start) == Some(&b'#') {
+            let line = &bytes[line_start..end];
+            if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
+                seen_eof = true;
+            } else if let Some(kind) = FloatLabel::from_comment(line) {
+                float_label = kind;
+            }
             continue;
         }
 
@@ -1207,6 +1397,8 @@ pub(crate) fn parse_with_options(
             &prev,
             prev_labels,
         )? {
+            let mut series = series;
+            float_label.normalize(&mut series.labels, &mut float_label_cache);
             prev = next_prev;
             out.push(series);
         }
@@ -2912,10 +3104,6 @@ metric{a="back\\slash",b="quote\"here",c="other",empty=""} 2.5
             .unwrap_or_else(|| panic!("no series {name} {labels:?}"))
     }
 
-    /// Upstream's `TestOpenMetricsParse` body
-    /// (`model/textparse/openmetricsparse_test.go`). Upstream also normalizes
-    /// `le`/`quantile` values (`quantile="1.0"` becomes "1"), which this
-    /// parser does for neither format.
     /// The body of upstream's `TestOpenMetricsParse`, but for the lines
     /// [`upstream_openmetrics_body`] appends.
     const UPSTREAM_OPENMETRICS_BODY: &str = r#"# HELP go_gc_duration_seconds A summary of the GC invocation durations.
@@ -3058,6 +3246,83 @@ nansum{quantile="0.99"} NaN"#;
             Some("abc\0")
         );
         assert!((find(&series, "esc_ex_total", &[]).sample.value - 3.0).abs() < f64::EPSILON);
+        // `le`/`quantile` values are normalized, as upstream expects.
+        find(&series, "go_gc_duration_seconds", &[("quantile", "0.0")]);
+    }
+
+    /// Upstream's `normalizeFloatsInLabelValues`: after a `# TYPE` line of
+    /// `histogram`, `le` values are re-spelled in canonical float form, after
+    /// `summary`, `quantile` values; the last such line counts, whatever
+    /// family it names.
+    #[test]
+    fn le_and_quantile_values_follow_the_last_type_line() {
+        let body = r#"h_bucket{le="1"} 1
+# TYPE h histogram
+h_bucket{le="1"} 1
+h_bucket{le="2.50"} 1
+h_bucket{le="+inf"} 1
+h_bucket{le="x",quantile="1"} 1
+# HELP h summary
+other_bucket{le="1e3"} 1
+# TYPE s summary
+s{quantile="0",le="1"} 1
+#	TYPE "q.s" summary
+{"q.s",quantile="1e-5"} 1
+other{quantile="1"} 1
+# TYPE gh gaugehistogram
+gh_bucket{le="1"} 1
+# TYPE g gauge
+g{le="1",quantile="1"} 1
+# TYPE h histogram
+#TYPE x gauge
+# TYPEx gauge
+# TYPE x
+y{le="1"} 1
+"#;
+        let want: Vec<Vec<(&str, &str)>> = vec![
+            vec![("__name__", "h_bucket"), ("le", "1")],
+            vec![("__name__", "h_bucket"), ("le", "1.0")],
+            vec![("__name__", "h_bucket"), ("le", "2.5")],
+            vec![("__name__", "h_bucket"), ("le", "+Inf")],
+            vec![("__name__", "h_bucket"), ("le", "x"), ("quantile", "1")],
+            vec![("__name__", "other_bucket"), ("le", "1000.0")],
+            vec![("__name__", "s"), ("quantile", "0.0"), ("le", "1")],
+            vec![("__name__", "q.s"), ("quantile", "1e-05")],
+            vec![("__name__", "other"), ("quantile", "1.0")],
+            vec![("__name__", "gh_bucket"), ("le", "1")],
+            vec![("__name__", "g"), ("le", "1"), ("quantile", "1")],
+            vec![("__name__", "y"), ("le", "1.0")],
+        ];
+        let (series, _) = parse_both(body);
+        assert_eq!(series.iter().map(label_pairs).collect::<Vec<_>>(), want);
+        let series = parse_both_openmetrics(&format!("{body}# EOF\n")).expect("parses");
+        assert_eq!(series.iter().map(label_pairs).collect::<Vec<_>>(), want);
+    }
+
+    /// The batch parser copies the previous line's labels when their raw
+    /// bytes match. Across a `# TYPE` line that changes what is normalized,
+    /// the copy would carry the old spelling.
+    #[test]
+    fn type_change_does_not_copy_normalized_labels() {
+        // Line 2 copies `le` through the label prefix, line 4 through the
+        // whole label set (`_sum` to `_count`).
+        let body = r#"# TYPE m histogram
+m{le="1",b="c"} 1
+# TYPE m gauge
+m{le="1",b="d"} 1
+# TYPE m histogram
+m_sum{le="1"} 1
+# TYPE m gauge
+m_count{le="1"} 1
+# TYPE m histogram
+m_count{le="1"} 1
+"#;
+        let (series, _) = parse_both(body);
+        let le: Vec<_> = series.iter().map(|s| label(s, "le")).collect();
+        assert_eq!(
+            le,
+            [Some("1.0"), Some("1"), Some("1.0"), Some("1"), Some("1.0")]
+        );
     }
 
     #[test]
@@ -3121,9 +3386,8 @@ nansum{quantile="0.99"} NaN"#;
     #[test]
     fn quoted_utf8_names_upstream_example() {
         // Upstream's TestUTF8PromParse body
-        // (model/textparse/promparse_test.go). Upstream additionally normalizes
-        // `quantile="0"` to "0.0"; that is a separate feature this parser does
-        // not have.
+        // (model/textparse/promparse_test.go), with its `quantile="0"`
+        // normalized to "0.0".
         let body = r#"# HELP "go.gc_duration_seconds" A summary of the GC invocation durations.
 # 	TYPE "go.gc_duration_seconds" summary
 {"go.gc_duration_seconds",quantile="0"} 4.9351e-05
@@ -3141,7 +3405,7 @@ nansum{quantile="0.99"} NaN"#;
         assert!(quoted);
         let name = "go.gc_duration_seconds";
         let want: Vec<Vec<(&str, &str)>> = vec![
-            vec![("__name__", name), ("quantile", "0")],
+            vec![("__name__", name), ("quantile", "0.0")],
             vec![("__name__", name), ("quantile", "0.25")],
             vec![("__name__", name), ("quantile", "0.5"), ("a", "b")],
             vec![("__name__", name), ("quantile", "0.8"), ("a", "b")],

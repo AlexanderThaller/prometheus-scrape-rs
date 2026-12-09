@@ -221,7 +221,7 @@ fn arb_text_line() -> impl Strategy<Value = String> {
         "a:b:c_0",
         "m",
     ]);
-    let key = prop::sample::select(&["job", "env", "code", "path", "le", "pod", "k_1"]);
+    let key = prop::sample::select(&["job", "env", "code", "path", "le", "quantile", "pod", "k_1"]);
     let val = prop::sample::select(&[
         "200",
         "500",
@@ -231,7 +231,19 @@ fn arb_text_line() -> impl Strategy<Value = String> {
         "héllo-日本語",
         "+Inf",
         "0.005",
+        "1",
+        "1.0",
+        "1e3",
+        "nan",
     ]);
+    // A `# TYPE` line before the sample switches which label values are
+    // normalized, which the batch parser's label copying must respect.
+    let type_line = prop::option::of(prop::sample::select(&[
+        "histogram",
+        "summary",
+        "gauge",
+        "gaugehistogram",
+    ]));
     let num = prop::sample::select(&[
         "0",
         "-0",
@@ -255,9 +267,14 @@ fn arb_text_line() -> impl Strategy<Value = String> {
         prop::option::of(1_700_000_000_000i64..1_700_000_010_000i64),
         prop::bool::ANY,
         prop::bool::ANY,
+        type_line,
     )
-        .prop_map(|(m, pairs, trailing_comma, n, ts, exemplar, crlf)| {
-            let mut line = String::from(m);
+        .prop_map(|(m, pairs, trailing_comma, n, ts, exemplar, crlf, kind)| {
+            let mut line = String::new();
+            if let Some(kind) = kind {
+                let _ = writeln!(line, "# TYPE {m} {kind}");
+            }
+            line.push_str(m);
             let mut seen: Vec<&str> = Vec::new();
             let mut deduped: Vec<(&str, &str)> = Vec::new();
             for (k, v) in pairs {

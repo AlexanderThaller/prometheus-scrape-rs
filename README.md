@@ -118,6 +118,14 @@ client libraries do, now answer in it instead of Prometheus text; put the
 Prometheus text formats first in `scrape_protocols` to keep the previous
 behaviour, `_created` series included.
 
+In both text formats, classic histogram `le` and summary `quantile` values
+are rewritten in Prometheus' canonical float form, as Prometheus 3 does:
+`le="1"` becomes `le="1.0"`, `quantile="1e-5"` becomes `quantile="1e-05"`.
+A series then has the same labels whichever format it was scraped in (the
+protobuf parser always formatted them this way). Like Prometheus, the parser
+goes by the last `# TYPE` line: `le` after `histogram`, `quantile` after
+`summary`.
+
 ### UTF-8 metric and label names
 
 As in Prometheus 3, `metric_name_validation_scheme` defaults to `utf8`: any
@@ -185,7 +193,7 @@ ships for Prometheus itself.
 - **Parser** (`src/parser.rs`): single-pass, byte-level, regex-free parser
   for the text exposition formats 0.0.4 and 1.0.0 (quoted UTF-8 names)
   and OpenMetrics 1.0 (timestamps in seconds, `# EOF` required); exemplars
-  are skipped in all of them.
+  are skipped in all of them, and `le`/`quantile` values normalized.
 - **Protobuf parser** (`src/protobuf.rs`): decodes delimited
   `MetricFamily` messages with `prost` and converts them like Prometheus'
   protobuf parser (summaries and classic histograms expanded, native
