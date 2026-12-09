@@ -296,13 +296,15 @@ async fn drain_shutdown_pending(
         return true;
     }
     while let Ok(request) = lifecycle_rx.try_recv() {
-        if request.respond.is_closed() {
-            continue;
-        }
         if matches!(request.command, LifecycleCommand::Quit) {
+            // Honor termination even if the HTTP caller timed out waiting while
+            // the previous pipeline drained.
             info!("termination requested via /-/quit during reload drain");
             let _ = request.respond.send(Ok(()));
             return true;
+        }
+        if request.respond.is_closed() {
+            continue;
         }
         let _ = request
             .respond

@@ -248,7 +248,7 @@ impl StringInterner {
                 self.clear();
                 self.arena_id = arena.id;
             } else {
-                self.grow(arena);
+                self.reindex(arena, false);
             }
         }
     }
@@ -333,15 +333,31 @@ impl StringInterner {
 
     #[cold]
     fn grow(&mut self, arena: &StringArena) {
+        self.reindex(arena, true);
+    }
+
+    #[cold]
+    fn reindex(&mut self, arena: &StringArena, grow_cap: bool) {
         let min_for_arena = arena.len().saturating_mul(2).next_power_of_two();
-        let new_cap = (self.slots.len() * 2)
-            .max(min_for_arena)
-            .max(Self::INITIAL_CAPACITY);
-        self.slots = vec![InternSlot::default(); new_cap];
-        self.generation = 1;
+        let target_cap = if grow_cap {
+            (self.slots.len() * 2)
+                .max(min_for_arena)
+                .max(Self::INITIAL_CAPACITY)
+        } else {
+            min_for_arena.max(Self::INITIAL_CAPACITY)
+        };
+        if !grow_cap && self.slots.len() >= target_cap {
+            // Current table already fits `arena`; reset via O(1) generation
+            // bump without reallocating or doubling capacity.
+            self.clear();
+        } else {
+            self.slots = vec![InternSlot::default(); target_cap];
+            self.generation = 1;
+        }
+        let generation = self.generation;
         self.len = arena.len().saturating_sub(1);
         self.arena_id = arena.id;
-        let mask = new_cap - 1;
+        let mask = self.slots.len() - 1;
         for sym_idx in 1..arena.len() {
             let sym = u32::try_from(sym_idx).unwrap_or(0);
             let hash = crate::hash::hash_bytes(arena.get_bytes(sym));
@@ -351,11 +367,11 @@ impl StringInterner {
                 reason = "masked to power-of-two table size"
             )]
             let mut idx = (hash as usize) & mask;
-            while self.slots[idx].generation == 1 {
+            while self.slots[idx].generation == generation {
                 idx = (idx + 1) & mask;
             }
             self.slots[idx] = InternSlot {
-                generation: 1,
+                generation,
                 tag,
                 sym,
             };
@@ -2446,5 +2462,22 @@ mod tests {
         b2.clear();
         b2.append_batch(&src_large, &mut interner, &mut remap);
         assert_eq!(b2.arena.len(), src_large.arena.len());
+
+        // Repeatedly syncing across distinct small arenas must reuse the
+        // existing table capacity instead of doubling on every swap.
+        let cap_before = interner.slots.len();
+        for _ in 0..8 {
+            let mut b = SeriesBatch::from_timeseries(&[TimeSeries {
+                labels: vec![Label::new("__name__", "m1")],
+                sample: Sample {
+                    value: 1.0,
+                    timestamp: 1_000,
+                },
+                identity_hash: 0,
+                histogram: None,
+            }]);
+            b.append_batch(&src_large, &mut interner, &mut remap);
+        }
+        assert_eq!(interner.slots.len(), cap_before);
     }
 }

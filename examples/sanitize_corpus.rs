@@ -323,10 +323,15 @@ fn main() -> anyhow::Result<()> {
         sanitized_outputs.push((path, raw.len(), clean));
     }
 
-    for (path, raw_len, clean) in sanitized_outputs {
-        leak_scan(&clean, &high_risk)
+    // Preflight: validate every output against the complete corpus-wide
+    // `high_risk` set before touching the filesystem, so a failure on a later
+    // file leaves existing outputs untouched.
+    for (path, _, clean) in &sanitized_outputs {
+        leak_scan(clean, &high_risk)
             .with_context(|| format!("leak scan failed for {}", path.display()))?;
+    }
 
+    for (path, raw_len, clean) in sanitized_outputs {
         let dest = args
             .output
             .join(path.file_name().context("corpus entry has no file name")?);
@@ -576,6 +581,21 @@ fn substitute(value: &str, salt: u32) -> String {
     const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
     const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGIT: &[u8] = b"0123456789";
+    // Same-UTF-8-byte-width pseudonym alphabets for non-ASCII alphanumeric
+    // scalars so non-ASCII identifiers are redacted without changing byte
+    // length or corrupting UTF-8.
+    const UTF8_2: &[char] = &[
+        'à', 'á', 'â', 'ã', 'ä', 'å', 'ç', 'è', 'é', 'ê', 'ë', 'ì', 'í', 'î', 'ï', 'ñ', 'ò', 'ó',
+        'ô', 'õ', 'ö', 'ù', 'ú', 'û', 'ü', 'ý',
+    ];
+    const UTF8_3: &[char] = &[
+        'ḁ', 'ḃ', 'ḉ', 'ḍ', 'ḕ', 'ḟ', 'ḡ', 'ḣ', 'ḭ', 'ḱ', 'ḷ', 'ṁ', 'ṅ', 'ṍ', 'ṗ', 'ṙ', 'ṡ', 'ṭ',
+        'ṳ', 'ṽ', 'ẁ', 'ẋ', 'ẏ', 'ẑ', 'ạ', 'ẹ',
+    ];
+    const UTF8_4: &[char] = &[
+        '𝐚', '𝐛', '𝐜', '𝐝', '𝐞', '𝐟', '𝐠', '𝐡', '𝐢', '𝐣', '𝐤', '𝐥', '𝐦', '𝐧', '𝐨', '𝐩', '𝐪', '𝐫',
+        '𝐬', '𝐭', '𝐮', '𝐯', '𝐰', '𝐱', '𝐲', '𝐳',
+    ];
 
     let digest = Md5::digest(format!("{salt}\u{1}{value}").as_bytes());
     let mut state = u64::from_le_bytes(digest[..8].try_into().unwrap_or_default());
@@ -606,8 +626,14 @@ fn substitute(value: &str, salt: u32) -> String {
             'a'..='z' => char::from(LOWER[roll % LOWER.len()]),
             'A'..='Z' => char::from(UPPER[roll % UPPER.len()]),
             '0'..='9' => char::from(DIGIT[roll % DIGIT.len()]),
-            // Separators and any non-ASCII scalar pass through untouched so
-            // UTF-8 validity and byte length are both preserved.
+            c if !c.is_ascii() && c.is_alphanumeric() => match c.len_utf8() {
+                2 => UTF8_2[roll % UTF8_2.len()],
+                3 => UTF8_3[roll % UTF8_3.len()],
+                4 => UTF8_4[roll % UTF8_4.len()],
+                _ => c,
+            },
+            // Separators and punctuation pass through untouched so shape and
+            // byte length are both preserved.
             other => other,
         });
     }
@@ -817,11 +843,16 @@ mod tests {
 
     #[test]
     fn substitute_preserves_utf8_and_prometheus_escapes() {
-        // Non-ASCII UTF-8 must stay valid UTF-8 with identical byte length.
-        let raw_utf8 = "node-ü-01";
+        // Non-ASCII identifier scalars must be pseudonymized while preserving
+        // valid UTF-8 and exact byte length (2-, 3-, and 4-byte scalars).
+        let raw_utf8 = "münchen-東京-𝐚bc-01";
         let out_utf8 = substitute(raw_utf8, 0);
         assert_eq!(out_utf8.len(), raw_utf8.len());
-        assert!(out_utf8.contains('ü'), "got {out_utf8:?}");
+        assert_ne!(out_utf8, raw_utf8);
+        assert!(!out_utf8.contains("東京"), "got {out_utf8:?}");
+        // Non-ASCII-only inputs must also vary with salt so `Pseudonymizer`
+        // can always resolve collisions.
+        assert_ne!(substitute("東京", 0), "東京");
 
         // Escaped newlines/quotes/backslashes must survive so sanitized output
         // remains valid Prometheus exposition text.
