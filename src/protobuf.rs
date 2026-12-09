@@ -14,7 +14,6 @@
 
 use std::{
     collections::HashSet,
-    fmt::Write as _,
     hash::Hasher as _,
 };
 
@@ -38,6 +37,7 @@ use crate::{
         Sample,
         TimeSeries,
     },
+    openmetrics_float,
     parser::MAX_LABELS_PER_SERIES,
 };
 
@@ -247,8 +247,9 @@ pub fn parse_batch(
 }
 
 /// Direct-mapped cache from `f64::to_bits()` to interned symbol ID in
-/// `batch.arena`, eliminating repeated [`format_float`] and [`StringInterner`]
-/// calls across classic histogram `le` bounds and summary `quantile` labels.
+/// `batch.arena`, eliminating repeated [`openmetrics_float::format`] and
+/// [`StringInterner`] calls across classic histogram `le` bounds and summary
+/// `quantile` labels.
 struct FloatSymCache {
     entries: [(u64, u32); 64],
     nan_sym: u32,
@@ -283,7 +284,7 @@ impl FloatSymCache {
         if entry.1 != u32::MAX && entry.0 == bits {
             return entry.1;
         }
-        let formatted = format_float(value);
+        let formatted = openmetrics_float::format(value);
         let sym = interner.intern(&mut batch.arena, &formatted);
         *entry = (bits, sym);
         sym
@@ -2007,7 +2008,7 @@ impl SeriesBuilder<'_> {
         )?);
         out.push(self.float("_sum", None, summary.sample_sum.unwrap_or_default())?);
         for quantile in &summary.quantile {
-            let label = format_float(quantile.quantile.unwrap_or_default());
+            let label = openmetrics_float::format(quantile.quantile.unwrap_or_default());
             out.push(self.float(
                 "",
                 Some(("quantile", &label)),
@@ -2035,7 +2036,7 @@ impl SeriesBuilder<'_> {
                 Some(count) if count > 0.0 => count,
                 _ => to_f64(bucket.cumulative_count.unwrap_or_default()),
             };
-            let le = format_float(bucket.upper_bound.unwrap_or_default());
+            let le = openmetrics_float::format(bucket.upper_bound.unwrap_or_default());
             out.push(self.float("_bucket", Some(("le", &le)), value)?);
         }
         let explicit_inf = histogram
@@ -2361,63 +2362,6 @@ where
         }
     }
     Ok((out_spans, out_counts))
-}
-
-/// Prometheus' `formatOpenMetricsFloat`, used for `le` and `quantile`
-/// values: Go's shortest `%g` (exponent form below 1e-4 and from 1e6 on,
-/// with a sign and at least two exponent digits), plus `.0` on integers.
-///
-/// Formats into inline `CompactString` buffers (every `f64` representation
-/// fits in ≤24 bytes), avoiding heap allocations per bucket/quantile.
-fn format_float(value: f64) -> CompactString {
-    if value.is_nan() {
-        return CompactString::const_new("NaN");
-    }
-    if value.is_infinite() {
-        return if value > 0.0 {
-            CompactString::const_new("+Inf")
-        } else {
-            CompactString::const_new("-Inf")
-        };
-    }
-    if value == 0.0 {
-        return if value.is_sign_positive() {
-            CompactString::const_new("0.0")
-        } else {
-            CompactString::const_new("-0.0")
-        };
-    }
-    // Fast path: values strictly inside `[1.001e-4, 999_999.0)` are guaranteed
-    // to have decimal exponent in `-4..6`, so format once via `Display` instead
-    // of formatting `{value:e}` first just to inspect the exponent.
-    let abs = value.abs();
-    if (1.001e-4..999_999.0).contains(&abs) {
-        let mut text = CompactString::default();
-        let _ = write!(text, "{value}");
-        if !text.contains('.') {
-            text.push_str(".0");
-        }
-        return text;
-    }
-    let mut scientific = CompactString::default();
-    let _ = write!(scientific, "{value:e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .unwrap_or((scientific.as_str(), "0"));
-    let exponent: i32 = exponent.parse().unwrap_or_default();
-    let mut text = CompactString::default();
-    if (-4..6).contains(&exponent) {
-        // Rust's `Display` is the shortest round-trip form, never in
-        // exponent notation — Go's `%f` branch of `%g`.
-        let _ = write!(text, "{value}");
-    } else {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        let _ = write!(text, "{mantissa}e{sign}{:02}", exponent.unsigned_abs());
-    }
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
-    text
 }
 
 #[expect(
@@ -3161,32 +3105,6 @@ mod tests {
         assert_eq!(first[0].identity_hash, second[0].identity_hash);
         assert_ne!(first[0].identity_hash, 0);
         Ok(())
-    }
-
-    /// Matches Go's `strconv.FormatFloat(v, 'g', -1, 64)` plus the `.0`
-    /// Prometheus appends.
-    #[test]
-    fn format_float_matches_prometheus() {
-        for (value, expected) in [
-            (0.0, "0.0"),
-            (-0.0, "-0.0"),
-            (1.0, "1.0"),
-            (0.25, "0.25"),
-            (0.005, "0.005"),
-            (0.0001, "0.0001"),
-            (0.000_01, "1e-05"),
-            (100_000.0, "100000.0"),
-            (1e6, "1e+06"),
-            (1_234_567.0, "1.234567e+06"),
-            (2.5e-300, "2.5e-300"),
-            (1e21, "1e+21"),
-            (-7.5, "-7.5"),
-            (f64::INFINITY, "+Inf"),
-            (f64::NEG_INFINITY, "-Inf"),
-            (f64::NAN, "NaN"),
-        ] {
-            assert_eq!(format_float(value), expected, "{value}");
-        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod batch;
 pub mod config;
 mod hash;
 pub mod model;
+mod openmetrics_float;
 pub mod parser;
 #[doc(hidden)]
 pub mod pgo;
