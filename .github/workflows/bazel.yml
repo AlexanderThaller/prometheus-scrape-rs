@@ -51,6 +51,15 @@ jobs:
           disk-cache: ${{ github.workflow }}
           cache-save: ${{ github.event_name != 'pull_request' }}
 
+      # Remote cache and build event upload to bazelbuilds.thaller.ws: stores
+      # the token for the credential helper and opts in via user.bazelrc;
+      # skipped with a notice when the secret is unavailable (fork pull
+      # requests). See tools/ci_bazelbuilds.sh.
+      - name: Configure bazelbuilds
+        env:
+          BAZELBUILDS_AUTH: ${{ secrets.BAZELBUILDS_AUTH }}
+        run: tools/ci_bazelbuilds.sh
+
       # One invocation covers build, test, clippy and rustfmt: the latter two
       # are ordinary targets in BUILD.bazel rather than aspects behind a
       # --config, so nothing here discards another step's analysis cache.
@@ -96,6 +105,15 @@ jobs:
           external-cache: true
           disk-cache: ${{ github.workflow }}-image
           cache-save: ${{ github.event_name != 'pull_request' }}
+
+      # Remote cache and build event upload to bazelbuilds.thaller.ws: stores
+      # the token for the credential helper and opts in via user.bazelrc;
+      # skipped with a notice when the secret is unavailable (fork pull
+      # requests). See tools/ci_bazelbuilds.sh.
+      - name: Configure bazelbuilds
+        env:
+          BAZELBUILDS_AUTH: ${{ secrets.BAZELBUILDS_AUTH }}
+        run: tools/ci_bazelbuilds.sh
 
       # PGO step 1 (instrumented build + training) and step 2 (optimized build
       # + image). Pull requests stop here; the image is built but not pushed.
