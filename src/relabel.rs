@@ -28,6 +28,7 @@ use crate::{
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RelabelConfig {
+    #[serde(deserialize_with = "crate::config::null_as_default")]
     pub source_labels: Vec<String>,
     pub separator: String,
     pub target_label: String,
@@ -57,8 +58,7 @@ impl Default for RelabelConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Replace,
     Keep,
@@ -71,6 +71,61 @@ pub enum Action {
     LabelKeep,
     Lowercase,
     Uppercase,
+}
+
+impl<'de> Deserialize<'de> for Action {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const VARIANTS: &[&str] = &[
+            "replace",
+            "keep",
+            "drop",
+            "keepequal",
+            "dropequal",
+            "hashmod",
+            "labelmap",
+            "labeldrop",
+            "labelkeep",
+            "lowercase",
+            "uppercase",
+        ];
+
+        struct ActionVisitor;
+
+        impl serde::de::Visitor<'_> for ActionVisitor {
+            type Value = Action;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Prometheus relabel action")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Err(E::unknown_variant("null", VARIANTS))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                // Prometheus lowercases action names during YAML unmarshaling.
+                match value.to_lowercase().as_str() {
+                    "replace" => Ok(Action::Replace),
+                    "keep" => Ok(Action::Keep),
+                    "drop" => Ok(Action::Drop),
+                    "keepequal" => Ok(Action::KeepEqual),
+                    "dropequal" => Ok(Action::DropEqual),
+                    "hashmod" => Ok(Action::HashMod),
+                    "labelmap" => Ok(Action::LabelMap),
+                    "labeldrop" => Ok(Action::LabelDrop),
+                    "labelkeep" => Ok(Action::LabelKeep),
+                    "lowercase" => Ok(Action::Lowercase),
+                    "uppercase" => Ok(Action::Uppercase),
+                    _ => Err(E::unknown_variant(value, VARIANTS)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ActionVisitor)
+    }
 }
 
 /// A regex that is fully anchored and compiled in dot-matches-newline mode
@@ -376,7 +431,7 @@ pub struct Scratch {
     val: CompactString,
     target: String,
     replacement: String,
-    labelmap_updates: Vec<(u32, u32)>,
+    labelmap_updates: Vec<(u32, u32, u32)>,
 }
 
 const SYM_DYNAMIC: u32 = 0;
@@ -1602,10 +1657,19 @@ fn apply_batch_labelmap(
             cached
         };
         if mapped != SYM_CACHE_NOMATCH {
-            scratch.labelmap_updates.push((mapped, label.value));
+            scratch
+                .labelmap_updates
+                .push((label.name, mapped, label.value));
         }
     }
-    for &(name_sym, val_sym) in &scratch.labelmap_updates {
+    if scratch.labelmap_updates.len() > 1 {
+        // Match Prometheus's `labels.Builder.Range`, which iterates source
+        // labels in lexicographical order so collisions are deterministic.
+        scratch
+            .labelmap_updates
+            .sort_by(|a, b| arena.get(a.0).cmp(arena.get(b.0)));
+    }
+    for &(_src_sym, name_sym, val_sym) in &scratch.labelmap_updates {
         if val_sym == 0 {
             if let Some(pos) = labels.iter().position(|label| label.name == name_sym) {
                 labels.remove(pos);
@@ -1797,7 +1861,7 @@ fn apply(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scratch) -> b
 
 fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
     // Collect first: we mutate `set` while iterating over matches.
-    let mut updates: Vec<(CompactString, CompactString)> = Vec::new();
+    let mut updates: Vec<(usize, CompactString, CompactString)> = Vec::new();
     if let PatternKind::PrefixCapture(prefix) = &config.regex.kind
         && let Some(repl_prefix) = config
             .replacement
@@ -1805,7 +1869,7 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
             .or_else(|| config.replacement.strip_suffix("${1}"))
         && !repl_prefix.contains('$')
     {
-        for label in &set.labels {
+        for (idx, label) in set.labels.iter().enumerate() {
             if label.value.is_empty() {
                 continue;
             }
@@ -1814,14 +1878,14 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
                 name.push_str(repl_prefix);
                 name.push_str(rest);
                 if config.name_validation.is_valid_label_name(&name) {
-                    updates.push((name, label.value.clone()));
+                    updates.push((idx, name, label.value.clone()));
                 }
             }
         }
     } else {
         let re = &config.regex.regex;
         let mut name = String::new();
-        for label in &set.labels {
+        for (idx, label) in set.labels.iter().enumerate() {
             if label.value.is_empty() {
                 continue;
             }
@@ -1829,12 +1893,17 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
                 name.clear();
                 caps.expand(&config.replacement, &mut name);
                 if config.name_validation.is_valid_label_name(&name) {
-                    updates.push((CompactString::from(name.as_str()), label.value.clone()));
+                    updates.push((idx, CompactString::from(name.as_str()), label.value.clone()));
                 }
             }
         }
     }
-    for (name, value) in updates {
+    if updates.len() > 1 {
+        // Match Prometheus's `labels.Builder.Range`, which iterates source
+        // labels in lexicographical order so collisions are deterministic.
+        updates.sort_by(|a, b| set.labels[a.0].name.cmp(&set.labels[b.0].name));
+    }
+    for (_src_idx, name, value) in updates {
         set.set(&name, value);
     }
 }
@@ -2979,6 +3048,43 @@ mod tests {
                     .map(|l| l.value.as_str()),
                 Some("prod"),
                 "empty source label must not delete existing {target_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn action_deserialization_is_case_insensitive_and_labelmap_order_is_lexicographical() {
+        let yaml = r#"
+- action: Drop
+  source_labels: [__name__]
+  regex: "drop_me"
+- action: LABELMAP
+  regex: "(?:a|b)_(.*)"
+  replacement: "$1"
+"#;
+        let configs: Vec<RelabelConfig> = serde_saphyr::from_str(yaml).expect("valid yaml");
+        assert_eq!(configs[0].action, Action::Drop);
+        assert_eq!(configs[1].action, Action::LabelMap);
+
+        // `b_env` is lexicographically greater than `a_env`, so `from_b` must
+        // win regardless of label order in the input.
+        for input in [
+            labels(&[("__name__", "m"), ("b_env", "from_b"), ("a_env", "from_a")]),
+            labels(&[("__name__", "m"), ("a_env", "from_a"), ("b_env", "from_b")]),
+        ] {
+            let owned = process(input.clone(), &configs).expect("kept");
+            let batch = run_batch_relabel_cases(std::slice::from_ref(&input), &configs)
+                .into_iter()
+                .next()
+                .flatten()
+                .expect("batch kept");
+            assert_labels_eq(batch, owned.clone());
+            assert_eq!(
+                owned
+                    .iter()
+                    .find(|l| l.name == "env")
+                    .map(|l| l.value.as_str()),
+                Some("from_b")
             );
         }
     }

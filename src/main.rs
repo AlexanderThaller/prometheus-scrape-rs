@@ -162,6 +162,7 @@ fn load_config(path: &std::path::Path) -> anyhow::Result<Arc<config::Config>> {
     // accepting a reload (or returning 200 OK on /-/reload).
     remote_write::validate_endpoints(&config.remote_write)
         .context("validating remote-write endpoints")?;
+    scrape::validate_jobs(&config).context("validating scrape jobs")?;
     info!(
         config = %path.display(),
         jobs = config.scrape_configs.len(),
@@ -245,7 +246,30 @@ async fn run(args: &Args) -> anyhow::Result<()> {
                 state.wait_idle(std::time::Duration::from_secs(1)).await;
                 break;
             }
-            StopReason::Reload => info!("restarting scrape pipeline with reloaded configuration"),
+            StopReason::Reload => {
+                // If SIGINT/SIGTERM arrived while draining the old pipeline,
+                // exit now instead of spawning a new pipeline only to tear it
+                // right back down.
+                let shutdown_pending = tokio::select! {
+                    biased;
+                    _ = sigint.recv() => {
+                        info!("SIGINT received during reload drain; shutting down");
+                        true
+                    }
+                    _ = sigterm.recv() => {
+                        info!("SIGTERM received during reload drain; shutting down");
+                        true
+                    }
+                    () = std::future::ready(()) => false,
+                };
+                if shutdown_pending {
+                    state.ready.store(false, Ordering::Relaxed);
+                    web_task.abort();
+                    state.wait_idle(std::time::Duration::from_secs(1)).await;
+                    break;
+                }
+                info!("restarting scrape pipeline with reloaded configuration");
+            }
         }
     }
     info!("shutdown complete");

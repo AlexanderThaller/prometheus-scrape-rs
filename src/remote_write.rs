@@ -764,8 +764,12 @@ impl HttpSender {
                 }) => {
                     retrying_guard.mark_retrying();
                     crate::telemetry::METRICS.remote_write_retries_total.inc();
+                    // Honor server-supplied `Retry-After` beyond `max_backoff`
+                    // (default 5s) up to a 5-minute ceiling so rate-limiting
+                    // receivers are not hammered.
+                    let retry_after_cap = self.max_backoff.max(Duration::from_mins(5));
                     let delay =
-                        retry_after.map_or(backoff, |ra| ra.max(backoff).min(self.max_backoff));
+                        retry_after.map_or(backoff, |ra| ra.max(backoff).min(retry_after_cap));
                     warn!(
                         endpoint = self.name,
                         attempt,
@@ -827,8 +831,7 @@ impl HttpSender {
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
+            .and_then(|s| parse_retry_after(s, std::time::SystemTime::now()));
         let detail = response.text().await.unwrap_or_default();
         let message = format!("HTTP {status}: {}", detail.trim());
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -840,6 +843,70 @@ impl HttpSender {
             Err(SendError::Unrecoverable(message))
         }
     }
+}
+
+/// Parse an RFC 9110 §10.2.3 `Retry-After` header: either delta-seconds
+/// (`"120"`) or an IMF-fixdate (`"Wed, 21 Oct 2026 07:28:00 GMT"`).
+fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let trimmed = value.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target_unix_secs = parse_imf_fixdate(trimmed)?;
+    let now_secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map_or(0, |d| d.as_secs());
+    Some(Duration::from_secs(
+        target_unix_secs.saturating_sub(now_secs),
+    ))
+}
+
+/// Parse an RFC 9110 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`) into
+/// seconds since the Unix epoch.
+fn parse_imf_fixdate(text: &str) -> Option<u64> {
+    // Format: "Day, DD Mon YYYY HH:MM:SS GMT"
+    let rest = text.split_once(", ")?.1;
+    let mut parts = rest.split_ascii_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let minute: u64 = hms.next()?.parse().ok()?;
+    let second: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Howard Hinnant's `days_from_civil` algorithm (UTC proleptic Gregorian).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = u64::try_from(y.rem_euclid(400)).ok()?;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
+    let secs = u64::try_from(days).ok()?.checked_mul(86_400)?;
+    secs.checked_add(hour * 3600 + minute * 60 + second)
 }
 
 struct EncodedPayload {
@@ -931,7 +998,7 @@ fn filter_taken_segments<'a>(
             let entry = &batch.series[idx];
             let labels = batch.entry_labels(entry);
             if relabeler.keep_readonly(labels, &batch.arena, configs) {
-                if labels.iter().any(|l| l.value == 0) {
+                if labels.is_empty() || labels.iter().any(|l| l.value == 0) {
                     return false;
                 }
                 *series_count += 1;
@@ -2206,5 +2273,65 @@ queue_config:
             state.relabel_out.is_empty(),
             "0-label series after write_relabel_configs must be dropped"
         );
+    }
+
+    #[test]
+    fn parse_retry_after_handles_delta_seconds_and_imf_fixdate() {
+        let now = std::time::UNIX_EPOCH + Duration::from_mins(29_876_127); // 2026-10-21T07:27:00Z
+        assert_eq!(
+            parse_retry_after(" 45 ", now),
+            Some(Duration::from_secs(45))
+        );
+        // 60 seconds in the future: 2026-10-21T07:28:00Z.
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now),
+            Some(Duration::from_secs(60))
+        );
+        // Past HTTP-date saturates to 0s.
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("not-a-date", now), None);
+    }
+
+    #[test]
+    fn filter_only_write_relabel_falls_back_on_zero_label_series() {
+        let batch = Arc::new(SeriesBatch::from_timeseries(&[TimeSeries {
+            labels: Vec::new(),
+            sample: Sample {
+                value: 1.0,
+                timestamp: 1_000,
+            },
+            identity_hash: 0,
+            histogram: None,
+        }]));
+        let configs: Vec<RelabelConfig> = serde_saphyr::from_str(
+            r#"
+- source_labels: [job]
+  regex: "drop_me"
+  action: drop
+"#,
+        )
+        .expect("valid yaml");
+        assert!(relabel::BatchRelabeler::is_filter_only(&configs));
+        let taken = vec![(batch, 0..1)];
+        let mut state = SenderScratch::default();
+        let mut filtered = Vec::new();
+        let mut count = 0usize;
+        let mut hists = 0u64;
+        assert!(
+            !filter_taken_segments(
+                &taken,
+                &configs,
+                &mut state.relabel,
+                &mut filtered,
+                &mut count,
+                &mut hists,
+            ),
+            "0-label series must trigger fallback to general path so it is dropped"
+        );
+        relabel_taken_segments(&taken, &configs, &mut state);
+        assert!(state.relabel_out.is_empty());
     }
 }

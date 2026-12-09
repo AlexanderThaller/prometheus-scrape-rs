@@ -86,6 +86,47 @@ struct JobHttpConfig {
 /// `track_staleness` enables staleness markers for series that stop being
 /// exposed (`--staleness.enable-tracking`); with it off no scrape body is
 /// retained and no per-series state is kept.
+/// Validate that every configured scrape job can build its HTTP client (TLS/CA
+/// files), resolve its credentials (including secret files), and construct its
+/// static request headers. Used on config reload before accepting the new
+/// configuration.
+pub fn validate_jobs(config: &Config) -> anyhow::Result<()> {
+    let mut client_pool = crate::auth::ClientPool::default();
+    for job in &config.scrape_configs {
+        let _ = client_pool
+            .get_or_build(&job.tls_config)
+            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err:#}", job.job_name))?;
+        let _ = Credentials::resolve(
+            job.basic_auth.as_ref(),
+            job.authorization.as_ref(),
+            job.bearer_token.as_deref(),
+            job.bearer_token_file.as_deref(),
+        )
+        .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err:#}", job.job_name))?;
+        let _ = reqwest::header::HeaderValue::from_str(&accept_header(
+            &job.protocols(&config.global),
+            job.name_escaping(&config.global),
+        ))
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "scrape config {:?}: invalid Accept header: {err}",
+                job.job_name
+            )
+        })?;
+        let _ = reqwest::header::HeaderValue::from_str(&format!(
+            "{}",
+            job.timeout(&config.global).as_secs_f64()
+        ))
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "scrape config {:?}: invalid timeout header: {err}",
+                job.job_name
+            )
+        })?;
+    }
+    Ok(())
+}
+
 #[must_use]
 pub fn spawn_jobs(
     config: &Arc<Config>,
@@ -420,10 +461,12 @@ impl Target {
     fn identity(&self) -> u64 {
         let mut hasher = crate::hash::FxHasher::default();
         hasher.write(self.url.as_bytes());
+        hasher.write_u64(self.params.len() as u64);
         for (name, value) in &self.params {
             hasher.write(name.as_bytes());
             hasher.write(value.as_bytes());
         }
+        hasher.write_u64(self.labels.len() as u64);
         hash_labels_into(&mut hasher, &self.labels);
         hasher.finish()
     }
@@ -654,7 +697,7 @@ fn build_single_target(
     params.sort_by(|a, b| a.0.cmp(&b.0));
     add_if_absent(&mut labels, "instance", &address);
 
-    labels.retain(|label| !label.name.starts_with("__"));
+    labels.retain(|label| !label.name.is_empty() && !label.name.starts_with("__"));
     sort_labels(&mut labels);
 
     let (report_labels, report_name_pos) = build_report_labels(&labels, external_labels.as_ref());
@@ -825,6 +868,7 @@ struct ScrapeScratch {
     sort: SortScratch,
     sym_hashes: crate::hash::SymHashCache,
     exported_buf: String,
+    merge_conflicts: Vec<(usize, u32)>,
     remap: Vec<u32>,
     /// Decoded byte length of the previous successful scrape body; seeds
     /// `read_body`'s initial allocation on gzipped/chunked responses (no
@@ -1973,6 +2017,7 @@ fn finalize_one_series_labels(
             arena,
             &mut scratch.interner,
             &mut scratch.exported_buf,
+            &mut scratch.merge_conflicts,
         );
     }
     if target.metric_relabel_configs.is_empty() {
@@ -2023,7 +2068,13 @@ fn finalize_one_series_labels(
 /// Attach target labels to a scraped series in [`LabelRef`] form.
 ///
 /// `honor_labels: true` keeps the scraped label on conflict; `false` moves
-/// the scraped value to `exported_<name>` and the target label wins.
+/// the scraped value to `exported_<name>` (prefixing `exported_` repeatedly on
+/// further collisions, matching Prometheus's `resolveConflictingExposedLabels`)
+/// and the target label wins.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot per-series target label merge reusing scratch buffers"
+)]
 fn merge_target_label_refs(
     labels: &mut Vec<LabelRef>,
     target_refs: &[LabelRef],
@@ -2032,13 +2083,15 @@ fn merge_target_label_refs(
     arena: &mut StringArena,
     interner: &mut StringInterner,
     exported_buf: &mut String,
+    conflicts: &mut Vec<(usize, u32)>,
 ) {
-    // Target label names are unique, so in the common no-conflict path we only
-    // need to scan the original scraped labels rather than re-scanning every
-    // target label pushed so far. If a conflict synthesizes an `exported_*`
-    // label, widen `scan_end` so any later target label of that name sees it.
-    let mut scan_end = labels.len();
-    for (&target_ref, target_label) in target_refs.iter().zip(target_labels) {
+    // Target label names are unique, so we only need to scan the original
+    // scraped labels while applying target labels. Any conflicting scraped
+    // values under `honor_labels: false` are resolved afterwards so target
+    // labels (including `exported_*`) are never overwritten.
+    let scan_end = labels.len();
+    conflicts.clear();
+    for (idx, &target_ref) in target_refs.iter().enumerate() {
         if honor_labels {
             if !labels[..scan_end]
                 .iter()
@@ -2051,21 +2104,30 @@ fn merge_target_label_refs(
             .find(|label| label.name == target_ref.name)
         {
             let exported_value = std::mem::replace(&mut existing.value, target_ref.value);
-            exported_buf.clear();
-            exported_buf.push_str(EXPORTED_LABEL_PREFIX);
-            exported_buf.push_str(&target_label.name);
+            conflicts.push((idx, exported_value));
+        } else {
+            labels.push(target_ref);
+        }
+    }
+    if conflicts.is_empty() {
+        return;
+    }
+    if conflicts.len() > 1 {
+        conflicts.sort_by_key(|&(idx, _)| target_labels[idx].name.len());
+    }
+    for &(idx, exported_value) in conflicts.iter() {
+        exported_buf.clear();
+        exported_buf.push_str(&target_labels[idx].name);
+        loop {
+            exported_buf.insert_str(0, EXPORTED_LABEL_PREFIX);
             let exported_name = interner.intern(arena, exported_buf);
-            if let Some(slot) = labels.iter_mut().find(|label| label.name == exported_name) {
-                slot.value = exported_value;
-            } else {
+            if !labels.iter().any(|label| label.name == exported_name) {
                 labels.push(LabelRef {
                     name: exported_name,
                     value: exported_value,
                 });
+                break;
             }
-            scan_end = labels.len();
-        } else {
-            labels.push(target_ref);
         }
     }
 }
@@ -2249,6 +2311,7 @@ mod tests {
             })
             .collect();
         let mut exported_buf = String::new();
+        let mut conflicts = Vec::new();
         merge_target_label_refs(
             &mut labels,
             &target_refs,
@@ -2257,6 +2320,7 @@ mod tests {
             &mut arena,
             &mut interner,
             &mut exported_buf,
+            &mut conflicts,
         );
         labels
             .into_iter()
@@ -3444,5 +3508,83 @@ relabel_configs:
             .await
             .expect("scrape_loop should cancel in-flight fetch on removal")
             .expect("scrape_loop task panicked");
+    }
+
+    #[test]
+    fn target_identity_distinguishes_params_from_labels() {
+        let mut a = test_target();
+        a.params = vec![("env".to_owned(), "prod".to_owned())];
+        a.labels = label_vec(&[("instance", "127.0.0.1:9100"), ("job", "app")]);
+
+        let mut b = test_target();
+        b.params = Vec::new();
+        b.labels = label_vec(&[
+            ("env", "prod"),
+            ("instance", "127.0.0.1:9100"),
+            ("job", "app"),
+        ]);
+
+        assert_ne!(a.identity(), b.identity());
+    }
+
+    #[test]
+    fn merge_target_labels_resolves_exported_collisions_like_prometheus() {
+        // Case 1: target has both `exported_job` and `job`; scraped has `job`.
+        // Neither target label may be overwritten; scraped `job` becomes
+        // `exported_exported_job`.
+        let target = label_vec(&[("exported_job", "target_exp"), ("job", "target_job")]);
+        let merged = merge_labels_for_test(
+            &[(METRIC_NAME_LABEL, "m"), ("job", "scraped_job")],
+            &target,
+            false,
+        );
+        assert_eq!(get_label(&merged, "job"), "target_job");
+        assert_eq!(get_label(&merged, "exported_job"), "target_exp");
+        assert_eq!(get_label(&merged, "exported_exported_job"), "scraped_job");
+
+        // Case 2: target has `job`; scraped has both `job` and `exported_job`.
+        // Scraped `exported_job` is preserved and conflicting `job` becomes
+        // `exported_exported_job`.
+        let target = label_vec(&[("job", "target_job")]);
+        let merged = merge_labels_for_test(
+            &[
+                (METRIC_NAME_LABEL, "m"),
+                ("job", "scraped_job"),
+                ("exported_job", "orig"),
+            ],
+            &target,
+            false,
+        );
+        assert_eq!(get_label(&merged, "job"), "target_job");
+        assert_eq!(get_label(&merged, "exported_job"), "orig");
+        assert_eq!(get_label(&merged, "exported_exported_job"), "scraped_job");
+    }
+
+    #[test]
+    fn build_targets_drops_empty_label_names_and_validate_jobs_checks_files() {
+        let job = ScrapeConfig {
+            job_name: "app".to_owned(),
+            ..Default::default()
+        };
+        let global = GlobalConfig::default();
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(String::new(), "broken".to_owned());
+        labels.insert("env".to_owned(), "prod".to_owned());
+        let groups = vec![TargetGroup {
+            targets: vec!["127.0.0.1:9100".to_owned()],
+            labels,
+        }];
+        let targets = build_targets(&job, &global, &groups, &Arc::from([]), false);
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].labels.iter().all(|l| !l.name.is_empty()));
+        assert!(targets[0].report_labels.iter().all(|l| !l.name.is_empty()));
+
+        let mut bad_cfg = Config::default();
+        bad_cfg.scrape_configs.push(ScrapeConfig {
+            job_name: "bad-secret".to_owned(),
+            bearer_token_file: Some(std::path::PathBuf::from("/nonexistent/secret-token")),
+            ..Default::default()
+        });
+        assert!(validate_jobs(&bad_cfg).is_err());
     }
 }
