@@ -178,14 +178,17 @@ Unknown configuration fields are rejected at startup so unsupported setups
 
 Per-target synthetic series (`up`, `scrape_duration_seconds`,
 `scrape_samples_scraped`, `scrape_samples_post_metric_relabeling`,
-`scrape_series_added`) are emitted like Prometheus does.
+`scrape_series_added`) are emitted like Prometheus does. For
+`scrape_series_added` every target keeps the identities of its last
+successful scrape's series (one 64-bit hash per series), so the metric counts
+only series new since then; failed scrapes do not reset it.
 
 Staleness markers are **off by default** and enabled with
-`--staleness.enable-tracking`. Tracking costs one retained (snappy
-compressed) scrape body plus one hash per active series and per target, and
-for most backends the markers only duplicate what missing samples already
-imply. With the flag unset no body is retained, no per-series state is kept,
-and `prometheus_scrape_rs_tracked_series` stays at zero.
+`--staleness.enable-tracking`. Tracking reuses those series hashes and adds
+one retained (snappy compressed) scrape body per target; for most backends
+the markers only duplicate what missing samples already imply. With the flag
+unset no body is retained and `prometheus_scrape_rs_tracked_series` stays at
+zero.
 
 The agent also
 exposes its own self-monitoring metrics on `GET /metrics` and pushes them

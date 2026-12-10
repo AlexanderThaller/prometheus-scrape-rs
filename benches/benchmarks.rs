@@ -943,6 +943,29 @@ fn bench_staleness(c: &mut Criterion) {
             let mut tracker = prometheus_scrape_rs::scrape::BenchSeriesTracker::new(&batch, ts);
             b.iter(|| black_box(tracker.advance_steady(black_box(&batch), ts)));
         });
+
+        // `scrape_series_added` cache alone (staleness tracking off).
+        group.bench_function(format!("series_added_steady_{series}"), |b| {
+            let mut tracker =
+                prometheus_scrape_rs::scrape::BenchSeriesTracker::with_staleness(&batch, ts, false);
+            b.iter(|| black_box(tracker.advance_added(black_box(&batch), ts)));
+        });
+
+        // Worst case: the series set changes every scrape (sort + diff).
+        let churned_body = format!("{body}churn_series_total 1\n");
+        let churned =
+            parser::parse_batch_with_options(&churned_body, ts, true, true, &mut interner)
+                .expect("corpus parses");
+        group.bench_function(format!("series_added_churn_{series}"), |b| {
+            let mut tracker =
+                prometheus_scrape_rs::scrape::BenchSeriesTracker::with_staleness(&batch, ts, false);
+            let mut flip = false;
+            b.iter(|| {
+                flip = !flip;
+                let next = if flip { &churned } else { &batch };
+                black_box(tracker.advance_added(black_box(next), ts))
+            });
+        });
     }
     group.finish();
 }

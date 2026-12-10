@@ -2,7 +2,6 @@
 //! one jittered scrape loop per target.
 
 use std::{
-    collections::HashSet,
     fmt::Write as _,
     hash::Hasher as _,
     ops::Deref,
@@ -1169,11 +1168,11 @@ async fn scrape_loop(
     // goes down (and one when it recovers), not one per interval.
     let mut last_error: Option<String> = None;
     let mut failures = 0u64;
-    // Series written by the previous scrape, for staleness markers. Series
-    // carrying explicit exposition timestamps are excluded, matching
-    // Prometheus (staleness only applies to scrape-timestamped samples).
-    // `None` when tracking is off: no retained body, no hashes, no markers.
-    let mut tracker = target.track_staleness.then(SeriesTracker::default);
+    // Series identities of the previous scrape, for `scrape_series_added`
+    // and (with tracking on) staleness markers. Series carrying explicit
+    // exposition timestamps are exempt from staleness, matching Prometheus.
+    // With tracking off: no retained body, no markers.
+    let mut tracker = SeriesTracker::new(target.track_staleness);
     let mut report_emitted = false;
     let mut scratch = ScrapeScratch::default();
     loop {
@@ -1221,14 +1220,15 @@ async fn scrape_loop(
 
         let mut batch = outcome.series;
         let mut report_values = outcome.report_values;
-        if let Some(tracker) = &mut tracker {
-            let (markers, added) = tracker.advance_with_added(
-                &target,
-                &batch,
-                outcome.retained_body,
-                outcome.start_ms,
-            );
-            report_values[4] = to_f64(added);
+        let (markers, added) = tracker.advance_scrape(
+            &target,
+            &batch,
+            outcome.retained_body,
+            outcome.start_ms,
+            outcome.flush_cache,
+        );
+        report_values[4] = to_f64(added);
+        if target.track_staleness {
             crate::telemetry::METRICS
                 .staleness_markers_total
                 .add(markers.len() as u64);
@@ -1252,15 +1252,15 @@ async fn scrape_loop(
 /// Emit staleness markers for all series (and report metrics) previously
 /// written by a target that has left the target set.
 fn emit_removed_markers(
-    tracker: &mut Option<SeriesTracker>,
+    tracker: &mut SeriesTracker,
     target: &Target,
     report_emitted: bool,
     scratch: &mut ScrapeScratch,
     remote_write: &RemoteWriteHandle,
 ) {
-    let Some(tracker) = tracker.as_mut() else {
+    if !tracker.staleness {
         return;
-    };
+    }
     let timestamp = now_ms();
     let mut markers = tracker.drain_all(target, timestamp, scratch);
     if report_emitted {
@@ -1318,28 +1318,24 @@ fn log_scrape_transition(
     }
 }
 
-/// Staleness tracking state for one target, vmagent-style.
-///
-/// Instead of one stored label set per active series (~500B each at 300k
-/// series), retain the previous scrape's raw body — one allocation with no
-/// per-series overhead — plus a sorted vector of series hashes (8 bytes per
-/// series). When series vanish (pod churn, an exporter dropping a series,
-/// a failed scrape), their label sets are re-derived by re-parsing the
-/// retained body through the same deterministic pipeline that produced
-/// them. Steady state costs hashing plus a sorted diff per scrape; the
-/// re-parse runs only on vanish events. A u64 hash collision (odds ~1e-9
-/// at 300k series) costs at most one wrong or missing marker, never wrong
-/// sample data.
-/// 128-bit order-independent multiset fingerprint over scrape-timestamped
-/// series `identity_hash`es.
+/// Salt folded into the fingerprint lanes of explicitly timestamped series,
+/// so a series switching between scrape and explicit timestamps (which moves
+/// it in or out of staleness tracking) changes the fingerprint.
+const EXPLICIT_TS_SALT: u64 = 0xa076_1d64_78bd_642f;
+
+/// 128-bit order-independent multiset fingerprint over a scrape's series
+/// `identity_hash`es (salted for explicitly timestamped series).
 ///
 /// Using two independent bijective 64-bit mixing lanes summed mod 2^64 makes
 /// the fingerprint invariant to exporter iteration order (e.g. Go map
-/// randomization) while detecting any added, removed, or duplicated series in
-/// O(N) with zero sorting, zero writes, and 24 bytes of state per target.
+/// randomization) while detecting any added, removed, duplicated, or
+/// re-timestamped series in O(N) with zero sorting, zero writes, and 32 bytes
+/// of state per target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SeriesFingerprint {
     count: usize,
+    /// How many of `count` carried an explicit timestamp.
+    explicit: usize,
     sum1: u64,
     sum2: u64,
 }
@@ -1361,32 +1357,167 @@ fn mix64_b(mut x: u64) -> u64 {
 
 #[inline]
 fn fingerprint_batch(batch: &SeriesBatch) -> SeriesFingerprint {
-    let mut count = 0usize;
+    let mut explicit = 0usize;
     let mut sum1 = 0u64;
     let mut sum2 = 0u64;
     for entry in &batch.series {
-        if !entry.has_explicit_timestamp {
-            count += 1;
-            let h = entry.identity_hash;
-            sum1 = sum1.wrapping_add(mix64_a(h));
-            sum2 = sum2.wrapping_add(mix64_b(h));
+        let mut h = entry.identity_hash;
+        if entry.has_explicit_timestamp {
+            explicit += 1;
+            h ^= EXPLICIT_TS_SALT;
         }
+        sum1 = sum1.wrapping_add(mix64_a(h));
+        sum2 = sum2.wrapping_add(mix64_b(h));
     }
-    SeriesFingerprint { count, sum1, sum2 }
+    SeriesFingerprint {
+        count: batch.series.len(),
+        explicit,
+        sum1,
+        sum2,
+    }
 }
 
+/// The series identities of a target's last scrape — the part of Prometheus'
+/// per-target `scrapeCache` that `scrape_series_added` and staleness depend
+/// on. Kept for every target, whether or not staleness tracking is on.
+///
+/// Identities are the `identity_hash`es of the final (post metric
+/// relabeling) label sets, so a series counts as added exactly when what is
+/// sent is new. Stored as sorted vectors (8 bytes per series, two buffers
+/// swapped per changing scrape, no per-scrape allocation in steady state).
+#[derive(Debug, Default)]
+struct SeriesCache {
+    /// Sorted, deduplicated identities of every series of the last scrape
+    /// that flushed the cache (a successful, non-empty one).
+    seen: Vec<u64>,
+    /// Sorted subset of `seen` whose samples all carried explicit
+    /// timestamps, which are exempt from staleness. Almost always empty.
+    explicit_only: Vec<u64>,
+    /// Reused buffers for the incoming scrape, swapped with the above.
+    next_seen: Vec<u64>,
+    next_explicit_only: Vec<u64>,
+    /// Fingerprint of the batch `seen` was built from, letting steady-state
+    /// scrapes skip the O(N log N) sort + diff entirely.
+    fingerprint: Option<SeriesFingerprint>,
+}
+
+impl SeriesCache {
+    /// Fill `next_seen` / `next_explicit_only` from `batch`.
+    fn collect(&mut self, batch: &SeriesBatch, fp: &SeriesFingerprint) {
+        self.next_seen.clear();
+        self.next_seen.reserve(fp.count);
+        self.next_seen
+            .extend(batch.series.iter().map(|entry| entry.identity_hash));
+        self.next_seen.sort_unstable();
+        self.next_seen.dedup();
+
+        self.next_explicit_only.clear();
+        if fp.explicit > 0 {
+            self.next_explicit_only.extend(
+                batch
+                    .series
+                    .iter()
+                    .filter(|entry| entry.has_explicit_timestamp)
+                    .map(|entry| entry.identity_hash),
+            );
+            self.next_explicit_only.sort_unstable();
+            self.next_explicit_only.dedup();
+            // An identity also exposed with the scrape timestamp is tracked.
+            let mut timestamped = vec![false; self.next_explicit_only.len()];
+            for entry in batch.series.iter().filter(|e| !e.has_explicit_timestamp) {
+                if let Ok(index) = self.next_explicit_only.binary_search(&entry.identity_hash) {
+                    timestamped[index] = true;
+                }
+            }
+            let mut index = 0usize;
+            self.next_explicit_only.retain(|_| {
+                let keep = !timestamped[index];
+                index += 1;
+                keep
+            });
+        }
+    }
+
+    /// Linear two-pointer diff of `seen` against `next_seen`: returns how
+    /// many incoming identities are new, and with `vanished` pushes the
+    /// staleness-tracked previous identities (not in `explicit_only`) that are
+    /// gone. A series still exposed, but now with an explicit timestamp, is
+    /// not gone: Prometheus does not mark it stale either.
+    fn diff(&self, mut vanished: Option<&mut Vec<u64>>) -> usize {
+        let mut added = 0usize;
+        let mut next = self.next_seen.iter().copied().peekable();
+        for &old in &self.seen {
+            while next.next_if(|&new| new < old).is_some() {
+                added += 1;
+            }
+            if next.next_if_eq(&old).is_none()
+                && let Some(vanished) = vanished.as_deref_mut()
+                && self.explicit_only.binary_search(&old).is_err()
+            {
+                vanished.push(old);
+            }
+        }
+        added + next.count()
+    }
+
+    /// Make the collected incoming scrape the cache's state.
+    fn commit(&mut self, fp: SeriesFingerprint) {
+        std::mem::swap(&mut self.seen, &mut self.next_seen);
+        std::mem::swap(&mut self.explicit_only, &mut self.next_explicit_only);
+        self.fingerprint = Some(fp);
+    }
+
+    /// Whether the collected incoming scrape has exactly the cached sets.
+    fn next_matches(&self) -> bool {
+        self.seen == self.next_seen && self.explicit_only == self.next_explicit_only
+    }
+
+    /// Sorted staleness-tracked identities: `seen` minus `explicit_only`.
+    fn tracked_hashes(&self) -> Vec<u64> {
+        if self.explicit_only.is_empty() {
+            return self.seen.clone();
+        }
+        self.seen
+            .iter()
+            .copied()
+            .filter(|hash| self.explicit_only.binary_search(hash).is_err())
+            .collect()
+    }
+
+    fn tracked_len(&self) -> usize {
+        self.seen.len() - self.explicit_only.len()
+    }
+}
+
+/// Per-target series state: the [`SeriesCache`] behind
+/// `scrape_series_added`, plus — with `--staleness.enable-tracking` — the
+/// staleness tracking built on the same identities, vmagent-style.
+///
+/// Instead of one stored label set per active series (~500B each at 300k
+/// series), staleness tracking retains the previous scrape's raw body — one
+/// allocation with no per-series overhead — next to the cache's sorted
+/// identity vector (8 bytes per series), which it shares rather than keeping
+/// its own. When series vanish (pod churn, an exporter dropping a series, a
+/// failed scrape), their label sets are re-derived by re-parsing the retained
+/// body through the same deterministic pipeline that produced them. Steady
+/// state costs one O(N) fingerprint pass per scrape; the sort + diff runs only
+/// when the series set changes and the re-parse only on vanish events. A u64
+/// hash collision (odds ~1e-9 at 300k series) costs at most one wrong or
+/// missing marker or added count, never wrong sample data.
+///
+/// Like Prometheus' `iterDone(false)`, a failed or empty scrape marks every
+/// tracked series stale but keeps the cache, so the next successful scrape
+/// does not report its series as added again.
 struct SeriesTracker {
+    cache: SeriesCache,
+    /// Staleness markers are tracked (`--staleness.enable-tracking`). When
+    /// off, only `cache` is maintained and nothing is retained.
+    staleness: bool,
+    /// Every staleness-tracked series in `cache` was already marked stale
+    /// (failed or empty scrape, target removal): nothing is live.
+    marked_stale: bool,
     /// Compressed body and scrape timestamp of the last emitted scrape.
     retained: Option<RetainedScrape>,
-    /// Sorted hashes of the scrape-timestamped series last emitted.
-    hashes: Vec<u64>,
-    /// Reused buffer for collecting and sorting the current scrape's hashes,
-    /// avoiding repeated per-scrape `Vec<u64>` allocations and growth reallocs.
-    scratch_hashes: Vec<u64>,
-    /// Order-independent multiset fingerprint of the previous scrape's
-    /// scrape-timestamped series, letting steady-state scrapes skip the
-    /// O(N log N) sort + dedup entirely.
-    last_fingerprint: Option<SeriesFingerprint>,
     /// Last size reported into the global `tracked_series` gauge.
     tracked_reported: u64,
     /// Reused snappy encoder for compressing retained bodies.
@@ -1395,14 +1526,7 @@ struct SeriesTracker {
 
 impl Default for SeriesTracker {
     fn default() -> Self {
-        Self {
-            retained: None,
-            hashes: Vec::new(),
-            scratch_hashes: Vec::new(),
-            last_fingerprint: None,
-            tracked_reported: 0,
-            encoder: snap::raw::Encoder::new(),
-        }
+        Self::new(true)
     }
 }
 
@@ -1418,11 +1542,28 @@ struct RetainedScrape {
 }
 
 impl SeriesTracker {
-    /// Advance by one scrape: remember which series `batch` emitted (only
-    /// those carrying the scrape timestamp — explicitly timestamped samples
-    /// are exempt from staleness, like in Prometheus) and return one marker
-    /// for every series present before but gone now. After a failed scrape
-    /// (`batch` empty) that is everything.
+    fn new(staleness: bool) -> Self {
+        Self {
+            cache: SeriesCache::default(),
+            staleness,
+            marked_stale: false,
+            retained: None,
+            tracked_reported: 0,
+            encoder: snap::raw::Encoder::new(),
+        }
+    }
+
+    /// Number of live staleness-tracked series.
+    fn tracked_len(&self) -> usize {
+        if self.staleness && !self.marked_stale {
+            self.cache.tracked_len()
+        } else {
+            0
+        }
+    }
+
+    /// [`Self::advance_scrape`] returning only the markers, treating an
+    /// empty `batch` as a failed scrape.
     fn advance(
         &mut self,
         target: &Target,
@@ -1430,96 +1571,88 @@ impl SeriesTracker {
         retained_body: Option<ScrapeBody>,
         start_ms: i64,
     ) -> SeriesBatch {
-        self.advance_with_added(target, batch, retained_body, start_ms)
+        let flush = !batch.series.is_empty();
+        self.advance_scrape(target, batch, retained_body, start_ms, flush)
             .0
     }
 
-    /// Like [`Self::advance`], also returning the count of newly appeared
-    /// scrape-timestamped series for `scrape_series_added`.
-    fn advance_with_added(
+    /// Advance by one scrape. Returns the staleness markers for every
+    /// tracked series present before but gone now (only series carrying the
+    /// scrape timestamp are tracked — explicitly timestamped samples are
+    /// exempt from staleness, like in Prometheus), and the number of series
+    /// not in the cache, for `scrape_series_added`.
+    ///
+    /// `flush` is false for a failed or empty scrape (`batch` is then
+    /// empty): every tracked series goes stale, but the cache is kept, like
+    /// Prometheus' `iterDone(false)`, and nothing counts as added.
+    fn advance_scrape(
         &mut self,
         target: &Target,
         batch: &SeriesBatch,
         retained_body: Option<ScrapeBody>,
         start_ms: i64,
+        flush: bool,
     ) -> (SeriesBatch, usize) {
-        // O(N) steady-state fast path: when the order-independent 128-bit
-        // multiset fingerprint matches the previous scrape, the series set is
-        // unchanged — skip collecting, sorting, deduping, diffing, and
-        // recompressing the retained body.
-        let fp = fingerprint_batch(batch);
-        if self.last_fingerprint == Some(fp) {
-            self.update_retained(target, retained_body, start_ms, true);
-            return (SeriesBatch::default(), 0);
-        }
-
-        self.scratch_hashes.clear();
-        self.scratch_hashes.reserve(fp.count);
-        self.scratch_hashes.extend(
-            batch
-                .series
-                .iter()
-                .filter(|entry| !entry.has_explicit_timestamp)
-                .map(|entry| entry.identity_hash),
-        );
-        self.scratch_hashes.sort_unstable();
-        self.scratch_hashes.dedup();
-
-        // When the sorted hash set matches after deduplication (e.g. a scrape
-        // previously carried duplicate series that disappeared), no series
-        // vanished and the already-retained body stays valid.
-        let unchanged = self.hashes == self.scratch_hashes;
-        let (markers, added) = if unchanged {
-            (SeriesBatch::default(), 0)
-        } else if self.hashes.is_empty() {
-            (SeriesBatch::default(), self.scratch_hashes.len())
-        } else {
-            // Linear O(N) two-pointer merge diff over two sorted slices:
-            // finds both vanished hashes (in old, not in new) and newly added
-            // series count (in new, not in old) in a single pass.
-            let mut vanished = Vec::new();
-            let mut added = 0usize;
-            let mut curr = self.scratch_hashes.iter().copied().peekable();
-            for &old_hash in &self.hashes {
-                while curr.peek().is_some_and(|&new_hash| new_hash < old_hash) {
-                    curr.next();
-                    added += 1;
-                }
-                if curr.peek() == Some(&old_hash) {
-                    curr.next();
-                } else {
-                    vanished.push(old_hash);
-                }
+        if !flush {
+            debug_assert!(batch.series.is_empty(), "non-flushing scrapes emit nothing");
+            if !self.staleness {
+                return (SeriesBatch::default(), 0);
             }
-            added += curr.count();
-            // Do not emit StaleNaN for a previously-tracked series that is
-            // still live in this scrape carrying an explicit timestamp.
-            if !vanished.is_empty() {
-                let explicit_hashes: HashSet<u64> = batch
-                    .series
-                    .iter()
-                    .filter(|e| e.has_explicit_timestamp)
-                    .map(|e| e.identity_hash)
-                    .collect();
-                if !explicit_hashes.is_empty() {
-                    vanished.retain(|h| !explicit_hashes.contains(h));
-                }
-            }
-            let markers = if vanished.is_empty() {
+            let markers = if self.marked_stale {
                 SeriesBatch::default()
             } else {
+                let vanished = self.cache.tracked_hashes();
                 let mut scratch = ScrapeScratch::default();
                 self.rederive_markers(target, &vanished, start_ms, &mut scratch)
             };
-            (markers, added)
-        };
-
-        self.update_retained(target, retained_body, start_ms, unchanged);
-        if !unchanged {
-            std::mem::swap(&mut self.hashes, &mut self.scratch_hashes);
+            self.marked_stale = true;
+            self.retained = None;
             self.update_gauge();
+            return (markers, 0);
         }
-        self.last_fingerprint = Some(fp);
+
+        // O(N) steady-state fast path: when the order-independent 128-bit
+        // multiset fingerprint matches the cached scrape, the series set is
+        // unchanged — nothing added, nothing vanished; skip collecting,
+        // sorting, diffing, and recompressing the retained body.
+        let fp = fingerprint_batch(batch);
+        if self.cache.fingerprint == Some(fp) {
+            if self.staleness {
+                let was_stale = std::mem::take(&mut self.marked_stale);
+                self.update_retained(target, retained_body, start_ms, !was_stale);
+                if was_stale {
+                    self.update_gauge();
+                }
+            }
+            return (SeriesBatch::default(), 0);
+        }
+
+        self.cache.collect(batch, &fp);
+        if !self.staleness {
+            let added = self.cache.diff(None);
+            self.cache.commit(fp);
+            return (SeriesBatch::default(), added);
+        }
+
+        // After a failed scrape everything was already marked stale.
+        let mut vanished = Vec::new();
+        let added = self
+            .cache
+            .diff((!self.marked_stale).then_some(&mut vanished));
+        let markers = if vanished.is_empty() {
+            SeriesBatch::default()
+        } else {
+            let mut scratch = ScrapeScratch::default();
+            self.rederive_markers(target, &vanished, start_ms, &mut scratch)
+        };
+        // When the sets match after deduplication (e.g. a scrape previously
+        // carried duplicate series that disappeared), the already-retained
+        // body stays valid.
+        let unchanged = !self.marked_stale && self.cache.next_matches();
+        self.update_retained(target, retained_body, start_ms, unchanged);
+        self.cache.commit(fp);
+        self.marked_stale = false;
+        self.update_gauge();
         (markers, added)
     }
 
@@ -1573,13 +1706,18 @@ impl SeriesTracker {
         timestamp: i64,
         scratch: &mut ScrapeScratch,
     ) -> SeriesBatch {
-        let vanished = std::mem::take(&mut self.hashes);
+        let vanished = if self.tracked_len() > 0 {
+            self.cache.tracked_hashes()
+        } else {
+            Vec::new()
+        };
         let markers = self.rederive_markers(target, &vanished, timestamp, scratch);
         crate::telemetry::METRICS
             .staleness_markers_total
             .add(markers.len() as u64);
         self.retained = None;
-        self.last_fingerprint = None;
+        self.marked_stale = true;
+        self.cache.fingerprint = None;
         self.update_gauge();
         markers
     }
@@ -1672,7 +1810,7 @@ impl SeriesTracker {
     }
 
     fn update_gauge(&mut self) {
-        let now = self.hashes.len() as u64;
+        let now = self.tracked_len() as u64;
         if now >= self.tracked_reported {
             crate::telemetry::METRICS
                 .tracked_series
@@ -1697,14 +1835,22 @@ pub struct BenchSeriesTracker {
 impl std::fmt::Debug for BenchSeriesTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BenchSeriesTracker")
-            .field("tracked", &self.tracker.hashes.len())
+            .field("tracked", &self.tracker.tracked_len())
             .finish_non_exhaustive()
     }
 }
 
 impl BenchSeriesTracker {
+    /// A tracker with staleness tracking on, primed with `initial`.
     #[must_use]
     pub fn new(initial: &SeriesBatch, start_ms: i64) -> Self {
+        Self::with_staleness(initial, start_ms, true)
+    }
+
+    /// A tracker primed with `initial`; with `staleness` off it maintains
+    /// only the `scrape_series_added` series cache.
+    #[must_use]
+    pub fn with_staleness(initial: &SeriesBatch, start_ms: i64, staleness: bool) -> Self {
         let target = Target {
             url: "http://127.0.0.1:9100/metrics".to_owned(),
             params: Vec::new(),
@@ -1720,12 +1866,12 @@ impl BenchSeriesTracker {
             sample_limit: 0,
             body_size_limit: 0,
             protobuf: crate::protobuf::Options::default(),
-            track_staleness: true,
+            track_staleness: staleness,
             metric_relabel_configs: Vec::new(),
             external_labels: Arc::from([]),
             name_validation: NameValidationScheme::default(),
         };
-        let mut tracker = SeriesTracker::default();
+        let mut tracker = SeriesTracker::new(staleness);
         let _ = tracker.advance(&target, initial, None, start_ms);
         Self { tracker, target }
     }
@@ -1737,6 +1883,15 @@ impl BenchSeriesTracker {
         self.tracker
             .advance(&self.target, batch, None, start_ms)
             .len()
+    }
+
+    /// Run one successful scrape of `batch` (no retained body) and return
+    /// its `scrape_series_added` count.
+    #[inline]
+    pub fn advance_added(&mut self, batch: &SeriesBatch, start_ms: i64) -> usize {
+        self.tracker
+            .advance_scrape(&self.target, batch, None, start_ms, true)
+            .1
     }
 }
 
@@ -1761,6 +1916,10 @@ struct ScrapeOutcome {
     /// Raw exposition body, present only when staleness tracking is on and
     /// `series` was actually emitted — tracking must reflect what was sent.
     retained_body: Option<ScrapeBody>,
+    /// Whether the scrape flushes the target's series cache: it succeeded
+    /// with a non-empty body. Failed and sample-limit-exceeded scrapes do
+    /// not, like Prometheus' `iterDone(false)`; `series` is then empty.
+    flush_cache: bool,
     start_ms: i64,
     error: Option<String>,
 }
@@ -1783,6 +1942,7 @@ async fn scrape_once(
     let mut kept = 0usize;
     let mut error = None;
     let mut retained_body = None;
+    let mut flush_cache = false;
     let mut batch = SeriesBatch::default();
 
     match result {
@@ -1832,6 +1992,10 @@ async fn scrape_once(
                         up = 1.0;
                         kept = final_len;
                         batch = parsed;
+                        // Like Prometheus, an empty body does not flush the
+                        // series cache (but a body whose series were all
+                        // dropped by relabeling does).
+                        flush_cache = !body.bytes.is_empty();
                         if target.track_staleness {
                             retained_body = Some(body);
                         }
@@ -1856,9 +2020,12 @@ async fn scrape_once(
             duration.as_secs_f64(),
             to_f64(scraped),
             to_f64(kept),
-            to_f64(kept),
+            // `scrape_series_added`: filled in by the scrape loop from the
+            // target's series cache.
+            0.0,
         ],
         retained_body,
+        flush_cache,
         start_ms,
         error,
     }
@@ -2102,9 +2269,7 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         (old_labels.len() + batch.series.len() * extra_per_series).max(scratch.last_final_labels);
     batch.labels.reserve(reserve_labels);
     scratch.sort.reset();
-    if target.track_staleness {
-        scratch.sym_hashes.clear();
-    }
+    scratch.sym_hashes.clear();
 
     let mut write_idx = 0usize;
     let total = batch.series.len();
@@ -2133,19 +2298,17 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
         scratch
             .sort
             .push_sorted(&batch.arena, &scratch.line_labels, &mut batch.labels);
-        let identity_hash = if target.track_staleness {
-            let mut hasher = crate::hash::FxHasher::default();
+        // Series identity on the final labels, for `scrape_series_added`
+        // and staleness tracking (computed for every target, so it must
+        // stay cheap: cached per-symbol hashes, two independent lanes).
+        let identity_hash = {
+            let mut hasher = crate::hash::LabelSetHasher::default();
             for label in &batch.labels[sorted_start..] {
-                scratch
-                    .sym_hashes
-                    .write_sym(&batch.arena, label.name, &mut hasher);
-                scratch
-                    .sym_hashes
-                    .write_sym(&batch.arena, label.value, &mut hasher);
+                let name = scratch.sym_hashes.sym_hash(&batch.arena, label.name);
+                let value = scratch.sym_hashes.sym_hash(&batch.arena, label.value);
+                hasher.write_label(name, value);
             }
             hasher.finish()
-        } else {
-            0
         };
         batch.series[write_idx] = SeriesEntry {
             label_start,
@@ -2166,10 +2329,9 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
 /// The deterministic per-series pipeline: merge target labels, apply metric
 /// relabeling, attach external labels.
 ///
-/// The staleness identity is *not* derived here: the parser hashes the raw
-/// exposition bytes while the line is in cache (re-hashing the finalized
-/// labels per series per scrape was 11% of live CPU, bound on the `FxHash`
-/// multiply chain).
+/// The series identity is *not* derived here: [`finalize_batch`] hashes the
+/// sorted final labels through the per-scrape [`crate::hash::SymHashCache`],
+/// so each distinct label name/value is byte-hashed once per scrape.
 ///
 /// With `check_names`, records the first name the legacy rules reject in
 /// `scratch.invalid_legacy_name`, after metric relabeling (which may repair
@@ -2360,8 +2522,8 @@ fn now_ms() -> i64 {
 /// Hash a label set into `hasher`. [`crate::hash::FxHasher`] folds each
 /// part's length into the state, which keeps `("ab","c")` distinct from
 /// `("a","bc")` without separator bytes. Used for target identities; the
-/// staleness tracker's *series* identities are the parser's raw-line
-/// hashes. Never leaves the process.
+/// per-target *series* identities come from [`crate::hash::LabelSetHasher`].
+/// Never leaves the process.
 fn hash_labels_into(hasher: &mut crate::hash::FxHasher, labels: &[Label]) {
     for label in labels {
         hasher.write(label.name.as_bytes());
@@ -2415,7 +2577,7 @@ pub(crate) fn finalize_for_test(
 }
 
 /// Test helper running a multi-scrape staleness sequence through the real
-/// `parse_body` -> `finalize_batch` -> `SeriesTracker::advance_with_added`
+/// `parse_body` -> `finalize_batch` -> `SeriesTracker::advance_scrape`
 /// pipeline, returning `(live_series, stale_markers, added_count)` per scrape.
 #[cfg(test)]
 pub(crate) fn run_staleness_sequence_for_test(
@@ -2471,8 +2633,9 @@ pub(crate) fn run_staleness_sequence_for_test(
             bytes: buf,
             format: BodyFormat::Text,
         };
+        let flush = !parsed.series.is_empty();
         let (markers, added) =
-            tracker.advance_with_added(&target, &parsed, Some(retained), start_ms);
+            tracker.advance_scrape(&target, &parsed, Some(retained), start_ms, flush);
         out.push((parsed.to_timeseries(), markers.to_timeseries(), added));
     }
     out
@@ -2782,7 +2945,7 @@ mod tests {
                 .advance(&target, &batch1, Some(retained(body1)), ts1)
                 .is_empty()
         );
-        assert_eq!(tracker.hashes.len(), 2);
+        assert_eq!(tracker.tracked_len(), 2);
 
         // metric_b vanishes: its marker is re-derived from the retained
         // body with the full final label set (target + external labels).
@@ -2810,7 +2973,7 @@ mod tests {
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "metric_a");
         assert_eq!(get_label(&markers[0].labels, "case"), "x");
-        assert_eq!(tracker.hashes, Vec::<u64>::new());
+        assert_eq!(tracker.tracked_len(), 0);
         assert!(tracker.retained.is_none());
 
         // Recovery: series returns, no markers.
@@ -2829,7 +2992,7 @@ mod tests {
             .to_timeseries();
         assert_eq!(markers.len(), 1);
         assert_eq!(get_label(&markers[0].labels, METRIC_NAME_LABEL), "metric_a");
-        assert_eq!(tracker.hashes, Vec::<u64>::new());
+        assert_eq!(tracker.tracked_len(), 0);
         assert!(tracker.retained.is_none());
     }
 
@@ -2893,7 +3056,7 @@ mod tests {
         let batch1 = simulate_scrape(&target, body1, 1_000);
         assert_eq!(batch1.len(), 1);
         tracker.advance(&target, &batch1, Some(retained(body1)), 1_000);
-        assert_eq!(tracker.hashes.len(), 1);
+        assert_eq!(tracker.tracked_len(), 1);
 
         // Everything vanishes; only kept_a may produce a marker.
         let markers = tracker
@@ -3182,7 +3345,7 @@ relabel_configs:
                 .advance(&target, &batch1, Some(body1), 1_000)
                 .is_empty()
         );
-        assert_eq!(tracker.hashes.len(), 3);
+        assert_eq!(tracker.tracked_len(), 3);
 
         let body2 = protobuf_body(&["latency_seconds"]);
         let batch2 = simulate_body(&target, &body2, 2_000);
@@ -3216,7 +3379,7 @@ relabel_configs:
                 .advance(&target, &batch1, Some(body1), 1_000)
                 .is_empty()
         );
-        assert_eq!(tracker.hashes.len(), 3);
+        assert_eq!(tracker.tracked_len(), 3);
         let retained_start_1 = tracker.retained.as_ref().expect("retained").start_ms;
         assert_eq!(retained_start_1, 1_000);
 
@@ -3244,7 +3407,7 @@ relabel_configs:
                 .advance(&target, &batch3, Some(body3), 3_000)
                 .is_empty()
         );
-        assert_eq!(tracker.hashes.len(), 4);
+        assert_eq!(tracker.tracked_len(), 4);
         assert_eq!(tracker.retained.as_ref().expect("retained").start_ms, 3_000);
 
         // Scrape 4: duplicate series in input (count 5, unique 4) -> slow path
@@ -3267,14 +3430,14 @@ relabel_configs:
         assert_eq!(markers5.len(), 1);
         assert_eq!(get_label(&markers5[0].labels, METRIC_NAME_LABEL), "m_b");
         assert!(crate::model::is_stale_nan(markers5[0].sample.value));
-        assert_eq!(tracker.hashes.len(), 3);
+        assert_eq!(tracker.tracked_len(), 3);
 
         // Scrape 6: failed scrape -> emits markers for all 3 remaining series.
         let markers6 = tracker
             .advance(&target, &SeriesBatch::default(), None, 6_000)
             .to_timeseries();
         assert_eq!(markers6.len(), 3);
-        assert_eq!(tracker.hashes, [] as [u64; 0]);
+        assert_eq!(tracker.tracked_len(), 0);
         assert!(tracker.retained.is_none());
 
         // Scrape 7: second consecutive failed scrape -> 0 markers.
@@ -3292,7 +3455,7 @@ relabel_configs:
                 .advance(&target, &batch8, Some(body8), 8_000)
                 .is_empty()
         );
-        assert_eq!(tracker.hashes.len(), 1);
+        assert_eq!(tracker.tracked_len(), 1);
         assert_eq!(tracker.retained.as_ref().expect("retained").start_ms, 8_000);
 
         // drain_all clears fingerprint and tracked state.
@@ -3301,7 +3464,7 @@ relabel_configs:
             .drain_all(&target, 9_000, &mut scratch)
             .to_timeseries();
         assert_eq!(drained.len(), 1);
-        assert!(tracker.last_fingerprint.is_none());
+        assert!(tracker.cache.fingerprint.is_none());
     }
 
     #[test]
@@ -3539,9 +3702,10 @@ relabel_configs:
             ],
             drop_tmp,
         );
-        // Scrape 1: 2 tracked series added, 0 markers.
+        // Scrape 1: all 3 series added (explicitly timestamped ones count
+        // too, like Prometheus' scrape cache), 0 markers.
         assert_eq!(steps[0].1.len(), 0);
-        assert_eq!(steps[0].2, 2);
+        assert_eq!(steps[0].2, 3);
         // Scrape 2: NO false StaleNaN for `m` or `explicit_eq`; 1 newly added
         // (`new_one`).
         assert_eq!(
@@ -4014,5 +4178,113 @@ scrape_configs:
             markers.is_empty(),
             "float/histogram transition for identical labels must not emit StaleNaN: {markers:?}"
         );
+    }
+
+    /// One scrape of `body` through the tracker as the scrape loop drives it
+    /// (`None`: a failed scrape). Returns `(staleness markers, series added)`.
+    fn scrape_series(
+        tracker: &mut SeriesTracker,
+        target: &Target,
+        body: Option<&str>,
+        start_ms: i64,
+    ) -> (usize, usize) {
+        let (markers, added) = match body {
+            Some(body) => {
+                let batch = simulate_scrape(target, body, start_ms);
+                let retained_body = target.track_staleness.then(|| retained(body));
+                tracker.advance_scrape(target, &batch, retained_body, start_ms, !body.is_empty())
+            }
+            None => tracker.advance_scrape(target, &SeriesBatch::default(), None, start_ms, false),
+        };
+        (markers.len(), added)
+    }
+
+    /// `scrape_series_added` counts series not in the target's scrape cache,
+    /// like Prometheus, with staleness tracking on and off: failed and empty
+    /// scrapes keep the cache, so recovery does not report churn.
+    #[test]
+    fn scrape_series_added_follows_the_scrape_cache() {
+        for staleness in [false, true] {
+            let mut target = test_target();
+            target.track_staleness = staleness;
+            let mut tracker = SeriesTracker::new(staleness);
+            let stale = |count: usize| if staleness { count } else { 0 };
+            let mut scrape = |body: Option<&str>, start_ms: i64| {
+                scrape_series(&mut tracker, &target, body, start_ms)
+            };
+
+            // First scrape: everything is new.
+            assert_eq!(
+                scrape(Some("a 1\nb 2\nc 3\n"), 1_000),
+                (0, 3),
+                "{staleness}"
+            );
+            // Identical series set, new values (and order): nothing added.
+            assert_eq!(
+                scrape(Some("c 6\na 4\nb 5\n"), 2_000),
+                (0, 0),
+                "{staleness}"
+            );
+            // `d` appears, `c` vanishes.
+            assert_eq!(
+                scrape(Some("a 7\nb 8\nd 9\n"), 3_000),
+                (stale(1), 1),
+                "{staleness}"
+            );
+            // A failed scrape marks everything stale and adds nothing ...
+            assert_eq!(scrape(None, 4_000), (stale(3), 0), "{staleness}");
+            assert_eq!(scrape(None, 5_000), (0, 0), "{staleness}");
+            // ... and keeps the cache: recovery with the same set adds 0.
+            assert_eq!(
+                scrape(Some("a 1\nb 2\nd 3\n"), 6_000),
+                (0, 0),
+                "{staleness}"
+            );
+            // After another failure only the genuinely new series counts.
+            assert_eq!(scrape(None, 7_000), (stale(3), 0), "{staleness}");
+            assert_eq!(
+                scrape(Some("a 1\nb 2\nd 3\ne 4\n"), 8_000),
+                (0, 1),
+                "{staleness}"
+            );
+            // An empty body is like a failed scrape: no flush.
+            assert_eq!(scrape(Some(""), 9_000), (stale(4), 0), "{staleness}");
+            assert_eq!(
+                scrape(Some("a 1\nb 2\nd 3\ne 4\n"), 10_000),
+                (0, 0),
+                "{staleness}"
+            );
+            // Duplicates count once.
+            assert_eq!(
+                scrape(Some("a 1\nb 2\nd 3\ne 4\nf 5\nf 5\n"), 11_000),
+                (0, 1),
+                "{staleness}"
+            );
+
+            assert_eq!(tracker.tracked_len(), stale(5));
+            assert_eq!(tracker.retained.is_some(), staleness);
+        }
+    }
+
+    /// Series identity is taken on the final labels: a label dropped by
+    /// metric relabeling changing value is not a new series, and a series
+    /// whose final labels change is.
+    #[test]
+    fn scrape_series_added_uses_final_labels_after_metric_relabeling() {
+        for staleness in [false, true] {
+            let mut target = test_target();
+            target.track_staleness = staleness;
+            target.metric_relabel_configs =
+                serde_saphyr::from_str("- action: labeldrop\n  regex: tmp\n")
+                    .expect("valid config");
+            let mut tracker = SeriesTracker::new(staleness);
+            let mut scrape = |body: &str, start_ms: i64| {
+                scrape_series(&mut tracker, &target, Some(body), start_ms).1
+            };
+
+            assert_eq!(scrape("m{a=\"1\",tmp=\"x\"} 1\n", 1_000), 1, "{staleness}");
+            assert_eq!(scrape("m{tmp=\"y\",a=\"1\"} 2\n", 2_000), 0, "{staleness}");
+            assert_eq!(scrape("m{a=\"2\",tmp=\"y\"} 3\n", 3_000), 1, "{staleness}");
+        }
     }
 }
