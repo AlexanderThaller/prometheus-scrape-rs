@@ -201,23 +201,22 @@ async fn run(args: &Args) -> anyhow::Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
 
-    let mut pipeline = load_config(&args.config_file)?;
-    // Lives across reloads so unchanged remote_write endpoints keep their
-    // queues instead of being drained and restarted.
+    let pipeline = load_config(&args.config_file)?;
+    let mut config = pipeline.config;
+    // Both managers live across reloads: unchanged remote_write endpoints
+    // keep their queues, unchanged scrape jobs keep running, and changed
+    // jobs' targets keep their series state.
     let mut remote_writes = remote_write::RemoteWriteManager::default();
+    let (remote_tx, remote_rx) =
+        tokio::sync::watch::channel(remote_writes.apply(pipeline.endpoints));
+    let mut scrapes = scrape::ScrapeManager::new(remote_rx, args.staleness_enable_tracking);
+    scrapes.apply(pipeline.jobs).await;
     loop {
-        let remote_handle = remote_writes.apply(pipeline.endpoints);
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let scrape_tasks = scrape::spawn_prepared_jobs(
-            pipeline.jobs,
-            &remote_handle,
-            &shutdown_rx,
-            args.staleness_enable_tracking,
-        );
+        let (monitor_stop_tx, monitor_stop_rx) = tokio::sync::watch::channel(false);
         let self_monitor = tokio::spawn(self_monitor_loop(
-            Arc::clone(&pipeline.config),
-            remote_handle.clone(),
-            shutdown_rx,
+            Arc::clone(&config),
+            remote_tx.borrow().clone(),
+            monitor_stop_rx,
         ));
         state.ready.store(true, Ordering::Relaxed);
 
@@ -229,44 +228,42 @@ async fn run(args: &Args) -> anyhow::Result<()> {
             &mut sighup,
         )
         .await;
-
-        if matches!(reason, StopReason::Shutdown) {
-            state.ready.store(false, Ordering::Relaxed);
-        }
-        let _ = shutdown_tx.send(true);
-        for task in scrape_tasks {
-            let _ = task.await;
-        }
+        let _ = monitor_stop_tx.send(true);
         let _ = self_monitor.await;
-        // All scrape loops are gone; the manager now holds the only queue
-        // senders. On shutdown it closes them so the senders flush and exit;
-        // on reload, endpoints whose config did not change keep running.
-        drop(remote_handle);
 
-        match reason {
-            StopReason::Shutdown => {
-                shutdown_remote_writes(remote_writes).await;
-                // Stop accepting new connections and let any in-flight
-                // `POST /-/quit` response finish flushing before runtime exit.
-                web_task.abort();
-                state.wait_idle(std::time::Duration::from_secs(1)).await;
-                break;
-            }
+        let next_pipeline = match reason {
             StopReason::Reload(next_pipeline) => {
-                // If SIGINT, SIGTERM, or `POST /-/quit` arrived while draining
-                // the old pipeline, exit now instead of spawning a new pipeline
-                // only to tear it right back down.
+                // If SIGINT, SIGTERM, or `POST /-/quit` arrived meanwhile,
+                // exit now instead of applying a pipeline only to tear it
+                // right back down.
                 if drain_shutdown_pending(&mut sigint, &mut sigterm, &mut lifecycle_rx).await {
-                    state.ready.store(false, Ordering::Relaxed);
-                    shutdown_remote_writes(remote_writes).await;
-                    web_task.abort();
-                    state.wait_idle(std::time::Duration::from_secs(1)).await;
-                    break;
+                    None
+                } else {
+                    Some(next_pipeline)
                 }
-                pipeline = *next_pipeline;
-                info!("restarting scrape pipeline with reloaded configuration");
             }
-        }
+            StopReason::Shutdown => None,
+        };
+        let Some(next_pipeline) = next_pipeline else {
+            state.ready.store(false, Ordering::Relaxed);
+            scrapes.shutdown().await;
+            // The scrape loops are gone; replacing the handle drops the last
+            // queue senders, so the remote-write senders flush and exit.
+            remote_tx.send_replace(remote_write::RemoteWriteHandle::default());
+            shutdown_remote_writes(remote_writes).await;
+            // Stop accepting new connections and let any in-flight
+            // `POST /-/quit` response finish flushing before runtime exit.
+            web_task.abort();
+            state.wait_idle(std::time::Duration::from_secs(1)).await;
+            break;
+        };
+        info!("applying reloaded configuration");
+        let next_pipeline = *next_pipeline;
+        // Swapping the handle drops the previous one, so removed or changed
+        // endpoints drain while their successors wait for them.
+        remote_tx.send_replace(remote_writes.apply(next_pipeline.endpoints));
+        scrapes.apply(next_pipeline.jobs).await;
+        config = next_pipeline.config;
     }
     info!("shutdown complete");
     Ok(())

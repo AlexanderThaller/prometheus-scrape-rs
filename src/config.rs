@@ -337,7 +337,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(from = "RawGlobalConfig")]
 pub struct GlobalConfig {
     pub scrape_interval: PromDuration,
@@ -563,7 +563,7 @@ impl GlobalConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ScrapeConfig {
     #[serde(deserialize_with = "null_as_default")]
@@ -853,7 +853,7 @@ impl ScrapeConfig {
 /// environment — in-cluster service account or `KUBECONFIG` — matching how
 /// Prometheus is deployed by prometheus-operator. The `api_server`,
 /// `kubeconfig_file` and `selectors` fields are not supported.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KubernetesSdConfig {
     /// Required, as in Prometheus ("role missing").
@@ -888,7 +888,7 @@ pub enum KubernetesRole {
     Ingress,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct NamespaceDiscovery {
     /// Discover in the namespace this agent runs in (read from the service
@@ -899,14 +899,14 @@ pub struct NamespaceDiscovery {
     pub names: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AttachMetadata {
     /// Attach `__meta_kubernetes_node_*` labels of the node running the pod.
     pub node: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StaticConfig {
     #[serde(deserialize_with = "null_as_default")]
@@ -915,7 +915,7 @@ pub struct StaticConfig {
     pub labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct FileSdConfig {
     #[serde(deserialize_with = "null_as_default")]
@@ -2240,8 +2240,8 @@ scrape_configs:
         assert!(scrape.authorization.is_none());
         assert!(scrape.bearer_token.is_none());
         assert_eq!(scrape.sample_limit, 0);
-        assert!(scrape.static_configs.is_empty());
-        assert!(scrape.file_sd_configs.is_empty());
+        assert_eq!(scrape.static_configs.len(), 0);
+        assert_eq!(scrape.file_sd_configs.len(), 0);
         assert_eq!(scrape.relabel_configs, [] as [RelabelConfig; 0]);
         assert_eq!(scrape.metric_relabel_configs, [] as [RelabelConfig; 0]);
         assert!(!scrape.tls_config.insecure_skip_verify);

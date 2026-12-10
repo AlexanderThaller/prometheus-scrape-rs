@@ -2,6 +2,7 @@
 //! one jittered scrape loop per target.
 
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     hash::Hasher as _,
     ops::Deref,
@@ -168,39 +169,146 @@ pub fn validate_jobs(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Spawn scrape job tasks from a previously prepared [`PreparedJobs`].
+/// A running scrape job and the configuration it runs with.
+struct RunningJob {
+    config: Arc<ScrapeConfig>,
+    global: GlobalConfig,
+    stop_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
+/// Owns the running scrape jobs across config reloads, like Prometheus'
+/// scrape manager.
 ///
-/// Infallible once [`prepare_jobs`] succeeded and touches no secret/CA files.
-#[must_use]
-pub fn spawn_prepared_jobs(
-    prepared: PreparedJobs,
-    remote_write: &RemoteWriteHandle,
-    shutdown: &watch::Receiver<bool>,
+/// A job whose configuration (including the global section) is unchanged
+/// keeps running untouched: its targets, discovery and series state stay
+/// as they are. A changed job is restarted, and each of its targets takes
+/// over the series state of its predecessor (Prometheus' `restartLoops`
+/// with a reused cache), so `scrape_series_added` and staleness carry on
+/// across the reload. See [`ParkingLot`].
+pub struct ScrapeManager {
+    jobs: HashMap<String, RunningJob>,
+    parking: Arc<ParkingLot>,
+    body_pool: Arc<BodyBufferPool>,
+    remote_write: RemoteWriteRx,
+    shutdown_tx: watch::Sender<bool>,
     track_staleness: bool,
-) -> Vec<JoinHandle<()>> {
-    let body_pool = Arc::new(BodyBufferPool::default());
-    let mut handles = Vec::with_capacity(prepared.jobs.len());
-    for job in prepared.jobs {
-        handles.push(tokio::spawn(run_job(
-            job.job,
-            prepared.global.clone(),
-            job.client,
-            job.http,
-            Arc::clone(&body_pool),
-            Arc::clone(&prepared.external_labels),
-            remote_write.clone(),
-            shutdown.clone(),
+}
+
+impl std::fmt::Debug for ScrapeManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScrapeManager")
+            .field("jobs", &self.jobs.len())
+            .field("parking", &self.parking)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScrapeManager {
+    #[must_use]
+    pub fn new(remote_write: RemoteWriteRx, track_staleness: bool) -> Self {
+        Self {
+            jobs: HashMap::new(),
+            parking: Arc::new(ParkingLot::default()),
+            body_pool: Arc::new(BodyBufferPool::default()),
+            remote_write,
+            shutdown_tx: watch::channel(false).0,
             track_staleness,
-        )));
+        }
     }
-    if prepared.http_clients > 0 {
-        debug!(
-            jobs = handles.len(),
-            http_clients = prepared.http_clients,
-            "scrape jobs initialized with shared HTTP clients"
-        );
+
+    /// Switch to `prepared`: keep unchanged jobs, restart changed ones and
+    /// stop removed ones. Infallible once [`prepare_jobs`] succeeded.
+    pub async fn apply(&mut self, prepared: PreparedJobs) {
+        let mut previous = std::mem::take(&mut self.jobs);
+        let mut stopping = Vec::new();
+        let mut starting = Vec::new();
+        for job in prepared.jobs {
+            let name = job.job.job_name.clone();
+            match previous.remove(&name) {
+                Some(running)
+                    if *running.config == *job.job && running.global == prepared.global =>
+                {
+                    debug!(
+                        job = name,
+                        "scrape configuration unchanged; job keeps running"
+                    );
+                    self.jobs.insert(name, running);
+                }
+                Some(running) => {
+                    info!(job = name, "scrape configuration changed; restarting job");
+                    // Start the new job's discovery before stopping the old
+                    // one, so shared Kubernetes watches are not torn down.
+                    let discovery = crate::sd::watch(&job.job);
+                    let _ = running.stop_tx.send(true);
+                    stopping.push(running.handle);
+                    starting.push((job, Some(discovery)));
+                }
+                None => starting.push((job, None)),
+            }
+        }
+        for (name, removed) in previous {
+            info!(job = name, "scrape job removed");
+            let _ = removed.stop_tx.send(true);
+            stopping.push(removed.handle);
+        }
+        // Old loops park their series state as they stop; only then may
+        // their successors start and take it over.
+        futures::future::join_all(stopping).await;
+        for (job, discovery) in starting {
+            let discovery = discovery.unwrap_or_else(|| crate::sd::watch(&job.job));
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let env = LoopEnv {
+                job: Arc::from(job.job.job_name.as_str()),
+                client: job.client,
+                http: job.http,
+                body_pool: Arc::clone(&self.body_pool),
+                remote_write: self.remote_write.clone(),
+                parking: Arc::clone(&self.parking),
+                shutdown: self.shutdown_tx.subscribe(),
+            };
+            let handle = tokio::spawn(run_job(
+                Arc::clone(&job.job),
+                prepared.global.clone(),
+                Arc::clone(&prepared.external_labels),
+                env,
+                discovery,
+                stop_rx,
+                self.track_staleness,
+            ));
+            self.jobs.insert(
+                job.job.job_name.clone(),
+                RunningJob {
+                    config: job.job,
+                    global: prepared.global.clone(),
+                    stop_tx,
+                    handle,
+                },
+            );
+        }
+        if prepared.http_clients > 0 {
+            debug!(
+                jobs = self.jobs.len(),
+                http_clients = prepared.http_clients,
+                "scrape jobs initialized with shared HTTP clients"
+            );
+        }
     }
-    handles
+
+    /// Stop every job. Pending end-of-run staleness markers are dropped: a
+    /// restarted instance continues the series.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let handles: Vec<_> = self
+            .jobs
+            .into_values()
+            .map(|job| {
+                let _ = job.stop_tx.send(true);
+                job.handle
+            })
+            .collect();
+        futures::future::join_all(handles).await;
+    }
 }
 
 #[must_use]
@@ -218,6 +326,8 @@ pub fn spawn_jobs(
         .collect();
     let mut client_pool = crate::auth::ClientPool::default();
     let body_pool = Arc::new(BodyBufferPool::default());
+    let parking = Arc::new(ParkingLot::default());
+    let remote_write = watch::channel(remote_write.clone()).1;
 
     let mut handles = Vec::with_capacity(config.scrape_configs.len());
     for job in &config.scrape_configs {
@@ -254,14 +364,23 @@ pub fn spawn_jobs(
             accept,
             credentials,
         });
-        handles.push(tokio::spawn(run_job(
-            Arc::new(job.clone()),
-            config.global.clone(),
+        let job = Arc::new(job.clone());
+        let env = LoopEnv {
+            job: Arc::from(job.job_name.as_str()),
             client,
             http,
-            Arc::clone(&body_pool),
+            body_pool: Arc::clone(&body_pool),
+            remote_write: remote_write.clone(),
+            parking: Arc::clone(&parking),
+            shutdown: shutdown.clone(),
+        };
+        let discovery = crate::sd::watch(&job);
+        handles.push(tokio::spawn(run_job(
+            job,
+            config.global.clone(),
             Arc::clone(&external_labels),
-            remote_write.clone(),
+            env,
+            discovery,
             shutdown.clone(),
             track_staleness,
         )));
@@ -279,25 +398,26 @@ pub fn spawn_jobs(
 const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
     reqwest::header::HeaderName::from_static("x-prometheus-scrape-timeout-seconds");
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-job task owns shared pools, client, config and shutdown handles"
-)]
+/// A job's discovery: its current target groups and the guard keeping the
+/// discovery tasks alive.
+type Discovery = (
+    watch::Receiver<Arc<[TargetGroup]>>,
+    crate::sd::DiscoveryGuard,
+);
+
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
-    client: crate::auth::TlsClient,
-    http: Arc<JobHttpConfig>,
-    body_pool: Arc<BodyBufferPool>,
     external_labels: Arc<[Label]>,
-    remote_write: RemoteWriteHandle,
-    mut shutdown: watch::Receiver<bool>,
+    env: LoopEnv,
+    discovery: Discovery,
+    mut stop: watch::Receiver<bool>,
     track_staleness: bool,
 ) {
-    let (mut groups_rx, _sd_tasks) = crate::sd::watch(&job);
+    let (mut groups_rx, _sd_tasks) = discovery;
     // Running scrape loops keyed by target identity. On discovery change,
-    // only removed targets are stopped (emitting staleness markers when
-    // tracking is on) and only new ones started; unchanged targets keep
+    // only removed targets are stopped (parking their series state, see
+    // [`ParkingLot`]) and only new ones started; unchanged targets keep
     // their series intact.
     let mut running: std::collections::HashMap<u64, RunningTarget> =
         std::collections::HashMap::new();
@@ -328,11 +448,8 @@ async fn run_job(
                 let (removed_tx, removed_rx) = watch::channel(false);
                 let handle = tokio::spawn(scrape_loop(
                     Arc::new(target),
-                    client.clone(),
-                    Arc::clone(&http),
-                    Arc::clone(&body_pool),
-                    remote_write.clone(),
-                    shutdown.clone(),
+                    env.clone(),
+                    stop.clone(),
                     removed_rx,
                 ));
                 RunningTarget { removed_tx, handle }
@@ -346,27 +463,156 @@ async fn run_job(
 
         let discovery_closed = tokio::select! {
             changed = groups_rx.changed() => changed.is_err(),
-            _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = stop.wait_for(|stop| *stop) => break,
         };
         if discovery_closed {
             // Static-only job: discovery never changes again.
-            let _ = shutdown.wait_for(|stop| *stop).await;
+            let _ = stop.wait_for(|stop| *stop).await;
             break;
         }
     }
-    // Process shutdown: loops exit via the shutdown signal WITHOUT staleness
-    // markers — a replacement instance continues these series and markers
-    // would punch holes into them during rollouts.
+    // Job stopped: every loop parks its series state (for a restarted job's
+    // loops, or end-of-run markers if the job is gone). On process shutdown
+    // nothing is parked and no markers are written — a replacement instance
+    // continues these series and markers would punch holes into them
+    // during rollouts.
     for (_, target) in running {
         let _ = target.handle.await;
     }
 }
 
 struct RunningTarget {
-    /// Signals "this target left the target set": the loop emits staleness
-    /// markers for everything it wrote (when tracking is on), then exits.
+    /// Signals "this target left the target set": the loop parks its series
+    /// state (see [`ParkingLot`]) and exits.
     removed_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
+}
+
+/// The current remote-write handle. A reload swaps it in place, so scrape
+/// loops that keep running pick up the new endpoints.
+pub type RemoteWriteRx = watch::Receiver<RemoteWriteHandle>;
+
+/// The series state a stopped scrape loop leaves behind.
+struct ParkedLoop {
+    ticket: u64,
+    tracker: SeriesTracker,
+    report_emitted: bool,
+    /// Scrape timestamp of the loop's last scrape.
+    last_start_ms: i64,
+}
+
+/// Series state of scrape loops that stopped — target removed, job changed
+/// or removed by a reload — keyed by job and the target's
+/// [`Target::delivery_key`].
+///
+/// A loop that starts for the same key takes the state over, like
+/// Prometheus reusing a target's scrape cache across a reload, so
+/// `scrape_series_added` and staleness continue where the old loop left off.
+/// Unclaimed state is dropped after Prometheus' end-of-run delay (two
+/// intervals plus 10%), with staleness markers (when tracking is on)
+/// timestamped at the first scrape that did not happen. A target that comes
+/// back within that window (a readiness blip, an endpoint flap) therefore
+/// gets no markers.
+#[derive(Default)]
+pub struct ParkingLot {
+    entries: Mutex<HashMap<(Arc<str>, u64), ParkedLoop>>,
+    next_ticket: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for ParkingLot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParkingLot")
+            .field("parked", &self.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ParkingLot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(Arc<str>, u64), ParkedLoop>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Park a stopped loop's state; returns the ticket its timer redeems.
+    /// A second loop parking under the same key replaces the first.
+    fn park(
+        &self,
+        job: &Arc<str>,
+        key: u64,
+        tracker: SeriesTracker,
+        report_emitted: bool,
+        last_start_ms: i64,
+    ) -> u64 {
+        let ticket = self
+            .next_ticket
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lock().insert(
+            (Arc::clone(job), key),
+            ParkedLoop {
+                ticket,
+                tracker,
+                report_emitted,
+                last_start_ms,
+            },
+        );
+        ticket
+    }
+
+    /// Take over the state parked for `key`, if any.
+    fn claim(&self, job: &Arc<str>, key: u64) -> Option<ParkedLoop> {
+        self.lock().remove(&(Arc::clone(job), key))
+    }
+
+    /// Take the state back for its end-of-run markers, unless it was
+    /// claimed (or replaced) meanwhile.
+    fn expire(&self, job: &Arc<str>, key: u64, ticket: u64) -> Option<ParkedLoop> {
+        let mut entries = self.lock();
+        let entry = (Arc::clone(job), key);
+        if entries.get(&entry)?.ticket != ticket {
+            return None;
+        }
+        entries.remove(&entry)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// When a stopped loop's end-of-run staleness markers are due, like
+/// Prometheus' `endOfRunStaleness`: the markers carry the time of the next
+/// scrape that would have happened, and are sent one more interval plus 10%
+/// later, when a re-created target would have scraped and taken the state
+/// over. Returns `(stale_ms, delay from now)`.
+fn end_of_run_schedule(last_start_ms: i64, now_ms: i64, interval: Duration) -> (i64, Duration) {
+    let interval_ms = i64::try_from(interval.as_millis())
+        .unwrap_or(i64::MAX)
+        .max(1);
+    let elapsed = now_ms.saturating_sub(last_start_ms).max(0);
+    let stale_ms =
+        last_start_ms.saturating_add((elapsed / interval_ms + 1).saturating_mul(interval_ms));
+    let until_stale = u64::try_from(stale_ms.saturating_sub(now_ms)).unwrap_or(0);
+    (
+        stale_ms,
+        Duration::from_millis(until_stale) + interval + interval / 10,
+    )
+}
+
+/// Everything a scrape loop shares with its job.
+#[derive(Clone)]
+struct LoopEnv {
+    job: Arc<str>,
+    client: crate::auth::TlsClient,
+    http: Arc<JobHttpConfig>,
+    body_pool: Arc<BodyBufferPool>,
+    remote_write: RemoteWriteRx,
+    parking: Arc<ParkingLot>,
+    /// Process shutdown: pending end-of-run markers are abandoned, like
+    /// Prometheus does when its context is cancelled (a restarted instance
+    /// continues the series).
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Initial body buffer for a response that announces no `Content-Length`
@@ -1178,14 +1424,23 @@ fn first_scrape_delay(interval: Duration, hash: u64, now: std::time::SystemTime)
 
 async fn scrape_loop(
     target: Arc<Target>,
-    client: crate::auth::TlsClient,
-    http: Arc<JobHttpConfig>,
-    body_pool: Arc<BodyBufferPool>,
-    remote_write: RemoteWriteHandle,
-    mut shutdown: watch::Receiver<bool>,
+    env: LoopEnv,
+    mut stop: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
 ) {
     let interval = target.interval.max(Duration::from_millis(1));
+    let key = target.delivery_key();
+    // Take over the series state a previous loop for this target left
+    // behind (target flap, job changed by a reload).
+    let mut state = env
+        .parking
+        .claim(&env.job, key)
+        .unwrap_or_else(|| ParkedLoop {
+            ticket: 0,
+            tracker: SeriesTracker::new(target.track_staleness),
+            report_emitted: false,
+            last_start_ms: i64::MIN,
+        });
     let first_delay = first_scrape_delay(
         interval,
         target_phase_hash(&target),
@@ -1193,8 +1448,8 @@ async fn scrape_loop(
     );
     tokio::select! {
         biased;
-        _ = shutdown.wait_for(|stop| *stop) => return,
-        _ = removed.wait_for(|gone| *gone) => return,
+        _ = stop.wait_for(|stop| *stop) => return park_loop(&target, &env, state),
+        _ = removed.wait_for(|gone| *gone) => return park_loop(&target, &env, state),
         () = tokio::time::sleep(first_delay) => {}
     }
 
@@ -1205,43 +1460,23 @@ async fn scrape_loop(
     // goes down (and one when it recovers), not one per interval.
     let mut last_error: Option<String> = None;
     let mut failures = 0u64;
-    // Series identities of the previous scrape, for `scrape_series_added`
-    // and (with tracking on) staleness markers. Series carrying explicit
-    // exposition timestamps are exempt from staleness, matching Prometheus.
-    // With tracking off: no retained body, no markers.
-    let mut tracker = SeriesTracker::new(target.track_staleness);
-    let mut report_emitted = false;
+    // `state.tracker`: series identities of the previous scrape, for
+    // `scrape_series_added` and (with tracking on) staleness markers. Series
+    // carrying explicit exposition timestamps are exempt from staleness,
+    // matching Prometheus. With tracking off: no retained body, no markers.
     let mut scratch = ScrapeScratch::default();
     loop {
         tokio::select! {
             biased;
-            _ = shutdown.wait_for(|stop| *stop) => return,
-            _ = removed.wait_for(|gone| *gone) => {
-                emit_removed_markers(
-                    &mut tracker,
-                    &target,
-                    report_emitted,
-                    &mut scratch,
-                    &remote_write,
-                );
-                return;
-            }
+            _ = stop.wait_for(|stop| *stop) => return park_loop(&target, &env, state),
+            _ = removed.wait_for(|gone| *gone) => return park_loop(&target, &env, state),
             _ = ticker.tick() => {}
         }
-        let Some(outcome) = (tokio::select! {
+        let outcome = tokio::select! {
             biased;
-            _ = shutdown.wait_for(|stop| *stop) => return,
-            _ = removed.wait_for(|gone| *gone) => None,
-            outcome = scrape_once(&target, &client, &http, &body_pool, &mut scratch) => Some(outcome),
-        }) else {
-            emit_removed_markers(
-                &mut tracker,
-                &target,
-                report_emitted,
-                &mut scratch,
-                &remote_write,
-            );
-            return;
+            _ = stop.wait_for(|stop| *stop) => return park_loop(&target, &env, state),
+            _ = removed.wait_for(|gone| *gone) => return park_loop(&target, &env, state),
+            outcome = scrape_once(&target, &env.client, &env.http, &env.body_pool, &mut scratch) => outcome,
         };
         crate::telemetry::METRICS.scrapes_total.inc();
         if outcome.error.is_some() {
@@ -1254,11 +1489,12 @@ async fn scrape_loop(
             &mut failures,
         );
         last_error = outcome.error;
+        state.last_start_ms = outcome.start_ms;
 
         let mut batch = outcome.series;
         let mut report_values = outcome.report_values;
-        let fingerprint = tracker.drop_duplicate_series(&mut batch);
-        let (markers, added) = tracker.advance_scrape(
+        let fingerprint = state.tracker.drop_duplicate_series(&mut batch);
+        let (markers, added) = state.tracker.advance_scrape(
             &target,
             &batch,
             outcome.retained_body,
@@ -1274,7 +1510,7 @@ async fn scrape_loop(
             if !markers.is_empty() {
                 batch.append_batch(&markers, &mut scratch.interner, &mut scratch.remap);
             }
-            report_emitted = true;
+            state.report_emitted = true;
         }
         append_report_series(
             &mut batch,
@@ -1284,24 +1520,65 @@ async fn scrape_loop(
             &mut scratch.interner,
             &mut scratch.line_labels,
         );
-        remote_write.send_batch(target.delivery_key(), batch);
+        env.remote_write.borrow().send_batch(key, batch);
     }
 }
 
+/// A scrape loop stops (target removed, job stopped or changed): park its
+/// series state for a successor and schedule the end-of-run staleness
+/// markers for when none shows up. A loop that never scraped leaves
+/// nothing (Prometheus: no markers without a scrape).
+fn park_loop(target: &Arc<Target>, env: &LoopEnv, mut state: ParkedLoop) {
+    if state.last_start_ms == i64::MIN || *env.shutdown.borrow() {
+        return;
+    }
+    state.tracker.pin_target(target);
+    let key = target.delivery_key();
+    let (stale_ms, delay) = end_of_run_schedule(state.last_start_ms, now_ms(), target.interval);
+    let ticket = env.parking.park(
+        &env.job,
+        key,
+        state.tracker,
+        state.report_emitted,
+        state.last_start_ms,
+    );
+    let target = Arc::clone(target);
+    let env = env.clone();
+    tokio::spawn(async move {
+        let mut shutdown = env.shutdown.clone();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        let Some(mut parked) = env.parking.expire(&env.job, key, ticket) else {
+            // Taken over by a new loop for the same target.
+            return;
+        };
+        emit_end_of_run_markers(
+            &mut parked.tracker,
+            &target,
+            parked.report_emitted,
+            stale_ms,
+            &env.remote_write,
+        );
+    });
+}
+
 /// Emit staleness markers for all series (and report metrics) previously
-/// written by a target that has left the target set.
-fn emit_removed_markers(
+/// written by a target that has left the target set and did not come back.
+fn emit_end_of_run_markers(
     tracker: &mut SeriesTracker,
     target: &Target,
     report_emitted: bool,
-    scratch: &mut ScrapeScratch,
-    remote_write: &RemoteWriteHandle,
+    timestamp: i64,
+    remote_write: &RemoteWriteRx,
 ) {
     if !tracker.staleness {
         return;
     }
-    let timestamp = now_ms();
-    let mut markers = tracker.drain_all(target, timestamp, scratch);
+    let mut scratch = ScrapeScratch::default();
+    let mut markers = tracker.drain_all(target, timestamp, &mut scratch);
     if report_emitted {
         append_report_series(
             &mut markers,
@@ -1315,9 +1592,11 @@ fn emit_removed_markers(
     debug!(
         url = target.url,
         series = markers.len(),
-        "target removed; staleness markers sent"
+        "target gone; end-of-run staleness markers sent"
     );
-    remote_write.send_batch(target.delivery_key(), markers);
+    remote_write
+        .borrow()
+        .send_batch(target.delivery_key(), markers);
 }
 
 fn log_scrape_transition(
@@ -1578,6 +1857,10 @@ struct RetainedScrape {
     compressed: Box<[u8]>,
     format: BodyFormat,
     start_ms: i64,
+    /// The target whose pipeline produced this body's series, once the
+    /// tracker has been handed to another target (a reload may have changed
+    /// relabeling). `None`: the caller's target.
+    derived_by: Option<Arc<Target>>,
 }
 
 impl SeriesTracker {
@@ -1779,6 +2062,7 @@ impl SeriesTracker {
                             compressed: Box::from(compressed),
                             format: body.format,
                             start_ms,
+                            derived_by: None,
                         }),
                         Err(err) => {
                             warn!(
@@ -1791,6 +2075,16 @@ impl SeriesTracker {
                     };
                 }
             }
+        }
+    }
+
+    /// Record that the retained body was produced by `target`, before the
+    /// tracker moves to a loop whose target (and pipeline) may differ.
+    fn pin_target(&mut self, target: &Arc<Target>) {
+        if let Some(retained) = &mut self.retained {
+            retained
+                .derived_by
+                .get_or_insert_with(|| Arc::clone(target));
         }
     }
 
@@ -1838,6 +2132,7 @@ impl SeriesTracker {
             scratch.interner.clear();
             return SeriesBatch::default();
         };
+        let target = retained.derived_by.as_deref().unwrap_or(target);
         // The body compressed cleanly when it was retained; failures from
         // here on would be determinism bugs.
         let Ok(body) = snap::raw::Decoder::new().decompress_vec(&retained.compressed) else {
@@ -3325,6 +3620,290 @@ mod tests {
     }
 
     #[test]
+    fn end_of_run_markers_wait_for_the_next_scrape_plus_an_interval() {
+        let interval = Duration::from_secs(1);
+        // Stopped 500ms after its last scrape: the next scrape would have
+        // been at 2000, and the markers go out at 2000 + 1s + 100ms.
+        assert_eq!(
+            end_of_run_schedule(1_000, 1_500, interval),
+            (2_000, Duration::from_millis(1_600))
+        );
+        // Stopped mid-way through a missed tick: the next one counts.
+        assert_eq!(
+            end_of_run_schedule(1_000, 2_500, interval),
+            (3_000, Duration::from_millis(1_600))
+        );
+    }
+
+    #[test]
+    fn handed_over_tracker_rederives_with_the_old_pipeline() {
+        // The old loop dropped `x` by metric relabeling; the new one (after
+        // a reload) does not. Markers for the old series must still carry
+        // what was sent, so they are re-derived with the old target.
+        let mut old = test_target();
+        old.metric_relabel_configs =
+            serde_saphyr::from_str("- regex: x\n  action: labeldrop\n").expect("valid config");
+        let old = Arc::new(old);
+        let new = Arc::new(test_target());
+
+        let mut tracker = SeriesTracker::new(true);
+        let body1 = "m{x=\"1\"} 1\nn 1\n";
+        let batch1 = simulate_scrape(&old, body1, 1_000);
+        assert!(
+            tracker
+                .advance(&old, &batch1, Some(retained(body1)), 1_000)
+                .is_empty()
+        );
+        tracker.pin_target(&old);
+
+        let body2 = "n 1\n";
+        let batch2 = simulate_scrape(&new, body2, 2_000);
+        let markers = tracker
+            .advance(&new, &batch2, Some(retained(body2)), 2_000)
+            .to_timeseries();
+        assert_eq!(markers.len(), 1);
+        assert!(
+            markers[0]
+                .labels
+                .iter()
+                .any(|l| l.name == "__name__" && l.value == "m")
+        );
+        assert!(markers[0].labels.iter().all(|l| l.name != "x"));
+    }
+
+    /// A loop state that has scraped `body` once at `start_ms`.
+    fn scraped_state(target: &Arc<Target>, body: &str, start_ms: i64) -> ParkedLoop {
+        let mut tracker = SeriesTracker::new(true);
+        let batch = simulate_scrape(target, body, start_ms);
+        tracker.advance(target, &batch, Some(retained(body)), start_ms);
+        ParkedLoop {
+            ticket: 0,
+            tracker,
+            report_emitted: true,
+            last_start_ms: start_ms,
+        }
+    }
+
+    fn marker_names(batches: &[Arc<SeriesBatch>]) -> Vec<String> {
+        let mut names: Vec<String> = batches
+            .iter()
+            .flat_map(|batch| batch.to_timeseries())
+            .filter(|series| crate::model::is_stale_nan(series.sample.value))
+            .filter_map(|series| {
+                series
+                    .labels
+                    .iter()
+                    .find(|label| label.name == "__name__")
+                    .map(|label| label.value.to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_target_that_does_not_come_back_gets_delayed_markers() {
+        let mut target = test_target();
+        target.interval = Duration::from_millis(20);
+        let target = Arc::new(target);
+        let (remote_write, mut captured) = crate::remote_write::capture_handle();
+        let (env, _shutdown) = test_env(remote_write, Arc::new(test_http()));
+
+        let start = now_ms();
+        park_loop(&target, &env, scraped_state(&target, "a 1\nb 1\n", start));
+        // Nothing yet: a re-created target could still take over.
+        assert_eq!(captured.drain().len(), 0);
+        assert_eq!(env.parking.len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let batches = captured.drain();
+        // The two series plus the five report series.
+        assert_eq!(
+            marker_names(&batches),
+            [
+                "a",
+                "b",
+                "scrape_duration_seconds",
+                "scrape_samples_post_metric_relabeling",
+                "scrape_samples_scraped",
+                "scrape_series_added",
+                "up",
+            ]
+        );
+        // Timestamped at the first scrape that did not happen.
+        let timestamps: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| batch.to_timeseries())
+            .map(|series| series.sample.timestamp)
+            .collect();
+        assert!(
+            timestamps
+                .iter()
+                .all(|&ts| ts == timestamps[0] && ts > start),
+            "{timestamps:?}"
+        );
+        assert_eq!(env.parking.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_comes_back_takes_over_without_markers() {
+        let mut target = test_target();
+        target.interval = Duration::from_millis(20);
+        let target = Arc::new(target);
+        let (remote_write, mut captured) = crate::remote_write::capture_handle();
+        let (env, _shutdown) = test_env(remote_write, Arc::new(test_http()));
+
+        park_loop(&target, &env, scraped_state(&target, "a 1\n", now_ms()));
+        let claimed = env.parking.claim(&env.job, target.delivery_key());
+        assert!(claimed.is_some_and(|state| state.report_emitted));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(captured.drain().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_abandons_pending_markers() {
+        let mut target = test_target();
+        target.interval = Duration::from_millis(20);
+        let target = Arc::new(target);
+        let (remote_write, mut captured) = crate::remote_write::capture_handle();
+        let (env, shutdown) = test_env(remote_write, Arc::new(test_http()));
+
+        park_loop(&target, &env, scraped_state(&target, "a 1\n", now_ms()));
+        let _ = shutdown.send(true);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(captured.drain().len(), 0);
+    }
+
+    /// Serve `body` as a text exposition on every request; returns the
+    /// address and a request counter.
+    async fn serve_metrics(body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let counter = Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \
+                             {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if conn.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    fn manager_config(addr: &str, job_extra: &str) -> crate::config::Config {
+        serde_saphyr::from_str(&format!(
+            "scrape_configs:\n  - job_name: a\n    scrape_interval: 50ms\n    scrape_timeout: \
+             40ms\n{job_extra}    static_configs:\n      - targets: ['{addr}']\n"
+        ))
+        .expect("valid config")
+    }
+
+    /// Latest value of `name` among non-stale samples, and whether any
+    /// staleness marker was sent.
+    fn latest(batches: &[Arc<SeriesBatch>], name: &str) -> (Option<f64>, bool) {
+        let mut value = None;
+        let mut stale = false;
+        for series in batches.iter().flat_map(|batch| batch.to_timeseries()) {
+            if crate::model::is_stale_nan(series.sample.value) {
+                stale = true;
+            } else if series
+                .labels
+                .iter()
+                .any(|label| label.name == "__name__" && label.value == name)
+            {
+                value = Some(series.sample.value);
+            }
+        }
+        (value, stale)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reloads_keep_unchanged_jobs_and_hand_series_state_to_changed_ones() {
+        let (addr, hits) = serve_metrics("m 1\n").await;
+        let (remote_write, mut captured) = crate::remote_write::capture_handle();
+        let mut manager = ScrapeManager::new(watch::channel(remote_write).1, true);
+        let wait_for_scrapes = |n: usize| {
+            let hits = Arc::clone(&hits);
+            async move {
+                let target = hits.load(std::sync::atomic::Ordering::SeqCst) + n;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while hits.load(std::sync::atomic::Ordering::SeqCst) < target {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("target scraped");
+            }
+        };
+
+        let config = manager_config(&addr, "");
+        manager.apply(prepare_jobs(&config).expect("prepare")).await;
+        wait_for_scrapes(2).await;
+        let first = manager.jobs["a"].handle.id();
+        assert_eq!(latest(&captured.drain(), "m"), (Some(1.0), false));
+
+        // Unchanged: the job keeps running.
+        manager.apply(prepare_jobs(&config).expect("prepare")).await;
+        assert_eq!(manager.jobs["a"].handle.id(), first);
+
+        // Changed: restarted, and the target takes over its series state, so
+        // nothing counts as added and nothing goes stale.
+        let changed = manager_config(&addr, "    sample_limit: 1000\n");
+        manager
+            .apply(prepare_jobs(&changed).expect("prepare"))
+            .await;
+        assert_ne!(manager.jobs["a"].handle.id(), first);
+        wait_for_scrapes(3).await;
+        let batches = captured.drain();
+        let added: Vec<f64> = batches
+            .iter()
+            .flat_map(|batch| batch.to_timeseries())
+            .filter(|series| {
+                series
+                    .labels
+                    .iter()
+                    .any(|label| label.name == "__name__" && label.value == "scrape_series_added")
+            })
+            .map(|series| series.sample.value)
+            .collect();
+        assert!(
+            !added.is_empty() && added.iter().all(|&value| value == 0.0),
+            "{added:?}"
+        );
+        assert!(!latest(&batches, "m").1, "no staleness markers");
+        assert_eq!(manager.parking.len(), 0);
+
+        // Removed: markers once the end-of-run delay has passed.
+        let empty: crate::config::Config = serde_saphyr::from_str("{}").expect("valid config");
+        manager.apply(prepare_jobs(&empty).expect("prepare")).await;
+        assert!(manager.jobs.is_empty());
+        assert_eq!(manager.parking.len(), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(latest(&captured.drain(), "m"), (None, true));
+        assert_eq!(manager.parking.len(), 0);
+        manager.shutdown().await;
+    }
+
+    #[test]
     fn staleness_rederivation_respects_metric_relabeling() {
         // Series dropped by metric relabeling never entered the sent batch;
         // re-derivation applies the same rules, so they get no markers.
@@ -4252,6 +4831,33 @@ relabel_configs:
         );
     }
 
+    fn test_http() -> JobHttpConfig {
+        JobHttpConfig {
+            accept: reqwest::header::HeaderValue::from_static("text/plain"),
+            credentials: Credentials::default(),
+        }
+    }
+
+    /// A scrape loop environment sending to `remote_write`; the returned
+    /// sender is the process shutdown signal.
+    fn test_env(
+        remote_write: RemoteWriteHandle,
+        http: Arc<JobHttpConfig>,
+    ) -> (LoopEnv, watch::Sender<bool>) {
+        crate::auth::ensure_crypto_provider();
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let env = LoopEnv {
+            job: Arc::from("test"),
+            client: reqwest::Client::new().into(),
+            http,
+            body_pool: Arc::new(BodyBufferPool::default()),
+            remote_write: watch::channel(remote_write).1,
+            parking: Arc::new(ParkingLot::default()),
+            shutdown,
+        };
+        (env, shutdown_tx)
+    }
+
     #[tokio::test]
     async fn scrape_loop_cancels_inflight_scrape_on_target_removal() {
         // nextest runs each test in its own process, so no other test has
@@ -4272,19 +4878,12 @@ relabel_configs:
             accept: reqwest::header::HeaderValue::from_static("text/plain"),
             credentials: Credentials::default(),
         });
-        let (remote_write, _rw_tasks) = crate::remote_write::spawn(&[]).expect("noop remote_write");
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (remote_write, _captured) = crate::remote_write::capture_handle();
+        let (env, _shutdown_tx) = test_env(remote_write, http);
+        let (_stop_tx, stop_rx) = watch::channel(false);
         let (removed_tx, removed_rx) = watch::channel(false);
 
-        let handle = tokio::spawn(scrape_loop(
-            Arc::new(target),
-            reqwest::Client::new().into(),
-            http,
-            Arc::new(BodyBufferPool::default()),
-            remote_write,
-            shutdown_rx,
-            removed_rx,
-        ));
+        let handle = tokio::spawn(scrape_loop(Arc::new(target), env, stop_rx, removed_rx));
 
         // Wait until the scrape loop actually connects and hangs waiting for a
         // response body (keeping `_conn` alive so the server never closes it).

@@ -102,12 +102,45 @@ impl EndpointQueue {
 }
 
 /// Cheap-to-clone handle used by scrape loops to fan samples out to all
-/// configured remote-write endpoints.
-#[derive(Debug, Clone)]
+/// configured remote-write endpoints. The default handle has no endpoints.
+#[derive(Debug, Clone, Default)]
 pub struct RemoteWriteHandle {
     queues: Vec<EndpointQueue>,
     /// Total series dropped because an endpoint queue was full.
     dropped: Arc<AtomicU64>,
+}
+
+/// Batches sent through a [`capture_handle`], for tests.
+#[cfg(test)]
+pub(crate) struct CapturedBatches(mpsc::UnboundedReceiver<QueuedBatch>);
+
+#[cfg(test)]
+impl CapturedBatches {
+    /// Every batch sent so far.
+    pub(crate) fn drain(&mut self) -> Vec<Arc<SeriesBatch>> {
+        std::iter::from_fn(|| self.0.try_recv().ok())
+            .map(|queued| queued.batch)
+            .collect()
+    }
+}
+
+/// A handle with one unbounded queue that the caller reads directly.
+#[cfg(test)]
+pub(crate) fn capture_handle() -> (RemoteWriteHandle, CapturedBatches) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queue = EndpointQueue {
+        name: Arc::from("capture"),
+        tx,
+        queued: Arc::new(AtomicUsize::new(0)),
+        limit: usize::MAX,
+    };
+    (
+        RemoteWriteHandle {
+            queues: vec![queue],
+            dropped: Arc::new(AtomicU64::new(0)),
+        },
+        CapturedBatches(rx),
+    )
 }
 
 impl RemoteWriteHandle {
@@ -308,9 +341,9 @@ impl RemoteWriteManager {
     /// Switch to `prepared`, reusing running senders with an identical
     /// configuration, and return a handle to the new set.
     ///
-    /// Every handle from a previous `apply` must be dropped before calling
-    /// this: a removed endpoint only finishes draining once no handle can
-    /// enqueue to it anymore.
+    /// Drop every handle from the previous `apply` promptly afterwards: a
+    /// removed or changed endpoint only finishes draining (and its
+    /// successor only starts) once no handle can enqueue to it anymore.
     pub fn apply(&mut self, prepared: PreparedEndpoints) -> RemoteWriteHandle {
         let mut previous = std::mem::take(&mut self.running);
         let slots: Vec<_> = prepared
