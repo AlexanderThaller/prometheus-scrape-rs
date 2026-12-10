@@ -34,6 +34,7 @@ use k8s_openapi::api::{
         PodSpec,
         PodStatus,
         Service,
+        ServiceSpec,
     },
     discovery::v1::EndpointSlice,
 };
@@ -675,7 +676,13 @@ impl StripForDiscovery for Service {
     fn strip_for_discovery(&mut self) {
         self.metadata.managed_fields = None;
         self.metadata.finalizers = None;
-        self.spec = None;
+        // Only the IP family fields are read: the endpointslice role skips
+        // the secondary slice of a dual-stack service.
+        self.spec = self.spec.take().map(|spec| ServiceSpec {
+            ip_family_policy: spec.ip_family_policy,
+            ip_families: spec.ip_families,
+            ..ServiceSpec::default()
+        });
         self.status = None;
     }
 }
@@ -950,7 +957,9 @@ mod tests {
         assert!(pod.spec.as_ref().expect("spec").containers[0].env.is_none());
         assert!(node.spec.is_none());
         assert!(node.status.is_none());
-        assert!(service.spec.is_none());
+        let spec = service.spec.as_ref().expect("spec");
+        assert!(spec.ports.is_none());
+        assert!(spec.selector.is_none());
         assert!(
             slice.endpoints.as_ref().expect("endpoints")[0]
                 .hints

@@ -292,8 +292,16 @@ impl Config {
                 anyhow::bail!("found multiple remote_write configs with name {name:?}");
             }
         }
-        for remote_write in &self.remote_write {
+        for (i, remote_write) in self.remote_write.iter().enumerate() {
             remote_write.validate()?;
+            // Like Prometheus' `WriteStorage.ApplyConfig`: two identical
+            // entries would send every sample twice.
+            if self.remote_write[..i].contains(remote_write) {
+                anyhow::bail!(
+                    "duplicate remote write configs are not allowed, found duplicate for URL: {}",
+                    redact_url_str(&remote_write.url)
+                );
+            }
         }
         Ok(())
     }
@@ -748,8 +756,19 @@ impl ScrapeConfig {
             &self.static_configs,
             self.name_validation(global),
             &self.job_name,
+            // Like Prometheus: with relabeling, a URL-looking target may be
+            // rewritten (blackbox `__param_target`); the final `__address__`
+            // is checked per target instead.
+            self.relabel_configs.is_empty(),
         )?;
         for file_sd in &self.file_sd_configs {
+            if let Some(name) = file_sd.files.iter().find(|name| !is_file_sd_name(name)) {
+                anyhow::bail!(
+                    "scrape config {:?}: file_sd_configs: path name {name:?} is not valid for \
+                     file discovery",
+                    self.job_name
+                );
+            }
             validate_positive_duration(
                 "file_sd_configs.refresh_interval",
                 file_sd.refresh_interval.as_duration(),
@@ -788,12 +807,13 @@ impl ScrapeConfig {
 /// Prometheus is deployed by prometheus-operator. The `api_server`,
 /// `kubeconfig_file` and `selectors` fields are not supported.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct KubernetesSdConfig {
+    /// Required, as in Prometheus ("role missing").
     pub role: KubernetesRole,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub namespaces: NamespaceDiscovery,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub attach_metadata: AttachMetadata,
 }
 
@@ -1122,6 +1142,16 @@ impl QueueConfig {
 
 /// Reject zero or absurdly huge durations (> 365 days) that would panic
 /// `tokio::time::interval` or overflow `Instant::now() + period`.
+/// Whether `name` is a valid `file_sd_configs` pattern: a `.json`, `.yml` or
+/// `.yaml` file, with at most one `*`, in the last path segment. Prometheus'
+/// `patFileSDName`.
+fn is_file_sd_name(name: &str) -> bool {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[^*]*(\*[^/]*)?\.(json|yml|yaml|JSON|YML|YAML)$").expect("valid regex")
+    });
+    PATTERN.is_match(name)
+}
+
 fn validate_positive_duration(field: &str, dur: Duration) -> anyhow::Result<()> {
     const MAX_DURATION: Duration = Duration::from_hours(8760);
     if dur.is_zero() {
@@ -1167,6 +1197,7 @@ fn validate_static_configs(
     static_configs: &[StaticConfig],
     name_validation: NameValidationScheme,
     job_name: &str,
+    check_addresses: bool,
 ) -> anyhow::Result<()> {
     for static_config in static_configs {
         for target in &static_config.targets {
@@ -1175,7 +1206,7 @@ fn validate_static_configs(
             }
             // A target is a `host:port` address; a URL here would be scraped as
             // a nonsensical host. Same check as Prometheus.
-            if target.contains('/') {
+            if check_addresses && target.contains('/') {
                 anyhow::bail!(
                     "scrape config {job_name:?}: static target {target:?} is not a valid hostname \
                      (targets are host:port; set scheme and metrics_path separately)"
@@ -1730,11 +1761,37 @@ scrape_configs:
     }
 
     #[test]
+    fn rejects_identical_remote_write_configs() {
+        let err = parse_yaml(
+            "remote_write:\n  - url: http://user:secret@r/api/v1/write\n  - url: \
+             http://user:secret@r/api/v1/write\n",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("duplicate remote write configs"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        // Same URL, different settings (e.g. one tenant each) is fine.
+        parse_yaml(
+            "remote_write:\n  - url: http://r/api/v1/write\n    headers: {X-Scope-OrgID: a}\n  \
+             - url: http://r/api/v1/write\n    headers: {X-Scope-OrgID: b}\n",
+        )
+        .expect("distinct configs for one URL are allowed");
+    }
+
+    #[test]
     fn rejects_url_as_static_target() {
         let yaml = "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: \
                     ['ok:9100', 'http://bad/metrics']\n";
         let err = parse_yaml(yaml).expect_err("must be rejected").to_string();
         assert!(err.contains("not a valid hostname"), "{err}");
+        // With relabel_configs the check is left to the final __address__
+        // (the blackbox exporter pattern), as in Prometheus.
+        parse_yaml(
+            "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: \
+             ['https://example.com/health']\n    relabel_configs:\n      - target_label: \
+             __address__\n        replacement: 127.0.0.1:9115\n",
+        )
+        .expect("URL targets are allowed when relabeling may rewrite them");
         parse_yaml(
             "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: ['ok:9100', \
              '[::1]:9100']\n",
@@ -1860,6 +1917,54 @@ kubernetes_sd_configs:
             vec!["monitoring", "default"]
         );
         assert!(config.kubernetes_sd_configs[1].attach_metadata.node);
+    }
+
+    #[test]
+    fn file_sd_patterns_must_name_json_or_yaml_files() {
+        for valid in [
+            "/etc/sd/*.json",
+            "targets.yml",
+            "/etc/sd/a*b.YAML",
+            "/x/y.yaml",
+        ] {
+            assert!(is_file_sd_name(valid), "{valid:?} must be accepted");
+        }
+        for invalid in [
+            "/etc/sd/*",
+            "targets.txt",
+            "/etc/*/x.json",
+            "/etc/sd/**.json.bak",
+        ] {
+            assert!(!is_file_sd_name(invalid), "{invalid:?} must be rejected");
+        }
+        let yaml = "
+job_name: files
+file_sd_configs:
+  - files: ['/etc/sd/*']
+";
+        let config: ScrapeConfig = serde_saphyr::from_str(yaml).expect("must parse");
+        let err = config
+            .validate(&GlobalConfig::default())
+            .expect_err("must fail")
+            .to_string();
+        assert!(
+            err.contains("not valid for file discovery"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn kubernetes_sd_configs_require_a_role() {
+        let yaml = "
+job_name: kube
+kubernetes_sd_configs:
+  - namespaces:
+      names: [default]
+";
+        let err = serde_saphyr::from_str::<ScrapeConfig>(yaml)
+            .expect_err("a missing role must be rejected")
+            .to_string();
+        assert!(err.contains("role"), "unexpected error: {err}");
     }
 
     #[test]

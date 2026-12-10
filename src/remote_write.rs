@@ -208,10 +208,17 @@ pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
 /// The task delivers nothing before every task in `after` finished: those
 /// are senders to the same URL still draining after a reload, and their
 /// older samples must reach the receiver first. Scrapes queue meanwhile.
-fn spawn_endpoint(
-    endpoint: Endpoint,
-    after: Vec<JoinHandle<()>>,
-) -> (EndpointQueue, JoinHandle<()>) {
+/// Completion of an endpoint's sender task. Cloneable, so every successor
+/// sending to the same URL can wait for it.
+type TaskDone = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+
+fn task_done(task: JoinHandle<()>) -> TaskDone {
+    use futures::FutureExt as _;
+    // A panicked task is done too.
+    task.map(|_| ()).boxed().shared()
+}
+
+fn spawn_endpoint(endpoint: Endpoint, after: Vec<TaskDone>) -> (EndpointQueue, JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let queue = EndpointQueue {
@@ -222,8 +229,7 @@ fn spawn_endpoint(
     };
     let task = tokio::spawn(async move {
         for previous in after {
-            // A panicked predecessor is done too.
-            let _ = previous.await;
+            previous.await;
         }
         endpoint.run(rx, queued).await;
     });
@@ -273,7 +279,7 @@ enum Slot {
 struct RunningEndpoint {
     config: RemoteWriteConfig,
     queue: EndpointQueue,
-    task: JoinHandle<()>,
+    task: TaskDone,
 }
 
 /// Owns the running remote-write senders across config reloads.
@@ -284,7 +290,8 @@ struct RunningEndpoint {
 #[derive(Default)]
 pub struct RemoteWriteManager {
     running: Vec<RunningEndpoint>,
-    stopping: Vec<JoinHandle<()>>,
+    /// Removed or changed senders still draining, by URL.
+    stopping: Vec<(String, TaskDone)>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -323,40 +330,42 @@ impl RemoteWriteManager {
                 }
             })
             .collect();
-        let mut draining: Vec<(String, JoinHandle<()>)> = previous
-            .into_iter()
-            .map(|removed| {
-                info!(
-                    endpoint = &*removed.queue.name,
-                    "remote_write endpoint removed or changed; draining it"
-                );
-                drop(removed.queue);
-                (removed.config.url, removed.task)
-            })
-            .collect();
+        // Senders still draining from earlier reloads count too: an
+        // endpoint removed and re-added must not overtake its old queue.
+        self.stopping
+            .retain(|(_, task)| futures::FutureExt::now_or_never(task.clone()).is_none());
+        self.stopping.extend(previous.into_iter().map(|removed| {
+            info!(
+                endpoint = &*removed.queue.name,
+                "remote_write endpoint removed or changed; draining it"
+            );
+            drop(removed.queue);
+            (removed.config.url, removed.task)
+        }));
         for slot in slots {
             let running = match slot {
                 Slot::Kept(running) => running,
                 Slot::New(endpoint, config) => {
                     // Changed headers, name, auth, ...: same receiver, so
-                    // wait for the old sender's samples to land first.
-                    let after = draining
-                        .extract_if(.., |(url, _)| *url == config.url)
-                        .map(|(_, task)| task)
+                    // wait for every old sender to that URL to drain first.
+                    // Several new endpoints may share a URL (e.g. one per
+                    // tenant): each waits for all of them.
+                    let after = self
+                        .stopping
+                        .iter()
+                        .filter(|(url, _)| *url == config.url)
+                        .map(|(_, task)| task.clone())
                         .collect();
                     let (queue, task) = spawn_endpoint(endpoint, after);
                     RunningEndpoint {
                         config,
                         queue,
-                        task,
+                        task: task_done(task),
                     }
                 }
             };
             self.running.push(running);
         }
-        self.stopping
-            .extend(draining.into_iter().map(|(_, task)| task));
-        self.stopping.retain(|task| !task.is_finished());
         RemoteWriteHandle {
             queues: self
                 .running
@@ -376,13 +385,13 @@ impl RemoteWriteManager {
     /// Close every queue and wait for all senders to flush and exit. Every
     /// handle must be dropped first.
     pub async fn shutdown(self) {
-        let mut tasks = self.stopping;
+        let mut tasks: Vec<TaskDone> = self.stopping.into_iter().map(|(_, task)| task).collect();
         for running in self.running {
             drop(running.queue);
             tasks.push(running.task);
         }
         for task in tasks {
-            let _ = task.await;
+            task.await;
         }
     }
 }
@@ -2670,6 +2679,62 @@ queue_config:
         let handle = manager.apply(prepare(&[old])?);
         handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 1)]));
         drop(handle);
+        let handle = manager.apply(prepare(&[new])?);
+        handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 2)]));
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(10), manager.shutdown()).await?;
+        server.abort();
+        assert_eq!(*seen.lock().expect("lock"), [1, 2]);
+        Ok(())
+    }
+
+    /// Two endpoints sharing a URL (one per tenant) are both changed by a
+    /// reload: each new sender waits for both old ones, so no new sample
+    /// arrives before an old one held back by the slow first request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_replacement_waits_for_all_predecessors_with_its_url() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, seen, _max, server) = ordering_receiver().await?;
+        let tenant = |name: &str, generation: &str| -> anyhow::Result<RemoteWriteConfig> {
+            let mut config = ordering_config(addr)?;
+            config
+                .headers
+                .insert("X-Scope-OrgID".to_owned(), name.to_owned());
+            config
+                .headers
+                .insert("X-Generation".to_owned(), generation.to_owned());
+            Ok(config)
+        };
+
+        let mut manager = RemoteWriteManager::default();
+        let handle = manager.apply(prepare(&[tenant("a", "1")?, tenant("b", "1")?])?);
+        handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 1)]));
+        drop(handle);
+        let handle = manager.apply(prepare(&[tenant("a", "2")?, tenant("b", "2")?])?);
+        handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 2)]));
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(10), manager.shutdown()).await?;
+        server.abort();
+        assert_eq!(*seen.lock().expect("lock"), [1, 1, 2, 2]);
+        Ok(())
+    }
+
+    /// An endpoint removed by one reload and added back by the next waits
+    /// for its old sender, which may still be draining.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn re_added_endpoint_waits_for_its_draining_predecessor() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, seen, _max, server) = ordering_receiver().await?;
+        let old = ordering_config(addr)?;
+        let mut new = old.clone();
+        new.headers
+            .insert("X-Generation".to_owned(), "2".to_owned());
+
+        let mut manager = RemoteWriteManager::default();
+        let handle = manager.apply(prepare(&[old])?);
+        handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 1)]));
+        drop(handle);
+        drop(manager.apply(prepare(&[])?));
         let handle = manager.apply(prepare(&[new])?);
         handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 2)]));
         drop(handle);

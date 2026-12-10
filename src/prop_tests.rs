@@ -1459,12 +1459,23 @@ proptest! {
             for name in group.labels.keys() {
                 prop_assert!(parser::is_valid_name(name, false), "invalid k8s label {name:?}");
             }
+        }
+        for group in &pods_fwd {
             if attach_node {
                 prop_assert!(group.labels.contains_key("__meta_kubernetes_node_name"));
             }
             if group.labels.contains_key("__meta_kubernetes_pod_container_name") {
                 prop_assert!(group.labels.contains_key("__meta_kubernetes_pod_container_id"));
             }
+        }
+        for group in &es_fwd {
+            // Like Prometheus, only targets built from a slice endpoint carry
+            // node metadata; extra pod-port targets do not. Neither carries a
+            // container ID (that is a pod-role label).
+            if attach_node && group.labels.contains_key("__meta_kubernetes_endpointslice_port") {
+                prop_assert!(group.labels.contains_key("__meta_kubernetes_node_name"));
+            }
+            prop_assert!(!group.labels.contains_key("__meta_kubernetes_pod_container_id"));
         }
     }
 }

@@ -97,7 +97,10 @@ fn base_client_builder(
     ensure_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("prometheus-scrape-rs/", env!("CARGO_PKG_VERSION")))
-        .gzip(true);
+        .gzip(true)
+        // Like Prometheus without `proxy_url` / `proxy_from_environment`:
+        // connect directly and ignore HTTP(S)_PROXY / ALL_PROXY.
+        .no_proxy();
 
     if tls.insecure_skip_verify {
         builder = builder.danger_accept_invalid_certs(true);
