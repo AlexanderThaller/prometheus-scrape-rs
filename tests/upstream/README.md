@@ -1,8 +1,9 @@
 # Upstream Prometheus fixtures
 
-Files under this directory are copied **verbatim** from
-[prometheus/prometheus](https://github.com/prometheus/prometheus) at commit
-`62fa922` (2026-12-08). They are licensed under the Apache License 2.0, not
+Files under this directory are copied **verbatim** from Prometheus projects:
+`config/` from [prometheus/prometheus](https://github.com/prometheus/prometheus)
+at commit `62fa922` (2026-12-08), `scrape-rs/` from prometheus/scrape.rs (see
+[below](#parser-differential-fixtures-scrape-rs-testsupstream_parsers)). They are licensed under the Apache License 2.0, not
 under this repository's MIT license; see [`LICENSE`](LICENSE) and
 [`NOTICE`](NOTICE) in this directory.
 
@@ -36,3 +37,28 @@ mechanically into Rust with each rule written as `relabel_configs` YAML. Every
 case records its upstream line number and runs through both `relabel::process`
 and `BatchRelabeler`. Upstream runs the table under UTF-8 name validation, which
 is this agent's default too.
+
+## Parser differential fixtures (`scrape-rs/`, `tests/upstream_parse.rs`)
+
+Copied **verbatim** from
+[prometheus/scrape.rs](https://github.com/prometheus/scrape.rs) at commit
+`084c121` (2026-12-09), also Apache-2.0 (same license text as above; scrape.rs
+ships no NOTICE). scrape.rs runs Prometheus' Go parsers (`model/textparse`,
+pinned to `github.com/prometheus/prometheus v0.315.1`) over upstream's parser
+fixtures and commits what they return, one line per entry:
+
+* `input/` — the fixtures: Prometheus text, OpenMetrics (`*.om.txt`, including
+  scrape.rs' hand-written `omerrors/`), and delimited protobuf (`*.pb`,
+  `expfmt/protobuf*`, marshalled by scrape.rs from upstream's Go test cases).
+* `expected/{promparse,omparse,protobufparse}/` — the parser output for the
+  input at the same relative path.
+
+`tests/upstream_parse.rs` parses every input with our parsers and compares
+series, values (bit for bit), timestamps and native histograms. It explains
+where the harness' parser options differ from ours, and lists the fixtures
+where we knowingly differ, with the reason, in `KNOWN_DIFFERENCES`.
+
+To update, copy `testdata/{promparse,omparse,protobufparse}/` and the inputs
+they name from a newer scrape.rs commit, and bump the commit above. The
+OpenMetrics 2.0 fixtures (`om2parse/`) are left out: this agent does not
+implement OpenMetrics 2.0.

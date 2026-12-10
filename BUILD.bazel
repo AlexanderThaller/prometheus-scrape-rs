@@ -92,12 +92,14 @@ rust_test(
 # The integration tests in tests/, one binary each as Cargo builds them.
 # Without these, `bazel test //...` (all CI runs) never ran them.
 #
-# tests/upstream_config.rs locates its fixtures with env!("CARGO_MANIFEST_DIR");
+# tests/upstream_config.rs and tests/upstream_parse.rs locate their fixtures
+# with env!("CARGO_MANIFEST_DIR");
 # "." resolves against the runfiles root the test starts in, where `data`
 # places them. tests/e2e.rs binds 127.0.0.1, which the sandbox allows.
 INTEGRATION_TESTS = {
     "e2e": [],
     "upstream_config": glob(["tests/upstream/config/*"]),
+    "upstream_parse": glob(["tests/upstream/scrape-rs/**"]),
     "upstream_relabel": [],
 }
 
