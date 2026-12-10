@@ -144,6 +144,45 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
+/// Series identity over a sorted label set, fed the per-symbol
+/// [`hash_bytes`] values of each label's name and value.
+///
+/// Names and values run in two independent `FxHash` lanes, so each label
+/// costs one multiply of latency instead of a serial four-multiply chain
+/// (byte hashes already encode their length, so no length words are mixed
+/// in). Order-sensitive within each lane; the lanes start non-zero so a
+/// zero byte hash (`""`) still advances them; a final avalanche joins them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LabelSetHasher {
+    names: u64,
+    values: u64,
+}
+
+impl Default for LabelSetHasher {
+    fn default() -> Self {
+        Self {
+            names: SEED2,
+            values: SEED,
+        }
+    }
+}
+
+impl LabelSetHasher {
+    #[inline]
+    pub(crate) fn write_label(&mut self, name_hash: u64, value_hash: u64) {
+        self.names = (self.names.rotate_left(5) ^ name_hash).wrapping_mul(SEED);
+        self.values = (self.values.rotate_left(5) ^ value_hash).wrapping_mul(SEED2);
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> u64 {
+        let mut x = self.names ^ self.values.rotate_left(32);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
 /// Per-scrape cache of `(hash_bytes(arena.get_bytes(sym)), len)` indexed by
 /// `sym`, avoiding repeated `hash_bytes` calls on recurring label names/values
 /// when computing staleness identity hashes.
@@ -174,6 +213,31 @@ impl SymHashCache {
         self.write_sym_miss(arena, sym, idx, hasher);
     }
 
+    /// Cached `hash_bytes(arena.get_bytes(sym))` (which already encodes the
+    /// length).
+    #[inline]
+    pub(crate) fn sym_hash(&mut self, arena: &crate::batch::StringArena, sym: u32) -> u64 {
+        let idx = sym as usize;
+        if let Some(&(h, len)) = self.entries.get(idx)
+            && len != u32::MAX
+        {
+            return h;
+        }
+        self.sym_hash_miss(arena, sym, idx)
+    }
+
+    #[cold]
+    fn sym_hash_miss(&mut self, arena: &crate::batch::StringArena, sym: u32, idx: usize) -> u64 {
+        if idx >= self.entries.len() {
+            self.entries.resize(arena.len().max(idx + 1), (0, u32::MAX));
+        }
+        let bytes = arena.get_bytes(sym);
+        let h = hash_bytes(bytes);
+        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX - 1);
+        self.entries[idx] = (h, len);
+        h
+    }
+
     #[cold]
     fn write_sym_miss(
         &mut self,
@@ -199,6 +263,7 @@ mod tests {
 
     use super::{
         FxHasher,
+        LabelSetHasher,
         hash_bytes,
     };
 
@@ -208,6 +273,29 @@ mod tests {
             hasher.write(part);
         }
         hasher.finish()
+    }
+
+    fn label_set(labels: &[(&str, &str)]) -> u64 {
+        let mut hasher = LabelSetHasher::default();
+        for (name, value) in labels {
+            hasher.write_label(hash_bytes(name.as_bytes()), hash_bytes(value.as_bytes()));
+        }
+        hasher.finish()
+    }
+
+    #[test]
+    fn label_set_identity_distinguishes_pairing_order_and_count() {
+        let base = label_set(&[("a", "1"), ("b", "2")]);
+        assert_eq!(base, label_set(&[("a", "1"), ("b", "2")]));
+        // Values swapped between names.
+        assert_ne!(base, label_set(&[("a", "2"), ("b", "1")]));
+        // Name and value swapped.
+        assert_ne!(label_set(&[("a", "b")]), label_set(&[("b", "a")]));
+        // Extra or empty-boundary labels.
+        assert_ne!(base, label_set(&[("a", "1")]));
+        assert_ne!(base, label_set(&[("a", "1"), ("b", "2"), ("c", "")]));
+        assert_ne!(label_set(&[]), label_set(&[("", "")]));
+        assert_ne!(label_set(&[("ab", "c")]), label_set(&[("a", "bc")]));
     }
 
     #[test]

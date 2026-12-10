@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// A single relabeling rule.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RelabelConfig {
     #[serde(deserialize_with = "crate::config::null_as_default")]
@@ -354,6 +354,14 @@ fn compile_go_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
     regex::RegexBuilder::new(pattern)
         .size_limit(RELABEL_REGEX_SIZE_LIMIT)
         .build()
+}
+
+/// Two regexes are equal when written the same way (compilation is
+/// deterministic), which is what config-change detection needs.
+impl PartialEq for AnchoredRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
 }
 
 impl AnchoredRegex {

@@ -2,8 +2,24 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
-    time::Duration,
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::{
+        Arc,
+        LazyLock,
+        RwLock,
+        atomic::{
+            AtomicBool,
+            AtomicU64,
+            Ordering,
+        },
+    },
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 use anyhow::Context as _;
@@ -34,18 +50,22 @@ pub fn ensure_crypto_provider() {
 /// libc `getaddrinfo` threadpool — reqwest enables it by default when the
 /// `hickory-dns` feature is on.
 pub fn build_client(timeout: Duration, tls: &TlsConfig) -> anyhow::Result<reqwest::Client> {
-    build_client_with_headers(timeout, tls, reqwest::header::HeaderMap::new())
+    build_client_with_headers(timeout, tls, reqwest::header::HeaderMap::new(), None)
 }
 
 /// Build an HTTP client honoring the given TLS settings and attaching
 /// `default_headers` to every request made through it (avoiding per-request
 /// header parsing and map insertion).
+///
+/// `ca_pem` is the contents of `tls.ca_file` when the caller already read it;
+/// `None` reads the file.
 pub fn build_client_with_headers(
     timeout: Duration,
     tls: &TlsConfig,
     default_headers: reqwest::header::HeaderMap,
+    ca_pem: Option<&[u8]>,
 ) -> anyhow::Result<reqwest::Client> {
-    let mut builder = base_client_builder(tls)?.timeout(timeout);
+    let mut builder = base_client_builder(tls, ca_pem)?.timeout(timeout);
     if !default_headers.is_empty() {
         builder = builder.default_headers(default_headers);
     }
@@ -56,12 +76,24 @@ pub fn build_client_with_headers(
 /// default timeout or request headers, suitable for sharing across scrape jobs
 /// that attach their own timeout and headers per request.
 pub fn build_scrape_client(tls: &TlsConfig) -> anyhow::Result<reqwest::Client> {
-    base_client_builder(tls)?
+    build_scrape_client_with_ca(tls, None)
+}
+
+/// [`build_scrape_client`] with the `ca_file` contents already read
+/// (`None` reads the file).
+pub fn build_scrape_client_with_ca(
+    tls: &TlsConfig,
+    ca_pem: Option<&[u8]>,
+) -> anyhow::Result<reqwest::Client> {
+    base_client_builder(tls, ca_pem)?
         .build()
         .context("building HTTP client")
 }
 
-fn base_client_builder(tls: &TlsConfig) -> anyhow::Result<reqwest::ClientBuilder> {
+fn base_client_builder(
+    tls: &TlsConfig,
+    ca_pem: Option<&[u8]>,
+) -> anyhow::Result<reqwest::ClientBuilder> {
     ensure_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("prometheus-scrape-rs/", env!("CARGO_PKG_VERSION")))
@@ -71,9 +103,15 @@ fn base_client_builder(tls: &TlsConfig) -> anyhow::Result<reqwest::ClientBuilder
         builder = builder.danger_accept_invalid_certs(true);
     }
     if let Some(ca_file) = &tls.ca_file {
-        let pem = std::fs::read(ca_file)
-            .with_context(|| format!("reading ca_file {}", ca_file.display()))?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        let read;
+        let pem = if let Some(pem) = ca_pem {
+            pem
+        } else {
+            read = std::fs::read(ca_file)
+                .with_context(|| format!("reading ca_file {}", ca_file.display()))?;
+            &read
+        };
+        let certs = reqwest::Certificate::from_pem_bundle(pem)
             .with_context(|| format!("parsing ca_file {}", ca_file.display()))?;
         if certs.is_empty() {
             anyhow::bail!("ca_file {} contains no PEM certificates", ca_file.display());
@@ -89,7 +127,245 @@ fn base_client_builder(tls: &TlsConfig) -> anyhow::Result<reqwest::ClientBuilder
     Ok(builder)
 }
 
-/// Cache of [`reqwest::Client`] instances keyed by [`TlsConfig`].
+/// How often credential and CA files are checked for changes. Prometheus
+/// re-reads them on every request; checking at most this often picks up a
+/// rotated token or CA within seconds without a file read per request.
+const FILE_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn interval_ms() -> u64 {
+    u64::try_from(FILE_RECHECK_INTERVAL.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Decides when a file is re-read: at most once per
+/// [`FILE_RECHECK_INTERVAL`], and never while the previous re-read is still
+/// running, so a slow read cannot finish after a newer one and restore an
+/// older value.
+#[derive(Debug)]
+struct Refresher {
+    next_ms: AtomicU64,
+    running: AtomicBool,
+}
+
+impl Refresher {
+    fn new() -> Self {
+        Self {
+            next_ms: AtomicU64::new(now_ms().saturating_add(interval_ms())),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the caller should start a re-read now. A `true` must be
+    /// followed by [`Self::done`].
+    fn claim(&self) -> bool {
+        let now = now_ms();
+        let next = self.next_ms.load(Ordering::Relaxed);
+        now >= next
+            && self
+                .next_ms
+                .compare_exchange(
+                    next,
+                    now.saturating_add(interval_ms()),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            && !self.running.swap(true, Ordering::Acquire)
+    }
+
+    fn done(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+
+    /// Makes the next [`Self::claim`] succeed.
+    #[cfg(test)]
+    fn expire(&self) {
+        self.next_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Makes [`Self::claim`] fail until [`Self::expire`].
+    #[cfg(test)]
+    fn hold(&self) {
+        self.next_ms.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
+/// Something holding the last good value read from a file.
+trait FileBacked: Send + Sync + 'static {
+    fn refresher(&self) -> &Refresher;
+
+    /// Re-read the file and publish the new value if it is usable. Blocking.
+    fn refresh(&self);
+}
+
+/// Start a re-read of `owner`'s file when one is due. The read runs on its
+/// own thread, so a stalled file (a hung network mount, a FIFO) never blocks
+/// an async worker, a request or shutdown; callers keep using the last good
+/// value meanwhile.
+fn refresh_if_due<T: FileBacked>(owner: &Arc<T>) {
+    struct Done<T: FileBacked>(Arc<T>);
+    impl<T: FileBacked> Drop for Done<T> {
+        fn drop(&mut self) {
+            self.0.refresher().done();
+        }
+    }
+
+    if !owner.refresher().claim() {
+        return;
+    }
+    let done = Done(Arc::clone(owner));
+    let spawned = std::thread::Builder::new()
+        .name("file-refresh".to_owned())
+        .spawn(move || done.0.refresh());
+    if let Err(err) = spawned {
+        // The closure, and with it `done`, was dropped: the next interval
+        // tries again.
+        tracing::warn!(%err, "cannot start a thread to re-read a credentials or CA file");
+    }
+}
+
+type ClientBuilder = Box<dyn Fn(Option<&[u8]>) -> anyhow::Result<reqwest::Client> + Send + Sync>;
+
+/// A [`reqwest::Client`] that is rebuilt when its `ca_file` changes, so a
+/// rotated CA bundle (cert-manager, service-account CA) is picked up without
+/// a reload, as in Prometheus.
+#[derive(Clone)]
+pub struct TlsClient(TlsClientKind);
+
+#[derive(Clone)]
+enum TlsClientKind {
+    Static(reqwest::Client),
+    Reloading(Arc<ReloadingClient>),
+}
+
+struct ReloadingClient {
+    ca_file: PathBuf,
+    /// Builds a client trusting the given CA bundle contents.
+    build: ClientBuilder,
+    /// The client and the CA file contents it was built from.
+    current: RwLock<(reqwest::Client, Vec<u8>)>,
+    refresher: Refresher,
+}
+
+impl std::fmt::Debug for TlsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            TlsClientKind::Static(_) => f.debug_tuple("TlsClient::Static").finish(),
+            TlsClientKind::Reloading(reloading) => f
+                .debug_struct("TlsClient::Reloading")
+                .field("ca_file", &reloading.ca_file)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl From<reqwest::Client> for TlsClient {
+    fn from(client: reqwest::Client) -> Self {
+        Self(TlsClientKind::Static(client))
+    }
+}
+
+impl TlsClient {
+    /// Build with `build`, rebuilding later whenever `tls.ca_file` changes.
+    ///
+    /// `build` gets the `ca_file` contents to trust (`None` without a
+    /// `ca_file`), so the client always matches the bytes compared against
+    /// later.
+    pub fn new(
+        tls: &TlsConfig,
+        build: impl Fn(Option<&[u8]>) -> anyhow::Result<reqwest::Client> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let Some(ca_file) = tls.ca_file.clone() else {
+            return Ok(Self::from(build(None)?));
+        };
+        let ca = std::fs::read(&ca_file)
+            .with_context(|| format!("reading ca_file {}", ca_file.display()))?;
+        let client = build(Some(&ca))?;
+        Ok(Self(TlsClientKind::Reloading(Arc::new(ReloadingClient {
+            ca_file,
+            build: Box::new(build),
+            current: RwLock::new((client, ca)),
+            refresher: Refresher::new(),
+        }))))
+    }
+
+    /// The client to use for the next request.
+    #[must_use]
+    pub fn get(&self) -> reqwest::Client {
+        match &self.0 {
+            TlsClientKind::Static(client) => client.clone(),
+            TlsClientKind::Reloading(reloading) => {
+                refresh_if_due(reloading);
+                reloading
+                    .current
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .clone()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn reloading(&self) -> &ReloadingClient {
+        match &self.0 {
+            TlsClientKind::Reloading(reloading) => reloading,
+            TlsClientKind::Static(_) => panic!("TlsClient without a ca_file does not reload"),
+        }
+    }
+}
+
+impl FileBacked for ReloadingClient {
+    fn refresher(&self) -> &Refresher {
+        &self.refresher
+    }
+
+    fn refresh(&self) {
+        let ca = match std::fs::read(&self.ca_file) {
+            Ok(ca) => ca,
+            Err(err) => {
+                tracing::warn!(
+                    ca_file = %self.ca_file.display(),
+                    %err,
+                    "cannot re-read ca_file; keeping the previous CA bundle"
+                );
+                return;
+            }
+        };
+        let unchanged = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            == ca;
+        if unchanged {
+            return;
+        }
+        // Built from exactly the bytes stored next to it: a file changing
+        // again mid-build is seen by the next check.
+        match (self.build)(Some(&ca)) {
+            Ok(client) => {
+                tracing::info!(ca_file = %self.ca_file.display(), "ca_file changed; TLS client rebuilt");
+                *self
+                    .current
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = (client, ca);
+            }
+            Err(err) => tracing::warn!(
+                ca_file = %self.ca_file.display(),
+                err = format!("{err:#}"),
+                "ca_file changed but is not usable; keeping the previous CA bundle"
+            ),
+        }
+    }
+}
+
+/// Cache of [`TlsClient`] instances keyed by [`TlsConfig`].
 ///
 /// Sharing one client per unique TLS configuration across scrape jobs lets
 /// jobs reuse a single rustls root certificate store, parsed CA bundle,
@@ -97,16 +373,17 @@ fn base_client_builder(tls: &TlsConfig) -> anyhow::Result<reqwest::ClientBuilder
 /// initializing one per job.
 #[derive(Debug, Default)]
 pub struct ClientPool {
-    clients: HashMap<TlsConfig, reqwest::Client>,
+    clients: HashMap<TlsConfig, TlsClient>,
 }
 
 impl ClientPool {
     /// Return a cached client for `tls` or build and cache a new one.
-    pub fn get_or_build(&mut self, tls: &TlsConfig) -> anyhow::Result<reqwest::Client> {
+    pub fn get_or_build(&mut self, tls: &TlsConfig) -> anyhow::Result<TlsClient> {
         if let Some(client) = self.clients.get(tls) {
             return Ok(client.clone());
         }
-        let client = build_scrape_client(tls)?;
+        let owned = tls.clone();
+        let client = TlsClient::new(tls, move |ca| build_scrape_client_with_ca(&owned, ca))?;
         self.clients.insert(tls.clone(), client.clone());
         Ok(client)
     }
@@ -124,16 +401,149 @@ impl ClientPool {
     }
 }
 
-/// Pre-resolved request credentials, stored as a validated, sensitive
-/// `Authorization` [`reqwest::header::HeaderValue`] so per-request application
-/// does no Base64 encoding or header parsing.
+/// Request credentials, stored as a validated, sensitive `Authorization`
+/// [`reqwest::header::HeaderValue`] so per-request application does no
+/// Base64 encoding or header parsing.
 ///
-/// Credential files are read once at startup, matching how often Prometheus
-/// effectively re-reads them per scrape; hot-reload of credential files is not
-/// supported.
+/// Secrets from files (`password_file`, `credentials_file`,
+/// `bearer_token_file`) are re-read when they change, checked at most every
+/// [`FILE_RECHECK_INTERVAL`] in the background: rotated tokens (projected
+/// service-account tokens, Vault agents) are picked up without a reload.
+/// Prometheus re-reads them on every request. A file that becomes unreadable,
+/// or a token file that becomes empty, keeps the last good value (with a
+/// warning); an empty password file is a valid empty password.
 #[derive(Debug, Clone, Default)]
 pub struct Credentials {
-    authorization: Option<reqwest::header::HeaderValue>,
+    source: Option<CredentialSource>,
+}
+
+#[derive(Debug, Clone)]
+enum CredentialSource {
+    /// Marked sensitive: its `Debug` output is redacted.
+    Static(reqwest::header::HeaderValue),
+    File(Arc<FileCredential>),
+}
+
+/// How a secret read from a file becomes an `Authorization` value.
+#[derive(Debug, Clone)]
+enum Render {
+    Basic { username: String },
+    Scheme(String),
+}
+
+impl Render {
+    fn header(&self, secret: &str) -> anyhow::Result<reqwest::header::HeaderValue> {
+        let text = match self {
+            Self::Basic { username } => basic_auth_header(username, secret),
+            Self::Scheme(scheme) => format!("{scheme} {secret}"),
+        };
+        sensitive_header(&text)
+    }
+
+    /// Basic auth allows an empty password; a token must not be empty.
+    fn allows_empty(&self) -> bool {
+        matches!(self, Self::Basic { .. })
+    }
+}
+
+struct FileCredential {
+    path: PathBuf,
+    render: Render,
+    /// The secret and the header built from it.
+    current: RwLock<(String, reqwest::header::HeaderValue)>,
+    refresher: Refresher,
+}
+
+/// Never prints the secret.
+impl std::fmt::Debug for FileCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileCredential")
+            .field("path", &self.path)
+            .field("render", &self.render)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FileCredential {
+    fn load(path: &Path, render: Render, what: &str) -> anyhow::Result<Self> {
+        let secret = read_secret_file(path)?;
+        if secret.is_empty() && !render.allows_empty() {
+            anyhow::bail!("{what} {} is empty", path.display());
+        }
+        let header = render.header(&secret)?;
+        Ok(Self {
+            path: path.to_owned(),
+            render,
+            current: RwLock::new((secret, header)),
+            refresher: Refresher::new(),
+        })
+    }
+
+    fn header(&self) -> reqwest::header::HeaderValue {
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .clone()
+    }
+}
+
+impl FileBacked for FileCredential {
+    fn refresher(&self) -> &Refresher {
+        &self.refresher
+    }
+
+    fn refresh(&self) {
+        let secret = match read_secret_file(&self.path) {
+            Ok(secret) if secret.is_empty() && !self.render.allows_empty() => {
+                tracing::warn!(
+                    file = %self.path.display(),
+                    "credentials file is empty; keeping the previous credentials"
+                );
+                return;
+            }
+            Ok(secret) => secret,
+            Err(err) => {
+                tracing::warn!(
+                    file = %self.path.display(),
+                    err = format!("{err:#}"),
+                    "cannot re-read credentials file; keeping the previous credentials"
+                );
+                return;
+            }
+        };
+        let unchanged = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            == secret;
+        if unchanged {
+            return;
+        }
+        match self.render.header(&secret) {
+            Ok(header) => {
+                tracing::info!(file = %self.path.display(), "credentials file changed; reloaded");
+                *self
+                    .current
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = (secret, header);
+            }
+            Err(err) => tracing::warn!(
+                file = %self.path.display(),
+                err = format!("{err:#}"),
+                "credentials file changed but is not a valid header value; keeping the previous \
+                 credentials"
+            ),
+        }
+    }
+}
+
+fn sensitive_header(text: &str) -> anyhow::Result<reqwest::header::HeaderValue> {
+    let mut value = reqwest::header::HeaderValue::from_str(text)
+        .context("invalid Authorization header value in credentials")?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 impl Credentials {
@@ -143,77 +553,89 @@ impl Credentials {
         bearer_token: Option<&str>,
         bearer_token_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        let raw = if let Some(basic) = basic_auth {
+        let source = if let Some(basic) = basic_auth {
             if basic.username.contains(':') {
                 anyhow::bail!("basic_auth: username must not contain ':'");
             }
-            let password = match (&basic.password, &basic.password_file) {
-                (Some(password), None) => password.clone(),
-                (None, Some(file)) => read_secret_file(file)?,
-                (None, None) => String::new(),
+            match (&basic.password, &basic.password_file) {
                 (Some(_), Some(_)) => {
                     anyhow::bail!("basic_auth: password and password_file are mutually exclusive")
                 }
-            };
-            Some(basic_auth_header(&basic.username, &password))
+                (None, Some(file)) => Some(CredentialSource::File(Arc::new(FileCredential::load(
+                    file,
+                    Render::Basic {
+                        username: basic.username.clone(),
+                    },
+                    "basic_auth: password_file",
+                )?))),
+                (password, None) => Some(CredentialSource::Static(sensitive_header(
+                    &basic_auth_header(&basic.username, password.as_deref().unwrap_or("")),
+                )?)),
+            }
         } else if let Some(authorization) = authorization {
-            let credentials = match (&authorization.credentials, &authorization.credentials_file) {
-                (Some(credentials), None) if !credentials.is_empty() => Some(credentials.clone()),
-                (Some(_) | None, None) => None,
-                (None, Some(file)) => {
-                    let secret = read_secret_file(file)?;
-                    if secret.is_empty() {
-                        anyhow::bail!(
-                            "authorization: credentials_file {} is empty",
-                            file.display()
-                        );
-                    }
-                    Some(secret)
-                }
+            let scheme = if authorization.r#type.is_empty() {
+                "Bearer".to_owned()
+            } else {
+                authorization.r#type.clone()
+            };
+            match (&authorization.credentials, &authorization.credentials_file) {
                 (Some(_), Some(_)) => anyhow::bail!(
                     "authorization: credentials and credentials_file are mutually exclusive"
                 ),
-            };
-            let scheme = if authorization.r#type.is_empty() {
-                "Bearer"
-            } else {
-                authorization.r#type.as_str()
-            };
-            credentials.map(|credentials| format!("{scheme} {credentials}"))
-        } else if let Some(token) = bearer_token {
-            (!token.is_empty()).then(|| format!("Bearer {token}"))
-        } else if let Some(file) = bearer_token_file {
-            let secret = read_secret_file(file)?;
-            if secret.is_empty() {
-                anyhow::bail!("bearer_token_file {} is empty", file.display());
+                (Some(credentials), None) if !credentials.is_empty() => Some(
+                    CredentialSource::Static(sensitive_header(&format!("{scheme} {credentials}"))?),
+                ),
+                (Some(_) | None, None) => None,
+                (None, Some(file)) => Some(CredentialSource::File(Arc::new(FileCredential::load(
+                    file,
+                    Render::Scheme(scheme),
+                    "authorization: credentials_file",
+                )?))),
             }
-            Some(format!("Bearer {secret}"))
+        } else if let Some(token) = bearer_token {
+            if token.is_empty() {
+                None
+            } else {
+                Some(CredentialSource::Static(sensitive_header(&format!(
+                    "Bearer {token}"
+                ))?))
+            }
+        } else if let Some(file) = bearer_token_file {
+            Some(CredentialSource::File(Arc::new(FileCredential::load(
+                file,
+                Render::Scheme("Bearer".to_owned()),
+                "bearer_token_file",
+            )?)))
         } else {
             None
         };
-
-        let authorization = match raw {
-            Some(text) => {
-                let mut value = reqwest::header::HeaderValue::from_str(&text)
-                    .context("invalid Authorization header value in credentials")?;
-                value.set_sensitive(true);
-                Some(value)
-            }
-            None => None,
-        };
-        Ok(Self { authorization })
+        Ok(Self { source })
     }
 
-    /// Pre-parsed `Authorization` header value, if any.
+    /// The `Authorization` header value for the next request, if any.
     #[must_use]
-    pub fn header_value(&self) -> Option<&reqwest::header::HeaderValue> {
-        self.authorization.as_ref()
+    pub fn header_value(&self) -> Option<reqwest::header::HeaderValue> {
+        match self.source.as_ref()? {
+            CredentialSource::Static(value) => Some(value.clone()),
+            CredentialSource::File(file) => {
+                refresh_if_due(file);
+                Some(file.header())
+            }
+        }
     }
 
     pub fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.authorization {
+        match self.header_value() {
             None => builder,
-            Some(value) => builder.header(reqwest::header::AUTHORIZATION, value.clone()),
+            Some(value) => builder.header(reqwest::header::AUTHORIZATION, value),
+        }
+    }
+
+    #[cfg(test)]
+    fn file(&self) -> &FileCredential {
+        match &self.source {
+            Some(CredentialSource::File(file)) => file,
+            _ => panic!("credentials are not read from a file"),
         }
     }
 }
@@ -396,6 +818,157 @@ mod tests {
         };
         assert!(Credentials::resolve(Some(&bad_basic), None, None, None).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_files_are_reloaded_when_they_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "prom-scrape-cred-reload-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let token = dir.join("token");
+        std::fs::write(&token, "first\n").expect("write token");
+        let credentials =
+            Credentials::resolve(None, None, None, Some(&token)).expect("token file loads");
+        let file = credentials.file();
+        file.refresher.hold();
+        assert_eq!(credentials.header_value().expect("header"), "Bearer first");
+
+        // Rotated: seen at the next check, not before.
+        std::fs::write(&token, "second").expect("rotate token");
+        assert_eq!(credentials.header_value().expect("header"), "Bearer first");
+        file.refresh();
+        assert_eq!(credentials.header_value().expect("header"), "Bearer second");
+
+        // Emptied or deleted: the last good token stays.
+        std::fs::write(&token, "  \n").expect("empty token");
+        file.refresh();
+        assert_eq!(credentials.header_value().expect("header"), "Bearer second");
+        std::fs::remove_file(&token).expect("remove token");
+        file.refresh();
+        assert_eq!(credentials.header_value().expect("header"), "Bearer second");
+
+        // Basic auth password files reload too, and may be empty.
+        let password = dir.join("password");
+        std::fs::write(&password, "pw1").expect("write password");
+        let basic = BasicAuth {
+            username: "user".to_owned(),
+            password: None,
+            password_file: Some(password.clone()),
+        };
+        let credentials =
+            Credentials::resolve(Some(&basic), None, None, None).expect("password file loads");
+        std::fs::write(&password, "").expect("empty password");
+        credentials.file().refresh();
+        assert_eq!(
+            credentials.header_value().expect("header"),
+            basic_auth_header("user", "")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A due check re-reads the file on a background thread: the request
+    /// that triggers it is not blocked, later ones see the new value.
+    #[test]
+    fn due_credential_refresh_runs_in_the_background() {
+        let dir = std::env::temp_dir().join(format!(
+            "prom-scrape-cred-bg-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let token = dir.join("token");
+        std::fs::write(&token, "first").expect("write token");
+        let credentials =
+            Credentials::resolve(None, None, None, Some(&token)).expect("token file loads");
+        std::fs::write(&token, "second").expect("rotate token");
+        credentials.file().refresher.expire();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while credentials.header_value().expect("header") != "Bearer second" {
+            assert!(Instant::now() < deadline, "background refresh never landed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!credentials.file().refresher.running.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_one_refresh_runs_at_a_time() {
+        let refresher = Refresher::new();
+        refresher.expire();
+        assert!(refresher.claim());
+        // Due again, but the first re-read has not finished.
+        refresher.expire();
+        assert!(!refresher.claim());
+        refresher.done();
+        refresher.expire();
+        assert!(refresher.claim());
+    }
+
+    #[test]
+    fn credentials_debug_does_not_print_secrets() {
+        let dir = std::env::temp_dir().join(format!(
+            "prom-scrape-cred-debug-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let token = dir.join("token");
+        std::fs::write(&token, "file-secret-7f3a").expect("write token");
+        let from_file =
+            Credentials::resolve(None, None, None, Some(&token)).expect("token file loads");
+        let inline = Credentials::resolve(None, None, Some("inline-secret-9c1d"), None)
+            .expect("inline token");
+        let debug = format!("{from_file:?} {inline:?}");
+        assert!(!debug.contains("file-secret-7f3a"), "{debug}");
+        assert!(!debug.contains("inline-secret-9c1d"), "{debug}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_client_is_rebuilt_from_the_ca_bytes_it_compares() {
+        ensure_crypto_provider();
+        let dir = std::env::temp_dir().join(format!(
+            "prom-scrape-ca-reload-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, "v1").expect("write ca");
+        let built = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let record = Arc::clone(&built);
+        let tls = TlsConfig {
+            ca_file: Some(ca.clone()),
+            ..TlsConfig::default()
+        };
+        let client = TlsClient::new(&tls, move |pem| {
+            record
+                .lock()
+                .expect("lock")
+                .push(pem.expect("ca bytes are passed").to_vec());
+            Ok(reqwest::Client::new())
+        })
+        .expect("client");
+        let reloading = client.reloading();
+        reloading.refresher.hold();
+        reloading.refresh();
+        assert_eq!(
+            *built.lock().expect("lock"),
+            [b"v1".to_vec()],
+            "unchanged CA: no rebuild"
+        );
+        std::fs::write(&ca, "v2").expect("rotate ca");
+        reloading.refresh();
+        assert_eq!(
+            *built.lock().expect("lock"),
+            [b"v1".to_vec(), b"v2".to_vec()],
+            "changed CA: rebuilt from the bytes just read"
+        );
+        assert_eq!(reloading.current.read().expect("lock").1, b"v2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

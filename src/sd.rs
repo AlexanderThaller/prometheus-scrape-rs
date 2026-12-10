@@ -3,11 +3,16 @@
 use std::{
     collections::{
         BTreeMap,
+        BTreeSet,
         HashMap,
         HashSet,
     },
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
     sync::Arc,
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -149,6 +154,14 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
     (rx, DiscoveryGuard(tasks))
 }
 
+/// How long to wait after a filesystem event before re-reading, so a burst of
+/// events (write, chmod, rename of a temp file) triggers a single refresh.
+const FILE_SD_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// Runs `file_sd` discovery: refreshes on filesystem events in the watched
+/// directories (debounced) and every `refresh_interval` as a fallback, like
+/// Prometheus' file discovery. The directory watcher lives inside the task, so
+/// aborting it via [`DiscoveryGuard`] also tears down the inotify watches.
 fn spawn_file_sd_poller(
     file_sd_configs: Vec<crate::config::FileSdConfig>,
     job: String,
@@ -160,20 +173,152 @@ fn spawn_file_sd_poller(
             .iter()
             .map(|c| c.refresh_interval.as_duration())
             .min()
-            .unwrap_or(std::time::Duration::from_mins(5))
-            .max(std::time::Duration::from_millis(1));
+            .unwrap_or(Duration::from_mins(5))
+            .max(Duration::from_millis(1));
         let mut ticker = tokio::time::interval(refresh);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut dir_watcher = DirWatcher::new(&file_sd_configs, &job);
         let mut file_cache: HashMap<PathBuf, Vec<TargetGroup>> = HashMap::new();
+        // The first tick completes immediately: the initial read.
+        ticker.tick().await;
         loop {
-            ticker.tick().await;
             let groups: Arc<[TargetGroup]> =
                 Arc::from(read_file_sd(&file_sd_configs, &job, &mut file_cache));
             if update.send((file_slot, groups)).await.is_err() {
                 return;
             }
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = dir_watcher.changed() => {
+                    tokio::time::sleep(FILE_SD_DEBOUNCE).await;
+                    dir_watcher.drain();
+                    debug!(job, "file_sd directory changed, refreshing");
+                }
+            }
+            // A watched directory may have been deleted (dropping its watch)
+            // or replaced: register every directory again.
+            dir_watcher.rewatch(&job);
         }
     })
+}
+
+/// Watches the parent directory of every `file_sd` glob pattern.
+///
+/// Directories rather than files are watched so atomic rename-replace (and
+/// Kubernetes `ConfigMap` symlink swaps) is seen, matching Prometheus, which
+/// watches `filepath.Dir(pattern)`. Every failure is non-fatal: discovery falls
+/// back to polling every `refresh_interval`.
+struct DirWatcher {
+    /// `None` if the watcher could not be created (polling only).
+    watcher: Option<notify::RecommendedWatcher>,
+    /// Woken (coalesced, capacity 1) on any non-access event.
+    events: tokio::sync::mpsc::Receiver<()>,
+    /// Every directory to watch, and whether watching it last failed (it is
+    /// missing, say). All are registered again after every refresh.
+    dirs: Vec<(PathBuf, bool)>,
+}
+
+impl DirWatcher {
+    fn new(configs: &[crate::config::FileSdConfig], job: &str) -> Self {
+        let (tx, events) = tokio::sync::mpsc::channel(1);
+        let event_job = job.to_owned();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            match event {
+                // Our own reads of the files must not trigger refreshes.
+                Ok(event) if event.kind.is_access() => return,
+                Ok(_) => {}
+                Err(err) => warn!(job = event_job, %err, "file_sd watcher error"),
+            }
+            // A full channel means a refresh is already pending.
+            let _ = tx.try_send(());
+        });
+        let mut this = Self {
+            watcher: None,
+            events,
+            dirs: watch_dirs(configs)
+                .into_iter()
+                .map(|dir| (dir, false))
+                .collect(),
+        };
+        match watcher {
+            Ok(watcher) => {
+                this.watcher = Some(watcher);
+                this.rewatch(job);
+            }
+            Err(err) => {
+                warn!(job, %err, "creating file_sd watcher failed, using refresh_interval polling only");
+            }
+        }
+        this
+    }
+
+    /// Registers every directory. Watching an already watched directory is
+    /// one cheap syscall that keeps its watch, or replaces it if the path now
+    /// names another directory; a directory that was deleted (and its watch
+    /// with it) is watched again once it exists.
+    fn rewatch(&mut self, job: &str) {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return;
+        };
+        for (dir, failing) in &mut self.dirs {
+            match notify::Watcher::watch(watcher, dir, notify::RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    if std::mem::take(failing) {
+                        debug!(job, dir = %dir.display(), "watching file_sd directory");
+                    }
+                }
+                Err(err) => {
+                    if std::mem::replace(failing, true) {
+                        debug!(job, dir = %dir.display(), %err, "watching file_sd directory still failing");
+                    } else {
+                        warn!(job, dir = %dir.display(), %err, "watching file_sd directory failed, relying on refresh_interval polling until it succeeds");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes when a watched directory changed; never completes without a
+    /// watcher. Cancel safe.
+    async fn changed(&mut self) {
+        if self.events.recv().await.is_none() {
+            // The sender was dropped along with the watcher that failed to
+            // start.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Discards events that arrived while debouncing; the refresh that follows
+    /// covers them.
+    fn drain(&mut self) {
+        while self.events.try_recv().is_ok() {}
+    }
+}
+
+impl std::fmt::Debug for DirWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirWatcher")
+            .field("active", &self.watcher.is_some())
+            .field("dirs", &self.dirs)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The parent directory of each `file_sd` pattern, deduplicated (`.` for a
+/// bare file name).
+fn watch_dirs(configs: &[crate::config::FileSdConfig]) -> Vec<PathBuf> {
+    let dirs: BTreeSet<PathBuf> = configs
+        .iter()
+        .flat_map(|config| &config.files)
+        .map(|pattern| {
+            Path::new(pattern)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        })
+        .collect();
+    dirs.into_iter().collect()
 }
 
 /// Read and parse all `file_sd` files, populating `__meta_filepath` on each
@@ -299,5 +444,194 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// A fresh, empty directory per test run (process id plus a counter, so
+    /// parallel tests and repeated runs never share state).
+    fn unique_temp_dir(name: &str) -> anyhow::Result<PathBuf> {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("prom-scrape-sd-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn file_sd_job(pattern: &Path, refresh: crate::config::PromDuration) -> ScrapeConfig {
+        ScrapeConfig {
+            job_name: "file-sd-watch-test".to_owned(),
+            file_sd_configs: vec![crate::config::FileSdConfig {
+                files: vec![pattern.display().to_string()],
+                refresh_interval: refresh,
+            }],
+            ..ScrapeConfig::default()
+        }
+    }
+
+    /// Waits (generously) until the discovered targets are exactly `expected`.
+    async fn wait_for_targets(
+        rx: &mut watch::Receiver<Arc<[TargetGroup]>>,
+        expected: &[&str],
+    ) -> anyhow::Result<()> {
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            rx.wait_for(|groups| {
+                groups
+                    .iter()
+                    .flat_map(|group| &group.targets)
+                    .map(String::as_str)
+                    .eq(expected.iter().copied())
+            }),
+        )
+        .await
+        .map(|found| found.map(drop));
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => anyhow::bail!("discovery stopped waiting for {expected:?}: {err}"),
+            Err(_) => anyhow::bail!("timed out waiting for {expected:?}, have {:?}", rx.borrow()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_sd_watcher_applies_changes_before_refresh_interval() -> anyhow::Result<()> {
+        let dir = unique_temp_dir("watch")?;
+        let path = dir.join("targets.json");
+        std::fs::write(&path, r#"[{"targets": ["a:9100"]}]"#)?;
+
+        // An hour-long refresh_interval: only the watcher can deliver the
+        // updates below in time.
+        let config = file_sd_job(
+            &dir.join("*.json"),
+            crate::config::PromDuration::from_secs(3600),
+        );
+        let (mut rx, guard) = watch(&config);
+        wait_for_targets(&mut rx, &["a:9100"]).await?;
+
+        // In-place write.
+        std::fs::write(&path, r#"[{"targets": ["b:9100"]}]"#)?;
+        wait_for_targets(&mut rx, &["b:9100"]).await?;
+
+        // Atomic replace: write a temp file (not matching the glob), rename it
+        // over the target file.
+        let tmp = dir.join(".targets.json.tmp");
+        std::fs::write(&tmp, r#"[{"targets": ["c:9100"]}]"#)?;
+        std::fs::rename(&tmp, &path)?;
+        wait_for_targets(&mut rx, &["c:9100"]).await?;
+
+        // A transient parse error keeps the last good targets. Files are
+        // read in sorted order, so a refresh that sees `a-extra.json`
+        // (written after the broken file) also read the broken file.
+        std::fs::write(&path, "[{broken")?;
+        std::fs::write(dir.join("a-extra.json"), r#"[{"targets": ["e:9100"]}]"#)?;
+        wait_for_targets(&mut rx, &["e:9100", "c:9100"]).await?;
+        // The fix that follows is picked up.
+        std::fs::write(&path, r#"[{"targets": ["d:9100"]}]"#)?;
+        wait_for_targets(&mut rx, &["e:9100", "d:9100"]).await?;
+
+        // Dropping the guard stops discovery (and with it the watcher).
+        drop(guard);
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
+            while rx.changed().await.is_ok() {}
+        })
+        .await;
+        assert!(closed.is_ok(), "discovery still running after guard drop");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    async fn watcher_changed(watcher: &mut DirWatcher) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), watcher.changed())
+            .await
+            .map_err(|_| anyhow::anyhow!("no file_sd event"))
+    }
+
+    /// Deleting a watched directory drops its watch; once the directory is
+    /// back, the next refresh watches it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_sd_watch_survives_directory_recreation() -> anyhow::Result<()> {
+        let parent = unique_temp_dir("recreate")?;
+        let dir = parent.join("targets");
+        std::fs::create_dir_all(&dir)?;
+        let config = file_sd_job(
+            &dir.join("*.json"),
+            crate::config::PromDuration::from_secs(3600),
+        );
+        let mut watcher = DirWatcher::new(&config.file_sd_configs, "test");
+
+        std::fs::remove_dir(&dir)?;
+        watcher_changed(&mut watcher).await?;
+        tokio::time::sleep(FILE_SD_DEBOUNCE).await;
+        watcher.drain();
+        // Still missing: the watch fails and is retried later.
+        watcher.rewatch("test");
+        assert!(watcher.dirs[0].1);
+
+        std::fs::create_dir_all(&dir)?;
+        watcher.rewatch("test");
+        assert!(!watcher.dirs[0].1);
+        std::fs::write(dir.join("targets.json"), r#"[{"targets": ["a:9100"]}]"#)?;
+        watcher_changed(&mut watcher).await?;
+
+        let _ = std::fs::remove_dir_all(&parent);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn file_sd_missing_directory_falls_back_to_polling() -> anyhow::Result<()> {
+        let parent = unique_temp_dir("missing")?;
+        let present = parent.join("present");
+        let missing = parent.join("not-yet");
+        std::fs::create_dir_all(&present)?;
+        std::fs::write(present.join("targets.json"), r#"[{"targets": ["a:9100"]}]"#)?;
+        // `missing` does not exist, so watching it fails; discovery must keep
+        // working, picking it up through refresh_interval polling.
+        let mut config = file_sd_job(
+            &present.join("*.json"),
+            crate::config::PromDuration::from_secs(1),
+        );
+        config.file_sd_configs[0]
+            .files
+            .push(missing.join("*.json").display().to_string());
+        let (mut rx, _guard) = watch(&config);
+        // Seeing the present file proves the initial read (and the failed
+        // watch) happened before the directory is created.
+        wait_for_targets(&mut rx, &["a:9100"]).await?;
+
+        // Neither directory event is watched: only the periodic refresh can
+        // find this file.
+        std::fs::create_dir_all(&missing)?;
+        std::fs::write(missing.join("targets.json"), r#"[{"targets": ["b:9100"]}]"#)?;
+        wait_for_targets(&mut rx, &["a:9100", "b:9100"]).await?;
+
+        let _ = std::fs::remove_dir_all(&parent);
+        Ok(())
+    }
+
+    #[test]
+    fn watch_dirs_are_pattern_parents_deduplicated() {
+        let configs = vec![
+            crate::config::FileSdConfig {
+                files: vec![
+                    "/etc/sd/*.json".to_owned(),
+                    "/etc/sd/static.yml".to_owned(),
+                    "targets.json".to_owned(),
+                ],
+                ..crate::config::FileSdConfig::default()
+            },
+            crate::config::FileSdConfig {
+                files: vec!["/srv/sd/*.yaml".to_owned()],
+                ..crate::config::FileSdConfig::default()
+            },
+        ];
+        assert_eq!(
+            watch_dirs(&configs),
+            [
+                PathBuf::from("/etc/sd"),
+                PathBuf::from("/srv/sd"),
+                PathBuf::from("."),
+            ]
+        );
     }
 }

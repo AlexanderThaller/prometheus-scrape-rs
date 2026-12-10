@@ -25,6 +25,8 @@ serves Kubernetes-style probes — there is deliberately no web UI:
 - `POST /-/reload`, `POST /-/quit` — lifecycle API, enabled with
   `--web.enable-lifecycle`; a failed reload keeps the current config
   running and returns 500, like Prometheus. SIGHUP also reloads.
+  `remote_write` endpoints whose configuration is unchanged keep running
+  through a reload, with everything they have queued.
 
 For drop-in use in existing Prometheus deployments (e.g. via
 prometheus-operator), the server-only flags `--agent`,
@@ -49,12 +51,29 @@ The agent-mode subset of the Prometheus configuration format:
   `static_configs`, `file_sd_configs`, `kubernetes_sd_configs`,
   `relabel_configs`, `metric_relabel_configs`
 - `remote_write`: `url`, `name`, `remote_timeout`, `headers`, auth as above,
-  `write_relabel_configs`, `queue_config` (`capacity`,
+  `write_relabel_configs`, `queue_config` (`capacity`, `max_shards`,
   `max_samples_per_send`, `batch_send_deadline`, `min_backoff`,
   `max_backoff`), `protobuf_message` (`prometheus.WriteRequest` default,
   or `io.prometheus.write.v2.Request` for remote-write 2.0 with its
   symbol table — ~40-60% smaller payloads, supported by Mimir >= 2.17),
   `send_native_histograms` (default `false`)
+
+Each endpoint queues up to `capacity * max_shards` series, the same
+budget as Prometheus' per-shard buffers; scrapes arriving at a full queue
+are dropped and counted in `remote_write_dropped_series_total`. A single
+scrape larger than the whole budget is still accepted while the queue is
+empty, so a big target is never dropped outright. Targets are
+spread over `max_shards` shards, and a target's next scrape is only sent once
+every request of its previous one finished, so samples of a series always
+arrive in order; the requests of one large scrape still go out in parallel.
+
+Secret files (`password_file`, `credentials_file`, `bearer_token_file`) and
+`ca_file` are re-read when they change, checked at most every 5 seconds, so
+rotated tokens and CA bundles take effect without a reload. A file that
+becomes unreadable, or a token or CA file that becomes empty or invalid,
+keeps the last good value and logs a warning; an empty `password_file` is a
+valid empty Basic-auth password and is applied. Files are re-read off the
+request path: a stalled read delays the rotation, never a scrape.
 
 `body_size_limit` (`100MB`, `64MiB`, `1048576B`, or `0` to disable; as in
 Prometheus, any other number needs a unit)
@@ -62,6 +81,14 @@ caps the decoded response a target may return; the body is streamed and the
 scrape fails once the cap is passed. Unlike Prometheus, which defaults to no
 limit, the default here is 128MiB, so a compromised or broken target cannot
 push the agent out of memory.
+
+`file_sd_configs` watch the parent directory of every `files` pattern (inotify
+on Linux), as Prometheus does, so target changes apply within a fraction of a
+second, including atomic rename-replace and Kubernetes ConfigMap updates.
+`refresh_interval` (default `5m`) remains a periodic re-read as a fallback; if
+a directory cannot be watched (it does not exist yet, inotify limits), a
+warning is logged and discovery relies on that polling, retrying the watch on
+each refresh.
 
 ### Native histograms and protobuf scraping
 
@@ -156,14 +183,17 @@ Unknown configuration fields are rejected at startup so unsupported setups
 
 Per-target synthetic series (`up`, `scrape_duration_seconds`,
 `scrape_samples_scraped`, `scrape_samples_post_metric_relabeling`,
-`scrape_series_added`) are emitted like Prometheus does.
+`scrape_series_added`) are emitted like Prometheus does. For
+`scrape_series_added` every target keeps the identities of its last
+successful scrape's series (one 64-bit hash per series), so the metric counts
+only series new since then; failed scrapes do not reset it.
 
 Staleness markers are **off by default** and enabled with
-`--staleness.enable-tracking`. Tracking costs one retained (snappy
-compressed) scrape body plus one hash per active series and per target, and
-for most backends the markers only duplicate what missing samples already
-imply. With the flag unset no body is retained, no per-series state is kept,
-and `prometheus_scrape_rs_tracked_series` stays at zero.
+`--staleness.enable-tracking`. Tracking reuses those series hashes and adds
+one retained (snappy compressed) scrape body per target; for most backends
+the markers only duplicate what missing samples already imply. With the flag
+unset no body is retained and `prometheus_scrape_rs_tracked_series` stays at
+zero.
 
 The agent also
 exposes its own self-monitoring metrics on `GET /metrics` and pushes them

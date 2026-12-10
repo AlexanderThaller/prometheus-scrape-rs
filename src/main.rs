@@ -202,8 +202,11 @@ async fn run(args: &Args) -> anyhow::Result<()> {
     let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
 
     let mut pipeline = load_config(&args.config_file)?;
+    // Lives across reloads so unchanged remote_write endpoints keep their
+    // queues instead of being drained and restarted.
+    let mut remote_writes = remote_write::RemoteWriteManager::default();
     loop {
-        let (remote_handle, sender_tasks) = remote_write::spawn_prepared(pipeline.endpoints);
+        let remote_handle = remote_writes.apply(pipeline.endpoints);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let scrape_tasks = scrape::spawn_prepared_jobs(
             pipeline.jobs,
@@ -235,19 +238,14 @@ async fn run(args: &Args) -> anyhow::Result<()> {
             let _ = task.await;
         }
         let _ = self_monitor.await;
-        // All scrape loops are gone; dropping the last handle closes the
-        // queues so the senders flush pending batches and exit.
-        let dropped = remote_handle.total_dropped();
+        // All scrape loops are gone; the manager now holds the only queue
+        // senders. On shutdown it closes them so the senders flush and exit;
+        // on reload, endpoints whose config did not change keep running.
         drop(remote_handle);
-        for task in sender_tasks {
-            let _ = task.await;
-        }
-        if dropped > 0 {
-            info!(dropped, "series dropped due to full remote-write queues");
-        }
 
         match reason {
             StopReason::Shutdown => {
+                shutdown_remote_writes(remote_writes).await;
                 // Stop accepting new connections and let any in-flight
                 // `POST /-/quit` response finish flushing before runtime exit.
                 web_task.abort();
@@ -260,6 +258,7 @@ async fn run(args: &Args) -> anyhow::Result<()> {
                 // only to tear it right back down.
                 if drain_shutdown_pending(&mut sigint, &mut sigterm, &mut lifecycle_rx).await {
                     state.ready.store(false, Ordering::Relaxed);
+                    shutdown_remote_writes(remote_writes).await;
                     web_task.abort();
                     state.wait_idle(std::time::Duration::from_secs(1)).await;
                     break;
@@ -271,6 +270,15 @@ async fn run(args: &Args) -> anyhow::Result<()> {
     }
     info!("shutdown complete");
     Ok(())
+}
+
+/// Flush and stop every remote-write sender.
+async fn shutdown_remote_writes(remote_writes: remote_write::RemoteWriteManager) {
+    let dropped = remote_writes.total_dropped();
+    remote_writes.shutdown().await;
+    if dropped > 0 {
+        info!(dropped, "series dropped due to full remote-write queues");
+    }
 }
 
 /// Non-blockingly check whether a shutdown signal or queued `POST /-/quit`

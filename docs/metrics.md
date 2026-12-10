@@ -72,7 +72,7 @@ can go to `0`.
 | `scrape_duration_seconds` | Wall-clock duration of the scrape. |
 | `scrape_samples_scraped` | Number of samples parsed from the scrape body. |
 | `scrape_samples_post_metric_relabeling` | Samples remaining after `metric_relabel_configs`. |
-| `scrape_series_added` | Series retained from this scrape. |
+| `scrape_series_added` | Series in this scrape that were not in the previous successful scrape (after `metric_relabel_configs`). The first scrape reports all its series; failed, empty and `sample_limit`-exceeded scrapes report `0` and do not reset what counts as previous. |
 
 These are the per-target counterparts to the aggregate
 `prometheus_scrape_rs_samples_scraped_total` self-metric above.
