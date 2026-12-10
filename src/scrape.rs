@@ -75,7 +75,8 @@ const REPORT_METRIC_NAMES: [&str; 5] = [
 /// TLS root store, DNS resolver, and connection pool.
 struct JobHttpConfig {
     accept: reqwest::header::HeaderValue,
-    authorization: Option<reqwest::header::HeaderValue>,
+    /// Re-reads credential files when they change, per request.
+    credentials: Credentials,
 }
 
 /// Spawn one manager task per scrape job. Tasks stop when `shutdown` flips
@@ -86,7 +87,7 @@ struct JobHttpConfig {
 /// retained and no per-series state is kept.
 struct PreparedJob {
     job: Arc<ScrapeConfig>,
-    client: reqwest::Client,
+    client: crate::auth::TlsClient,
     http: Arc<JobHttpConfig>,
 }
 
@@ -143,7 +144,7 @@ pub fn prepare_jobs(config: &Config) -> anyhow::Result<PreparedJobs> {
         })?;
         let http = Arc::new(JobHttpConfig {
             accept,
-            authorization: credentials.header_value().cloned(),
+            credentials,
         });
         jobs.push(PreparedJob {
             job: Arc::new(job.clone()),
@@ -252,7 +253,7 @@ pub fn spawn_jobs(
         };
         let http = Arc::new(JobHttpConfig {
             accept,
-            authorization: credentials.header_value().cloned(),
+            credentials,
         });
         handles.push(tokio::spawn(run_job(
             Arc::new(job.clone()),
@@ -286,7 +287,7 @@ const HEADER_SCRAPE_TIMEOUT: reqwest::header::HeaderName =
 async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
-    client: reqwest::Client,
+    client: crate::auth::TlsClient,
     http: Arc<JobHttpConfig>,
     body_pool: Arc<BodyBufferPool>,
     external_labels: Arc<[Label]>,
@@ -1135,7 +1136,7 @@ fn parse_body(
 
 async fn scrape_loop(
     target: Arc<Target>,
-    client: reqwest::Client,
+    client: crate::auth::TlsClient,
     http: Arc<JobHttpConfig>,
     body_pool: Arc<BodyBufferPool>,
     remote_write: RemoteWriteHandle,
@@ -1766,14 +1767,15 @@ struct ScrapeOutcome {
 
 async fn scrape_once(
     target: &Target,
-    client: &reqwest::Client,
+    client: &crate::auth::TlsClient,
     http: &JobHttpConfig,
     body_pool: &Arc<BodyBufferPool>,
     scratch: &mut ScrapeScratch,
 ) -> ScrapeOutcome {
     let start_ms = now_ms();
     let started = std::time::Instant::now();
-    let result = fetch(target, client, http, body_pool, scratch.last_body_len).await;
+    let client = client.get();
+    let result = fetch(target, &client, http, body_pool, scratch.last_body_len).await;
     let duration = started.elapsed();
 
     let mut up = 0.0;
@@ -1950,8 +1952,8 @@ async fn fetch(
         .timeout(target.timeout)
         .header(reqwest::header::ACCEPT, http.accept.clone())
         .header(HEADER_SCRAPE_TIMEOUT, target.timeout_header.clone());
-    if let Some(auth) = &http.authorization {
-        builder = builder.header(reqwest::header::AUTHORIZATION, auth.clone());
+    if let Some(auth) = http.credentials.header_value() {
+        builder = builder.header(reqwest::header::AUTHORIZATION, auth);
     }
     let mut response = builder.send().await?;
     let status = response.status();
@@ -3681,7 +3683,7 @@ relabel_configs:
 
         let http = Arc::new(JobHttpConfig {
             accept: reqwest::header::HeaderValue::from_static("text/plain"),
-            authorization: None,
+            credentials: Credentials::default(),
         });
         let (remote_write, _rw_tasks) = crate::remote_write::spawn(&[]).expect("noop remote_write");
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3689,7 +3691,7 @@ relabel_configs:
 
         let handle = tokio::spawn(scrape_loop(
             Arc::new(target),
-            reqwest::Client::new(),
+            reqwest::Client::new().into(),
             http,
             Arc::new(BodyBufferPool::default()),
             remote_write,
@@ -3859,7 +3861,7 @@ scrape_configs:
         crate::auth::ensure_crypto_provider();
         let http = JobHttpConfig {
             accept: reqwest::header::HeaderValue::from_static("text/plain"),
-            authorization: None,
+            credentials: Credentials::default(),
         };
         let pool = Arc::new(BodyBufferPool::default());
         let client = reqwest::Client::new();

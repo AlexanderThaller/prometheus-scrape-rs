@@ -543,7 +543,8 @@ struct HttpSender {
     name: String,
     url: reqwest::Url,
     protocol: ProtobufMessage,
-    client: reqwest::Client,
+    client: crate::auth::TlsClient,
+    credentials: Credentials,
     min_backoff: Duration,
     max_backoff: Duration,
     /// Number of in-flight delivery tasks currently backing off after a
@@ -658,15 +659,14 @@ impl Endpoint {
             reqwest::header::HeaderValue::from_static("snappy"),
         );
         default_headers.insert(HEADER_RW_VERSION, version);
-        if let Some(auth) = credentials.header_value() {
-            default_headers.insert(reqwest::header::AUTHORIZATION, auth.clone());
-        }
 
-        let client = crate::auth::build_client_with_headers(
-            config.remote_timeout.as_duration(),
-            &config.tls_config,
-            default_headers,
-        )
+        // The client is rebuilt when the CA file changes; credentials are
+        // applied per request so rotated secret files take effect.
+        let timeout = config.remote_timeout.as_duration();
+        let tls = config.tls_config.clone();
+        let client = crate::auth::TlsClient::new(&config.tls_config, move || {
+            crate::auth::build_client_with_headers(timeout, &tls, default_headers.clone())
+        })
         .with_context(|| format!("remote_write {name}: building client"))?;
 
         let sender = Arc::new(HttpSender {
@@ -674,6 +674,7 @@ impl Endpoint {
             url,
             protocol: config.protobuf_message,
             client,
+            credentials,
             min_backoff: config.queue_config.min_backoff.as_duration(),
             max_backoff: config.queue_config.max_backoff.as_duration(),
             retrying: AtomicUsize::new(0),
@@ -1079,8 +1080,8 @@ impl HttpSender {
 
     async fn send_once(&self, body: bytes::Bytes, sent: Written) -> Result<(), SendError> {
         let response = self
-            .client
-            .post(self.url.clone())
+            .credentials
+            .apply(self.client.get().post(self.url.clone()))
             .body(body)
             .send()
             .await

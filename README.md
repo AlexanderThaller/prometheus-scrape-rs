@@ -65,6 +65,11 @@ spread over `max_shards` shards, and a target's next scrape is only sent once
 every request of its previous one finished, so samples of a series always
 arrive in order; the requests of one large scrape still go out in parallel.
 
+Secret files (`password_file`, `credentials_file`, `bearer_token_file`) and
+`ca_file` are re-read when they change, checked at most every 5 seconds, so
+rotated tokens and CA bundles take effect without a reload. A file that
+becomes unreadable or empty keeps the last good value and logs a warning.
+
 `body_size_limit` (`100MB`, `64MiB`, `1048576B`, or `0` to disable; as in
 Prometheus, any other number needs a unit)
 caps the decoded response a target may return; the body is streamed and the
