@@ -165,6 +165,7 @@ fuzz_target!(|mode: FuzzMode<'_>| {
             }
             let fam = dto::MetricFamily {
                 name: Some(names[usize::from(name_idx) % names.len()].to_owned()),
+                help: None,
                 r#type: Some(kind as i32),
                 metric: vec![metric],
             };

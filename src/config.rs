@@ -173,13 +173,32 @@ fn expand_external_label_value(value: &str, lookup: impl Fn(&str) -> Option<Stri
     out
 }
 
-/// Deserialize a YAML null (a key without a value) as `T::default()`.
+/// Deserialize a YAML null (a key without a value) as `T::default()`, which
+/// for scalars is Go's zero value — what `yaml.v2` stores for a null in
+/// Prometheus, even where the field's default is something else.
 pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserialize a name scheme where null or `""` means unset, as for
+/// Prometheus' `metric_name_validation_scheme` (common's
+/// `ValidationScheme.Set("")`) and `metric_name_escaping_scheme` (a string
+/// whose `""` means "derive from the validation scheme").
+fn empty_as_unset<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::IntoDeserializer as _;
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(name) if name.is_empty() => Ok(None),
+        Some(name) => T::deserialize(name.as_str().into_deserializer()).map(Some),
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -292,8 +311,27 @@ impl Config {
                 anyhow::bail!("found multiple remote_write configs with name {name:?}");
             }
         }
-        for remote_write in &self.remote_write {
+        // Go has no unset string: an empty name and an omitted one are the
+        // same config there.
+        let normalized: Vec<RemoteWriteConfig> = self
+            .remote_write
+            .iter()
+            .map(|remote_write| {
+                let mut remote_write = remote_write.clone();
+                remote_write.name = remote_write.name.filter(|name| !name.is_empty());
+                remote_write
+            })
+            .collect();
+        for (i, remote_write) in normalized.iter().enumerate() {
             remote_write.validate()?;
+            // Like Prometheus' `WriteStorage.ApplyConfig`: two identical
+            // entries would send every sample twice.
+            if normalized[..i].contains(remote_write) {
+                anyhow::bail!(
+                    "duplicate remote write configs are not allowed, found duplicate for URL: {}",
+                    redact_url_str(&remote_write.url)
+                );
+            }
         }
         Ok(())
     }
@@ -331,14 +369,20 @@ pub struct GlobalConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct RawGlobalConfig {
+    /// A YAML null is zero, which (like an explicit `0s`) means the default.
+    #[serde(deserialize_with = "null_as_default")]
     scrape_interval: PromDuration,
     scrape_timeout: Option<PromDuration>,
     #[serde(deserialize_with = "null_as_default")]
     external_labels: BTreeMap<String, String>,
     scrape_protocols: Option<Vec<ScrapeProtocol>>,
+    #[serde(deserialize_with = "null_as_default")]
     scrape_native_histograms: bool,
+    #[serde(deserialize_with = "null_as_default")]
     always_scrape_classic_histograms: bool,
+    #[serde(deserialize_with = "empty_as_unset")]
     metric_name_validation_scheme: Option<NameValidationScheme>,
+    #[serde(deserialize_with = "empty_as_unset")]
     metric_name_escaping_scheme: Option<NameEscapingScheme>,
     // Accepted but unused, like Prometheus agent mode: rule evaluation and
     // query logging do not exist in a scraping agent.
@@ -522,14 +566,19 @@ impl GlobalConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ScrapeConfig {
+    #[serde(deserialize_with = "null_as_default")]
     pub job_name: String,
     pub scrape_interval: Option<PromDuration>,
     pub scrape_timeout: Option<PromDuration>,
+    #[serde(deserialize_with = "null_as_default")]
     pub metrics_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub scheme: String,
     #[serde(deserialize_with = "null_as_default")]
     pub params: HashMap<String, Vec<String>>,
+    #[serde(deserialize_with = "null_as_default")]
     pub honor_labels: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub honor_timestamps: bool,
     pub basic_auth: Option<BasicAuth>,
     pub authorization: Option<Authorization>,
@@ -537,10 +586,13 @@ pub struct ScrapeConfig {
     pub bearer_token_file: Option<PathBuf>,
     #[serde(deserialize_with = "null_as_default")]
     pub tls_config: TlsConfig,
+    #[serde(deserialize_with = "null_as_default")]
     pub sample_limit: u64,
     /// Maximum decoded scrape body accepted from a target. `0` disables the
     /// limit; unlike Prometheus, the default is a cap rather than unlimited,
     /// so a hostile or broken target cannot push the agent out of memory.
+    /// A YAML null is `0`, as in Prometheus.
+    #[serde(deserialize_with = "null_as_default")]
     pub body_size_limit: PromSize,
     /// Per-job overrides of the [`GlobalConfig`] settings of the same name.
     pub scrape_protocols: Option<Vec<ScrapeProtocol>>,
@@ -549,9 +601,12 @@ pub struct ScrapeConfig {
     /// Maximum buckets of a native histogram; larger ones are reduced in
     /// resolution until they fit, and fail the scrape if they cannot. `0`
     /// disables the limit.
+    #[serde(deserialize_with = "null_as_default")]
     pub native_histogram_bucket_limit: u32,
     /// Per-job overrides of the [`GlobalConfig`] name schemes.
+    #[serde(deserialize_with = "empty_as_unset")]
     pub metric_name_validation_scheme: Option<NameValidationScheme>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
     #[serde(deserialize_with = "null_as_default")]
     pub static_configs: Vec<StaticConfig>,
@@ -748,8 +803,19 @@ impl ScrapeConfig {
             &self.static_configs,
             self.name_validation(global),
             &self.job_name,
+            // Like Prometheus: with relabeling, a URL-looking target may be
+            // rewritten (blackbox `__param_target`); the final `__address__`
+            // is checked per target instead.
+            self.relabel_configs.is_empty(),
         )?;
         for file_sd in &self.file_sd_configs {
+            if let Some(name) = file_sd.files.iter().find(|name| !is_file_sd_name(name)) {
+                anyhow::bail!(
+                    "scrape config {:?}: file_sd_configs: path name {name:?} is not valid for \
+                     file discovery",
+                    self.job_name
+                );
+            }
             validate_positive_duration(
                 "file_sd_configs.refresh_interval",
                 file_sd.refresh_interval.as_duration(),
@@ -788,12 +854,13 @@ impl ScrapeConfig {
 /// Prometheus is deployed by prometheus-operator. The `api_server`,
 /// `kubeconfig_file` and `selectors` fields are not supported.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct KubernetesSdConfig {
+    /// Required, as in Prometheus ("role missing").
     pub role: KubernetesRole,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub namespaces: NamespaceDiscovery,
-    #[serde(deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub attach_metadata: AttachMetadata,
 }
 
@@ -1122,6 +1189,16 @@ impl QueueConfig {
 
 /// Reject zero or absurdly huge durations (> 365 days) that would panic
 /// `tokio::time::interval` or overflow `Instant::now() + period`.
+/// Whether `name` is a valid `file_sd_configs` pattern: a `.json`, `.yml` or
+/// `.yaml` file, with at most one `*`, in the last path segment. Prometheus'
+/// `patFileSDName`.
+fn is_file_sd_name(name: &str) -> bool {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^[^*]*(\*[^/]*)?\.(json|yml|yaml|JSON|YML|YAML)$").expect("valid regex")
+    });
+    PATTERN.is_match(name)
+}
+
 fn validate_positive_duration(field: &str, dur: Duration) -> anyhow::Result<()> {
     const MAX_DURATION: Duration = Duration::from_hours(8760);
     if dur.is_zero() {
@@ -1167,6 +1244,7 @@ fn validate_static_configs(
     static_configs: &[StaticConfig],
     name_validation: NameValidationScheme,
     job_name: &str,
+    check_addresses: bool,
 ) -> anyhow::Result<()> {
     for static_config in static_configs {
         for target in &static_config.targets {
@@ -1175,7 +1253,7 @@ fn validate_static_configs(
             }
             // A target is a `host:port` address; a URL here would be scraped as
             // a nonsensical host. Same check as Prometheus.
-            if target.contains('/') {
+            if check_addresses && target.contains('/') {
                 anyhow::bail!(
                     "scrape config {job_name:?}: static target {target:?} is not a valid hostname \
                      (targets are host:port; set scheme and metrics_path separately)"
@@ -1245,7 +1323,7 @@ const DEFAULT_BODY_SIZE_LIMIT: u64 = 128 * 1024 * 1024;
 /// components may be concatenated (`1MiB512KiB`, summed). Every component
 /// needs a unit (`1048576B`, not `1048576`), except the bare `0`, which means
 /// "no limit".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromSize(u64);
 
 impl PromSize {
@@ -1416,7 +1494,7 @@ impl<'de> Deserialize<'de> for PromSize {
 ///
 /// Mirrors the parsing rules of Prometheus's `model.ParseDuration`: one or
 /// more `<number><unit>` groups in strictly descending unit order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromDuration(Duration);
 
 impl PromDuration {
@@ -1604,6 +1682,55 @@ global:
     }
 
     #[test]
+    fn yaml_null_scalars_are_zero_values_like_prometheus() {
+        let yaml = r#"
+global:
+  scrape_interval:
+  scrape_native_histograms:
+  always_scrape_classic_histograms:
+  metric_name_validation_scheme: ""
+  metric_name_escaping_scheme: ""
+scrape_configs:
+  - job_name: nulls
+    metrics_path:
+    honor_labels:
+    honor_timestamps:
+    sample_limit:
+    body_size_limit:
+    native_histogram_bucket_limit:
+    metric_name_validation_scheme: ""
+    metric_name_escaping_scheme:
+"#;
+        let config = parse_yaml(yaml).expect("must load");
+        assert_eq!(config.global.scrape_interval, PromDuration::from_secs(60));
+        assert!(!config.global.scrape_native_histograms);
+        assert!(!config.global.always_scrape_classic_histograms);
+        assert_eq!(config.global.metric_name_validation_scheme, None);
+        assert_eq!(config.global.metric_name_escaping_scheme, None);
+        let job = &config.scrape_configs[0];
+        assert_eq!(job.metrics_path, "");
+        assert!(!job.honor_labels);
+        assert!(
+            !job.honor_timestamps,
+            "null is false, not the `true` default"
+        );
+        assert_eq!(job.sample_limit, 0);
+        assert_eq!(job.body_size_limit.as_bytes(), 0);
+        assert_eq!(job.native_histogram_bucket_limit, 0);
+        assert_eq!(job.metric_name_validation_scheme, None);
+        assert_eq!(job.metric_name_escaping_scheme, None);
+
+        let err = parse_yaml("scrape_configs:\n  - job_name: a\n    scheme:\n")
+            .expect_err("empty scheme");
+        assert!(err.to_string().contains("scheme"), "{err}");
+        let err = parse_yaml(
+            "scrape_configs:\n  - job_name: a\n    metric_name_validation_scheme: ascii\n",
+        )
+        .expect_err("unknown scheme");
+        assert!(err.to_string().contains("ascii"), "{err}");
+    }
+
+    #[test]
     fn relabel_rules_get_their_scope_name_validation() {
         let yaml = r"
 global:
@@ -1730,11 +1857,45 @@ scrape_configs:
     }
 
     #[test]
+    fn rejects_identical_remote_write_configs() {
+        let err = parse_yaml(
+            "remote_write:\n  - url: http://user:secret@r/api/v1/write\n  - url: \
+             http://user:secret@r/api/v1/write\n",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("duplicate remote write configs"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        // An empty name is the same as none.
+        let err = parse_yaml(
+            "remote_write:\n  - url: http://r/api/v1/write\n  - url: http://r/api/v1/write\n    \
+             name: ''\n",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("duplicate remote write configs"), "{err}");
+        // Same URL, different settings (e.g. one tenant each) is fine.
+        parse_yaml(
+            "remote_write:\n  - url: http://r/api/v1/write\n    headers: {X-Scope-OrgID: a}\n  \
+             - url: http://r/api/v1/write\n    headers: {X-Scope-OrgID: b}\n",
+        )
+        .expect("distinct configs for one URL are allowed");
+    }
+
+    #[test]
     fn rejects_url_as_static_target() {
         let yaml = "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: \
                     ['ok:9100', 'http://bad/metrics']\n";
         let err = parse_yaml(yaml).expect_err("must be rejected").to_string();
         assert!(err.contains("not a valid hostname"), "{err}");
+        // With relabel_configs the check is left to the final __address__
+        // (the blackbox exporter pattern), as in Prometheus.
+        parse_yaml(
+            "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: \
+             ['https://example.com/health']\n    relabel_configs:\n      - target_label: \
+             __address__\n        replacement: 127.0.0.1:9115\n",
+        )
+        .expect("URL targets are allowed when relabeling may rewrite them");
         parse_yaml(
             "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: ['ok:9100', \
              '[::1]:9100']\n",
@@ -1860,6 +2021,54 @@ kubernetes_sd_configs:
             vec!["monitoring", "default"]
         );
         assert!(config.kubernetes_sd_configs[1].attach_metadata.node);
+    }
+
+    #[test]
+    fn file_sd_patterns_must_name_json_or_yaml_files() {
+        for valid in [
+            "/etc/sd/*.json",
+            "targets.yml",
+            "/etc/sd/a*b.YAML",
+            "/x/y.yaml",
+        ] {
+            assert!(is_file_sd_name(valid), "{valid:?} must be accepted");
+        }
+        for invalid in [
+            "/etc/sd/*",
+            "targets.txt",
+            "/etc/*/x.json",
+            "/etc/sd/**.json.bak",
+        ] {
+            assert!(!is_file_sd_name(invalid), "{invalid:?} must be rejected");
+        }
+        let yaml = "
+job_name: files
+file_sd_configs:
+  - files: ['/etc/sd/*']
+";
+        let config: ScrapeConfig = serde_saphyr::from_str(yaml).expect("must parse");
+        let err = config
+            .validate(&GlobalConfig::default())
+            .expect_err("must fail")
+            .to_string();
+        assert!(
+            err.contains("not valid for file discovery"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn kubernetes_sd_configs_require_a_role() {
+        let yaml = "
+job_name: kube
+kubernetes_sd_configs:
+  - namespaces:
+      names: [default]
+";
+        let err = serde_saphyr::from_str::<ScrapeConfig>(yaml)
+            .expect_err("a missing role must be rejected")
+            .to_string();
+        assert!(err.contains("role"), "unexpected error: {err}");
     }
 
     #[test]

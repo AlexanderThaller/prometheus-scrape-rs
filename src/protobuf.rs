@@ -47,8 +47,9 @@ pub const MEDIA_TYPE: &str = "application/vnd.google.protobuf";
 /// The `proto` media-type parameter value naming the message type.
 pub const MESSAGE_TYPE: &str = "io.prometheus.client.MetricFamily";
 
-/// Finest exponential schema; finer histograms are reduced to it, like
-/// Prometheus does on ingestion.
+/// Finest exponential schema Prometheus' `Histogram.Validate` accepts. Finer
+/// (reserved) schemas fail the scrape: Prometheus only reduces them with
+/// `native_histogram_min_bucket_factor`, which is not supported here.
 const SCHEMA_MAX: i32 = 8;
 
 /// Coarsest exponential schema.
@@ -63,6 +64,11 @@ pub mod dto {
     pub struct MetricFamily {
         #[prost(string, optional, tag = "1")]
         pub name: Option<String>,
+        /// Raw bytes, so that invalid UTF-8 is a conversion error (as in
+        /// Prometheus) rather than a decode error for families that are
+        /// skipped anyway.
+        #[prost(bytes = "vec", optional, tag = "2")]
+        pub help: Option<Vec<u8>>,
         /// Raw [`MetricType`] value, kept as `i32` so an unknown type is an
         /// error rather than prost's silent fallback to the default.
         #[prost(enumeration = "MetricType", optional, tag = "3")]
@@ -853,20 +859,56 @@ pub fn parse_batch_with_options(
     compute_identity_hash: bool,
     interner: &mut StringInterner,
 ) -> Result<SeriesBatch, ParseError> {
-    parse_batch_with_labels(
+    let mut batch = parse_batch_with_labels(
         body,
         default_timestamp_ms,
         options,
         compute_identity_hash,
         interner,
         Vec::new(),
-    )
+    )?;
+    finish_native_histograms(&mut batch, options.bucket_limit)?;
+    Ok(batch)
+}
+
+/// Validate, compact and fit into `bucket_limit` every native histogram that
+/// `batch`'s series still reference, as Prometheus' scrape appenders do after
+/// metric relabeling. The first invalid one fails the scrape.
+///
+/// Required after [`parse_batch_with_labels`], which leaves this step to its
+/// caller so that histograms dropped by `metric_relabel_configs` are never
+/// checked.
+pub fn finish_native_histograms(
+    batch: &mut SeriesBatch,
+    bucket_limit: u32,
+) -> Result<(), ParseError> {
+    if batch.histograms.is_empty() {
+        return Ok(());
+    }
+    for entry in &batch.series {
+        let Some(idx) = (entry.histogram_idx as usize).checked_sub(1) else {
+            continue;
+        };
+        if let Err(message) = finish_native_histogram(&mut batch.histograms[idx], bucket_limit) {
+            let name = batch.labels
+                [entry.label_start as usize..(entry.label_start + entry.label_len) as usize]
+                .iter()
+                .find(|label| batch.arena.get(label.name) == METRIC_NAME_LABEL)
+                .map_or("", |label| batch.arena.get(label.value));
+            return Err(ParseError(format!("series {name:?}: {message}")));
+        }
+    }
+    Ok(())
 }
 
 /// Like [`parse_batch_with_options`], but reuses a caller-supplied
 /// `labels_buf` allocation as `batch.labels` so steady-state scrapes recycle
 /// the pre-finalization label buffer instead of allocating and freeing it per
 /// scrape.
+///
+/// Native histograms get only the span/bucket consistency check Prometheus'
+/// parser makes: call [`finish_native_histograms`] on the batch after metric
+/// relabeling, before using them.
 #[doc(hidden)]
 pub fn parse_batch_with_labels(
     body: &[u8],
@@ -894,20 +936,24 @@ pub fn parse_batch_with_labels(
         let family_bytes = read_bytes(&mut rest)
             .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
         let mut cursor = family_bytes;
-        let mut name: Option<&str> = None;
+        let mut name: &[u8] = &[];
+        let mut help: &[u8] = &[];
         let mut raw_type: i32 = 0;
         state.metric_slices.clear();
         while !cursor.is_empty() {
             let (tag, wire) = read_key(&mut cursor)
                 .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
             match tag {
-                1 => {
+                1 | 2 => {
                     expect_wire_type(wire, 2)
                         .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
-                    name = Some(
-                        read_str(&mut cursor)
-                            .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?,
-                    );
+                    let bytes = read_bytes(&mut cursor)
+                        .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?;
+                    if tag == 1 {
+                        name = bytes;
+                    } else {
+                        help = bytes;
+                    }
                 }
                 3 => {
                     expect_wire_type(wire, 0)
@@ -933,10 +979,21 @@ pub fn parse_batch_with_labels(
                     .map_err(|err| ParseError(format!("metric family #{index}: {err}")))?,
             }
         }
-        let family_name = name.unwrap_or_default();
+        // Like Prometheus, a family without metrics is skipped before its
+        // name, help or type is looked at.
+        if state.metric_slices.is_empty() {
+            continue;
+        }
+        let family_name = std::str::from_utf8(name).map_err(|_| {
+            ParseError(format!(
+                "metric family #{index}: invalid UTF-8 in metric name"
+            ))
+        })?;
+        let kind = family_kind(family_name, help, raw_type, options.name_validation)
+            .map_err(|message| ParseError(format!("metric family {family_name:?}: {message}")))?;
         convert_family_streaming(
             family_name,
-            raw_type,
+            kind,
             default_timestamp_ms,
             options,
             compute_identity_hash,
@@ -1098,7 +1155,7 @@ fn emit_histogram_streaming(
     let emit_classic =
         !native || (options.classic_histograms && !state.histogram.buckets.is_empty());
     if native {
-        let converted = native_histogram_raw(&mut state.histogram, gauge, options.bucket_limit)?;
+        let converted = native_histogram_raw(&mut state.histogram, gauge)?;
         push_batch_series(
             batch,
             &state.base,
@@ -1127,13 +1184,33 @@ fn emit_histogram_streaming(
     Ok(())
 }
 
+/// The checks Prometheus' parser makes on a (non-empty) family's name, help
+/// and type, returning its type.
+fn family_kind(
+    name: &str,
+    help: &[u8],
+    raw_type: i32,
+    name_validation: NameValidationScheme,
+) -> Result<dto::MetricType, String> {
+    if name.is_empty() {
+        return Err("metric family without a name".to_owned());
+    }
+    if !name_validation.is_valid_metric_name(name) {
+        return Err(format!("invalid metric name {name:?}"));
+    }
+    if std::str::from_utf8(help).is_err() {
+        return Err("invalid UTF-8 in help text".to_owned());
+    }
+    dto::MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal streaming protobuf conversion helper sharing scratch state"
 )]
 fn convert_family_streaming(
     name: &str,
-    raw_type: i32,
+    kind: dto::MetricType,
     default_timestamp_ms: i64,
     options: Options,
     compute_identity_hash: bool,
@@ -1141,17 +1218,6 @@ fn convert_family_streaming(
     interner: &mut StringInterner,
     state: &mut StreamParseState<'_>,
 ) -> Result<(), String> {
-    use dto::MetricType;
-
-    if name.is_empty() {
-        return Err("metric family without a name".to_owned());
-    }
-    if !options.name_validation.is_valid_metric_name(name) {
-        return Err(format!("invalid metric name {name:?}"));
-    }
-    let kind =
-        MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))?;
-
     let name_sym = interner.intern(&mut batch.arena, name);
     let mut syms = FamilyDerivedSyms::default();
     let mut prev_label_start: Option<usize> = None;
@@ -1553,8 +1619,10 @@ fn emit_classic_histogram_streaming(
 ) -> Result<(), String> {
     let le_name_sym = state.le_sym(batch, interner);
     let inf_val_sym = state.inf_sym(batch, interner);
+    // Like Prometheus (`GetSampleCountFloat() != 0`), any non-zero float
+    // count wins, NaN and negative values included.
     let count = match state.histogram.sample_count_float {
-        Some(count) if count > 0.0 => count,
+        Some(count) if count != 0.0 => count,
         _ => to_f64(state.histogram.sample_count),
     };
 
@@ -1610,12 +1678,15 @@ fn emit_classic_histogram_streaming(
         value: 0,
     });
 
+    // Like Prometheus, the first `+Inf` bucket ends the classic series;
+    // later buckets are ignored and no synthetic `+Inf` bucket follows.
+    let mut explicit_inf = false;
     for i in 0..bucket_len {
         let bucket = &state.histogram.buckets[i];
-        let value = if bucket.cumulative_count_float > 0.0 {
-            bucket.cumulative_count_float
-        } else {
+        let value = if bucket.cumulative_count_float == 0.0 {
             to_f64(bucket.cumulative_count)
+        } else {
+            bucket.cumulative_count_float
         };
         let le_val_sym = state
             .float_cache
@@ -1629,13 +1700,12 @@ fn emit_classic_histogram_streaming(
             identity_hash,
             None,
         );
+        if bucket.upper_bound == f64::INFINITY {
+            explicit_inf = true;
+            break;
+        }
     }
 
-    let explicit_inf = state
-        .histogram
-        .buckets
-        .last()
-        .is_some_and(|bucket| bucket.upper_bound == f64::INFINITY);
     if !explicit_inf {
         state.derived[last_idx].value = inf_val_sym;
         let identity_hash = finish_derived_hash(
@@ -1657,30 +1727,11 @@ fn emit_classic_histogram_streaming(
     Ok(())
 }
 
-fn validate_optional_float_count(field: &str, value: Option<f64>) -> Result<(), String> {
-    if let Some(v) = value
-        && (!v.is_finite() || v < 0.0)
-    {
-        return Err(format!(
-            "native histogram {field} {v} must be finite and non-negative"
-        ));
-    }
-    Ok(())
-}
-
-fn native_histogram_raw(
-    exposed: &mut RawHistogram,
-    gauge: bool,
-    bucket_limit: u32,
-) -> Result<Histogram, String> {
-    if exposed.schema < SCHEMA_MIN {
-        return Err(format!(
-            "native histogram schema {} is below the minimum of {SCHEMA_MIN}",
-            exposed.schema
-        ));
-    }
-    validate_optional_float_count("sample_count_float", exposed.sample_count_float)?;
-    validate_optional_float_count("zero_count_float", exposed.zero_count_float)?;
+/// The native histogram as exposed, with only the span/bucket consistency
+/// check Prometheus' parser makes. The rest of the validation, compaction and
+/// `native_histogram_bucket_limit` happen in [`finish_native_histogram`],
+/// after metric relabeling.
+fn native_histogram_raw(exposed: &mut RawHistogram, gauge: bool) -> Result<Histogram, String> {
     let float = exposed.sample_count_float.is_some_and(|v| v > 0.0)
         || exposed.zero_count_float.is_some_and(|v| v > 0.0)
         || !exposed.negative_counts.is_empty()
@@ -1709,7 +1760,8 @@ fn native_histogram_raw(
         histogram.negative_deltas = std::mem::take(&mut exposed.negative_deltas);
         histogram.positive_deltas = std::mem::take(&mut exposed.positive_deltas);
     }
-    finish_native_histogram(histogram, bucket_limit)
+    check_span_consistency(&histogram)?;
+    Ok(histogram)
 }
 
 /// Internal entry point that lets the scrape pipeline skip staleness identity
@@ -1744,6 +1796,16 @@ pub(crate) fn parse_with_options(
             ))
         })?;
     }
+    for series in &mut out {
+        if let Some(histogram) = series.histogram.as_deref_mut() {
+            finish_native_histogram(histogram, options.bucket_limit).map_err(|message| {
+                ParseError(format!(
+                    "series {:?}: {message}",
+                    series.labels[0].value.as_str()
+                ))
+            })?;
+        }
+    }
     Ok(out)
 }
 
@@ -1756,16 +1818,18 @@ fn convert_family(
 ) -> Result<(), String> {
     use dto::MetricType;
 
+    // Like Prometheus, a family without metrics is skipped before its name,
+    // help or type is looked at.
+    if family.metric.is_empty() {
+        return Ok(());
+    }
     let name = family.name.as_deref().unwrap_or_default();
-    if name.is_empty() {
-        return Err("metric family without a name".to_owned());
-    }
-    if !options.name_validation.is_valid_metric_name(name) {
-        return Err(format!("invalid metric name {name:?}"));
-    }
-    let raw_type = family.r#type.unwrap_or_default();
-    let kind =
-        MetricType::try_from(raw_type).map_err(|_| format!("unknown metric type {raw_type}"))?;
+    let kind = family_kind(
+        name,
+        family.help.as_deref().unwrap_or_default(),
+        family.r#type.unwrap_or_default(),
+        options.name_validation,
+    )?;
 
     out.reserve(family.metric.len());
     let mut prev_label_start: Option<usize> = None;
@@ -1817,11 +1881,8 @@ fn convert_family(
                 let emit_classic =
                     !native || (options.classic_histograms && !histogram.bucket.is_empty());
                 if native && !emit_classic {
-                    let converted = native_histogram(
-                        histogram,
-                        kind == MetricType::GaugeHistogram,
-                        options.bucket_limit,
-                    )?;
+                    let converted =
+                        native_histogram(histogram, kind == MetricType::GaugeHistogram)?;
                     out.push(build_series(
                         labels,
                         0.0,
@@ -1838,11 +1899,8 @@ fn convert_family(
                         compute_identity_hash,
                     };
                     if native {
-                        let converted = native_histogram(
-                            histogram,
-                            kind == MetricType::GaugeHistogram,
-                            options.bucket_limit,
-                        )?;
+                        let converted =
+                            native_histogram(histogram, kind == MetricType::GaugeHistogram)?;
                         out.push(series.histogram(converted));
                     }
                     if emit_classic {
@@ -2035,31 +2093,34 @@ impl SeriesBuilder<'_> {
         Ok(())
     }
 
-    /// The classic `_count`, `_sum` and cumulative `_bucket` series, plus
-    /// the `+Inf` bucket when the exposition leaves it implicit.
+    /// The classic `_count`, `_sum` and cumulative `_bucket` series up to and
+    /// including the first `+Inf` bucket, plus a `+Inf` bucket when the
+    /// exposition leaves it implicit (Prometheus' `getMagicLabel`).
     fn classic_histogram(
         &self,
         histogram: &dto::Histogram,
         out: &mut Vec<TimeSeries>,
     ) -> Result<(), String> {
         let count = match histogram.sample_count_float {
-            Some(count) if count > 0.0 => count,
+            Some(count) if count != 0.0 => count,
             _ => to_f64(histogram.sample_count.unwrap_or_default()),
         };
         out.push(self.float("_count", None, count)?);
         out.push(self.float("_sum", None, histogram.sample_sum.unwrap_or_default())?);
+        let mut explicit_inf = false;
         for bucket in &histogram.bucket {
             let value = match bucket.cumulative_count_float {
-                Some(count) if count > 0.0 => count,
+                Some(count) if count != 0.0 => count,
                 _ => to_f64(bucket.cumulative_count.unwrap_or_default()),
             };
-            let le = openmetrics_float::format(bucket.upper_bound.unwrap_or_default());
+            let upper_bound = bucket.upper_bound.unwrap_or_default();
+            let le = openmetrics_float::format(upper_bound);
             out.push(self.float("_bucket", Some(("le", &le)), value)?);
+            if upper_bound == f64::INFINITY {
+                explicit_inf = true;
+                break;
+            }
         }
-        let explicit_inf = histogram
-            .bucket
-            .last()
-            .is_some_and(|bucket| bucket.upper_bound == Some(f64::INFINITY));
         if !explicit_inf {
             out.push(self.float("_bucket", Some(("le", "+Inf")), count)?);
         }
@@ -2078,17 +2139,9 @@ fn is_native(histogram: &dto::Histogram) -> bool {
         || histogram.zero_count_float.unwrap_or_default() > 0.0
 }
 
-fn native_histogram(
-    exposed: &mut dto::Histogram,
-    gauge: bool,
-    bucket_limit: u32,
-) -> Result<Histogram, String> {
+/// Owned-path twin of [`native_histogram_raw`].
+fn native_histogram(exposed: &mut dto::Histogram, gauge: bool) -> Result<Histogram, String> {
     let schema = exposed.schema.unwrap_or_default();
-    if schema < SCHEMA_MIN {
-        return Err(format!(
-            "native histogram schema {schema} is below the minimum of {SCHEMA_MIN}"
-        ));
-    }
     let spans = |spans: &[dto::BucketSpan]| -> Vec<BucketSpan> {
         spans
             .iter()
@@ -2100,10 +2153,8 @@ fn native_histogram(
     };
     // Mirrors Prometheus `isFloatHistogram`: positive float counts or any
     // float bucket marks a float histogram, whose buckets are absolute counts
-    // instead of deltas. Explicitly-zero optional float counts preserve
-    // integer counts and side-bucket deltas.
-    validate_optional_float_count("sample_count_float", exposed.sample_count_float)?;
-    validate_optional_float_count("zero_count_float", exposed.zero_count_float)?;
+    // instead of deltas. Otherwise the float count fields are ignored, as
+    // upstream, whatever their value.
     let float = exposed.sample_count_float.is_some_and(|v| v > 0.0)
         || exposed.zero_count_float.is_some_and(|v| v > 0.0)
         || !exposed.negative_count.is_empty()
@@ -2132,13 +2183,50 @@ fn native_histogram(
         histogram.negative_deltas = std::mem::take(&mut exposed.negative_delta);
         histogram.positive_deltas = std::mem::take(&mut exposed.positive_delta);
     }
-    finish_native_histogram(histogram, bucket_limit)
+    check_span_consistency(&histogram)?;
+    Ok(histogram)
 }
 
-fn finish_native_histogram(
-    mut histogram: Histogram,
-    bucket_limit: u32,
-) -> Result<Histogram, String> {
+/// Prometheus' `checkNativeHistogramConsistency`, the only native histogram
+/// check its protobuf parser makes: the span lengths of each side must add
+/// up to the number of exposed buckets.
+fn check_span_consistency(histogram: &Histogram) -> Result<(), String> {
+    for (side, spans, buckets) in [
+        (
+            "positive",
+            &histogram.positive_spans,
+            bucket_len(histogram, Side::Positive),
+        ),
+        (
+            "negative",
+            &histogram.negative_spans,
+            bucket_len(histogram, Side::Negative),
+        ),
+    ] {
+        let covered: u64 = spans.iter().map(|span| u64::from(span.length)).sum();
+        if covered != buckets as u64 {
+            return Err(format!(
+                "{side} spans cover {covered} buckets but {buckets} are exposed"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate, compact and fit a native histogram into `bucket_limit`, as
+/// Prometheus' scrape appenders and `Histogram.Validate` do after metric
+/// relabeling. An error fails the scrape.
+///
+/// Schemas outside `-4..=8` are rejected, as Prometheus' `Validate` rejects
+/// them: without `native_histogram_min_bucket_factor` (not supported here),
+/// Prometheus does not reduce finer schemas before validating.
+fn finish_native_histogram(histogram: &mut Histogram, bucket_limit: u32) -> Result<(), String> {
+    if !(SCHEMA_MIN..=SCHEMA_MAX).contains(&histogram.schema) {
+        return Err(format!(
+            "native histogram schema {} is outside the valid range {SCHEMA_MIN}..={SCHEMA_MAX}",
+            histogram.schema
+        ));
+    }
     if !histogram.zero_threshold.is_finite() || histogram.zero_threshold < 0.0 {
         return Err(format!(
             "native histogram zero_threshold {} must be finite and non-negative",
@@ -2162,31 +2250,27 @@ fn finish_native_histogram(
     validate_side(
         "negative",
         &histogram.negative_spans,
-        bucket_len(&histogram, Side::Negative),
+        bucket_len(histogram, Side::Negative),
         &histogram.negative_deltas,
         &histogram.negative_counts,
     )?;
     validate_side(
         "positive",
         &histogram.positive_spans,
-        bucket_len(&histogram, Side::Positive),
+        bucket_len(histogram, Side::Positive),
         &histogram.positive_deltas,
         &histogram.positive_counts,
     )?;
-    check_integer_count(&histogram)?;
+    check_integer_count(histogram)?;
     // Like Prometheus' protobuf parser (`Compact(0)`), drop empty buckets
-    // before anything else: client_golang pads small gaps with empty
+    // before the bucket limit: client_golang pads small gaps with empty
     // buckets, which would otherwise be sent on the wire and count against
     // `native_histogram_bucket_limit`.
-    compact_empty_buckets(&mut histogram)?;
+    compact_empty_buckets(histogram)?;
 
-    if histogram.schema > SCHEMA_MAX {
-        reduce_resolution(&mut histogram, SCHEMA_MAX)?;
-    }
     if bucket_limit > 0 {
         let limit = usize::try_from(bucket_limit).unwrap_or(usize::MAX);
-        while bucket_len(&histogram, Side::Negative) + bucket_len(&histogram, Side::Positive)
-            > limit
+        while bucket_len(histogram, Side::Negative) + bucket_len(histogram, Side::Positive) > limit
         {
             if histogram.schema <= SCHEMA_MIN {
                 return Err(format!(
@@ -2195,10 +2279,10 @@ fn finish_native_histogram(
                 ));
             }
             let coarser = histogram.schema - 1;
-            reduce_resolution(&mut histogram, coarser)?;
+            reduce_resolution(histogram, coarser)?;
         }
     }
-    Ok(histogram)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2569,6 +2653,7 @@ mod tests {
     fn family(name: &str, kind: dto::MetricType, metric: Vec<dto::Metric>) -> dto::MetricFamily {
         dto::MetricFamily {
             name: Some(name.to_owned()),
+            help: None,
             r#type: Some(kind as i32),
             metric,
         }
@@ -2951,27 +3036,32 @@ mod tests {
         out
     }
 
+    /// Prometheus' agent appender runs `Histogram.Validate`, which accepts
+    /// exponential schemas -4..=8 only. Finer schemas (Prometheus reserves
+    /// up to 52) are only reduced with `native_histogram_min_bucket_factor`,
+    /// which is not supported here, so they fail the scrape as upstream.
     #[test]
-    fn schema_above_eight_is_reduced() -> Result<(), ParseError> {
-        // Schema 9 indices 1..=4 and 7 merge pairwise into schema 8:
-        // ((i - 1) >> 1) + 1 → 1, 1, 2, 2, 4.
-        let series = parse(
-            &histogram_family(dto::Histogram {
-                sample_count: Some(15),
-                schema: Some(9),
+    fn schema_outside_minus_four_to_eight_fails_the_scrape() -> Result<(), ParseError> {
+        let exposed = |schema| {
+            histogram_family(dto::Histogram {
+                sample_count: Some(5),
+                schema: Some(schema),
                 positive_span: vec![span(1, 4), span(2, 1)],
-                positive_delta: vec![1, 1, 1, 1, 1],
+                positive_delta: vec![1, 0, 0, 0, 0],
                 ..dto::Histogram::default()
-            }),
-            TS,
-            options(),
-        )?;
-        let histogram = series[0].histogram.as_deref().expect("native histogram");
-        assert_eq!(histogram.schema, 8);
-        assert_eq!(
-            absolute(&histogram.positive_spans, &histogram.positive_deltas),
-            [(1, 3), (2, 7), (4, 5)]
-        );
+            })
+        };
+        for schema in [-4, 0, 8] {
+            let series = parse(&exposed(schema), TS, options())?;
+            let histogram = series[0].histogram.as_deref().expect("native histogram");
+            assert_eq!(histogram.schema, schema);
+            parse_batch(&exposed(schema), TS, options())?;
+        }
+        for schema in [-53, -9, -5, 9, 52, 53] {
+            let err = parse(&exposed(schema), TS, options()).expect_err("invalid schema");
+            assert!(err.to_string().contains("outside the valid range"), "{err}");
+            assert!(parse_batch(&exposed(schema), TS, options()).is_err());
+        }
         Ok(())
     }
 
@@ -3109,16 +3199,19 @@ mod tests {
         let series = parse(
             &histogram_family(dto::Histogram {
                 sample_count_float: Some(3.0),
-                schema: Some(9),
+                schema: Some(1),
                 positive_span: vec![span(1, 2)],
                 positive_count: vec![1.5, 1.5],
                 ..dto::Histogram::default()
             }),
             TS,
-            options(),
+            Options {
+                bucket_limit: 1,
+                ..options()
+            },
         )?;
         let histogram = series[0].histogram.as_deref().expect("native histogram");
-        assert_eq!(histogram.schema, 8);
+        assert_eq!(histogram.schema, 0);
         assert_eq!(
             histogram.positive_spans,
             [BucketSpan {
@@ -3163,7 +3256,7 @@ mod tests {
                     positive_span: vec![span(0, 0)],
                     ..dto::Histogram::default()
                 },
-                "below the minimum",
+                "outside the valid range",
             ),
             (
                 dto::Histogram {
@@ -3195,6 +3288,7 @@ mod tests {
             (
                 dto::MetricFamily {
                     name: Some("m".to_owned()),
+                    help: None,
                     r#type: Some(42),
                     metric: vec![counter(&[])],
                 },
@@ -3551,8 +3645,15 @@ mod tests {
 
         // Truncated & malformed inputs fail parse_batch cleanly.
         assert!(parse_batch(&framed[..framed.len() - 1], TS, options()).is_err());
-        // Invalid UTF-8 in family name.
-        assert!(parse_batch(&[4, (1 << 3) | 2, 2, 0xff, 0xfe], TS, options()).is_err());
+        // Invalid UTF-8 in the name of a family with a metric.
+        assert!(
+            parse_batch(
+                &[6, (1 << 3) | 2, 2, 0xff, 0xfe, (4 << 3) | 2, 0],
+                TS,
+                options()
+            )
+            .is_err()
+        );
         // Wrong wire type on family name (varint instead of length-delimited).
         assert!(parse_batch(&[2, 1 << 3, 1], TS, options()).is_err());
         // Invalid wire type 6.
@@ -3562,8 +3663,10 @@ mod tests {
 
     #[test]
     fn native_histogram_extreme_schema_and_bucket_merge_overflow_do_not_panic() {
-        // schema >= 72 (and i32::MAX) used to shift-overflow in merge_buckets.
-        for schema in [72, 100, i32::MAX] {
+        // schema >= 72 (and i32::MAX) used to shift-overflow in merge_buckets;
+        // now they are rejected before any reduction, like every schema
+        // outside -4..=8.
+        for schema in [72, 100, i32::MAX, i32::MIN] {
             let wire = body(&[family(
                 "extreme_schema",
                 dto::MetricType::Histogram,
@@ -3582,38 +3685,20 @@ mod tests {
                     ..dto::Metric::default()
                 }],
             )]);
-            let owned = parse(&wire, TS, options()).expect("extreme schema reduces cleanly");
-            let batch = parse_batch(&wire, TS, options()).expect("batch reduces cleanly");
-            assert_eq!(batch.to_timeseries(), owned);
-            let hist = owned[0].histogram.as_ref().expect("native histogram");
-            assert_eq!(hist.schema, SCHEMA_MAX);
-            // Input indices -2, -1, 0 (counts 1, 1, 2) collapse to bucket 0
-            // (count 4), and index 1 (count 1) lands in bucket 1 (count 1).
-            assert_eq!(
-                hist.positive_spans,
-                vec![BucketSpan {
-                    offset: 0,
-                    length: 2,
-                }]
-            );
-            assert_eq!(hist.positive_deltas, vec![4, -3]);
-            let mut reduced_buckets = Vec::new();
-            let mut idx = 0i32;
-            let mut acc = 0i64;
-            let mut deltas = hist.positive_deltas.iter();
-            for span in &hist.positive_spans {
-                idx += span.offset;
-                for _ in 0..span.length {
-                    acc += *deltas.next().expect("delta for bucket");
-                    reduced_buckets.push((idx, acc));
-                    idx += 1;
-                }
+            for limit in [0, 1] {
+                let options = Options {
+                    bucket_limit: limit,
+                    ..options()
+                };
+                let err = parse(&wire, TS, options).expect_err("extreme schema");
+                assert!(err.to_string().contains("outside the valid range"), "{err}");
+                assert!(parse_batch(&wire, TS, options).is_err());
             }
-            assert_eq!(reduced_buckets, vec![(0, 4), (1, 1)]);
         }
 
-        // Two adjacent buckets with i64::MAX count merging at schema 9 -> 8
-        // must return Err instead of overflowing i64.
+        // Two adjacent buckets with i64::MAX count merging at schema 1 -> 0
+        // (forced by the bucket limit) must return Err instead of
+        // overflowing i64.
         let overflow_wire = body(&[family(
             "overflow_merge",
             dto::MetricType::Histogram,
@@ -3623,7 +3708,7 @@ mod tests {
                     // the error must come from the merge itself.
                     sample_count: Some(u64::MAX - 1),
                     sample_sum: Some(1.0),
-                    schema: Some(9),
+                    schema: Some(1),
                     positive_span: vec![dto::BucketSpan {
                         offset: Some(1),
                         length: Some(2),
@@ -3634,8 +3719,13 @@ mod tests {
                 ..dto::Metric::default()
             }],
         )]);
-        assert!(parse(&overflow_wire, TS, options()).is_err());
-        assert!(parse_batch(&overflow_wire, TS, options()).is_err());
+        let limited = Options {
+            bucket_limit: 1,
+            ..options()
+        };
+        assert!(parse(&overflow_wire, TS, options()).is_ok());
+        assert!(parse(&overflow_wire, TS, limited).is_err());
+        assert!(parse_batch(&overflow_wire, TS, limited).is_err());
     }
 
     #[test]
@@ -3699,12 +3789,24 @@ mod tests {
                 schema: Some(0),
                 sample_count_float: Some(f64::NAN),
                 zero_threshold: Some(0.001),
+                positive_span: vec![span(0, 1)],
+                positive_count: vec![1.0],
                 ..dto::Histogram::default()
             },
             dto::Histogram {
                 schema: Some(0),
                 sample_count_float: Some(-5.0),
                 zero_threshold: Some(0.001),
+                positive_span: vec![span(0, 1)],
+                positive_count: vec![1.0],
+                ..dto::Histogram::default()
+            },
+            dto::Histogram {
+                schema: Some(0),
+                zero_count_float: Some(-1.0),
+                zero_threshold: Some(0.001),
+                positive_span: vec![span(0, 1)],
+                positive_count: vec![1.0],
                 ..dto::Histogram::default()
             },
         ];
@@ -3754,6 +3856,39 @@ mod tests {
         assert_eq!(hist.zero_count, HistogramCount::Int(2));
         assert_eq!(hist.positive_deltas, vec![3]);
         assert_eq!(hist.positive_counts, [] as [f64; 0]);
+    }
+
+    /// Prometheus' `isFloatHistogram` needs a positive float count or float
+    /// buckets; otherwise the float count fields are ignored, whatever their
+    /// value, and the histogram is ingested as an integer one.
+    #[test]
+    fn invalid_float_counts_are_ignored_on_integer_histograms() -> Result<(), ParseError> {
+        for (sample_count_float, zero_count_float) in [
+            (Some(f64::NAN), None),
+            (Some(-5.0), None),
+            (None, Some(-1.0)),
+            (Some(f64::NAN), Some(f64::NAN)),
+            (Some(f64::NEG_INFINITY), Some(-0.5)),
+        ] {
+            let wire = histogram_family(dto::Histogram {
+                schema: Some(0),
+                sample_count: Some(3),
+                sample_count_float,
+                zero_count: Some(1),
+                zero_count_float,
+                zero_threshold: Some(0.001),
+                positive_span: vec![span(0, 1)],
+                positive_delta: vec![2],
+                ..dto::Histogram::default()
+            });
+            let owned = parse(&wire, TS, options())?;
+            assert_eq!(parse_batch(&wire, TS, options())?.to_timeseries(), owned);
+            let hist = owned[0].histogram.as_deref().expect("native histogram");
+            assert_eq!(hist.count, HistogramCount::Int(3));
+            assert_eq!(hist.zero_count, HistogramCount::Int(1));
+            assert_eq!(hist.positive_deltas, [2]);
+        }
+        Ok(())
     }
 
     #[test]
@@ -3838,19 +3973,6 @@ mod tests {
                 positive_count: vec![f64::INFINITY],
                 ..dto::Histogram::default()
             },
-            // Merging two `f64::MAX` buckets when reducing schema 9 -> 8
-            // overflows to +Inf.
-            dto::Histogram {
-                schema: Some(9),
-                sample_count_float: Some(f64::MAX),
-                zero_threshold: Some(0.001),
-                positive_span: vec![dto::BucketSpan {
-                    offset: Some(1),
-                    length: Some(2),
-                }],
-                positive_count: vec![f64::MAX, f64::MAX],
-                ..dto::Histogram::default()
-            },
         ];
         for bad in invalid_cases {
             let wire = body(&[family(
@@ -3864,5 +3986,222 @@ mod tests {
             assert!(parse(&wire, TS, options()).is_err());
             assert!(parse_batch(&wire, TS, options()).is_err());
         }
+
+        // Merging two `f64::MAX` buckets when the bucket limit reduces
+        // schema 1 -> 0 overflows to +Inf.
+        let wire = histogram_family(dto::Histogram {
+            schema: Some(1),
+            sample_count_float: Some(f64::MAX),
+            zero_threshold: Some(0.001),
+            positive_span: vec![span(1, 2)],
+            positive_count: vec![f64::MAX, f64::MAX],
+            ..dto::Histogram::default()
+        });
+        let limited = Options {
+            bucket_limit: 1,
+            ..options()
+        };
+        assert!(parse(&wire, TS, limited).is_err());
+        assert!(parse_batch(&wire, TS, limited).is_err());
+    }
+
+    fn classic_bucket(upper_bound: f64, count: u64) -> dto::Bucket {
+        dto::Bucket {
+            cumulative_count: Some(count),
+            upper_bound: Some(upper_bound),
+            ..dto::Bucket::default()
+        }
+    }
+
+    /// Prometheus' `getMagicLabel` stops at the first `+Inf` bucket: later
+    /// buckets are ignored and no synthetic `+Inf` follows, so there is
+    /// never a duplicate `le="+Inf"` series.
+    #[test]
+    fn classic_buckets_stop_at_the_first_inf_bucket() -> Result<(), ParseError> {
+        let classic = Options {
+            native_histograms: false,
+            ..options()
+        };
+        for (buckets, expected_le) in [
+            (
+                vec![
+                    classic_bucket(1.0, 1),
+                    classic_bucket(f64::INFINITY, 3),
+                    classic_bucket(5.0, 4),
+                ],
+                vec!["1.0", "+Inf"],
+            ),
+            (
+                vec![
+                    classic_bucket(f64::INFINITY, 3),
+                    classic_bucket(f64::INFINITY, 4),
+                ],
+                vec!["+Inf"],
+            ),
+            (vec![classic_bucket(1.0, 1)], vec!["1.0", "+Inf"]),
+            (Vec::new(), vec!["+Inf"]),
+        ] {
+            let wire = histogram_family(dto::Histogram {
+                sample_count: Some(9),
+                sample_sum: Some(1.0),
+                bucket: buckets,
+                ..dto::Histogram::default()
+            });
+            let owned = parse(&wire, TS, classic)?;
+            assert_eq!(parse_batch(&wire, TS, classic)?.to_timeseries(), owned);
+            let les: Vec<&str> = owned.iter().filter_map(|s| label(s, "le")).collect();
+            assert_eq!(les, expected_le);
+        }
+        // An explicit `+Inf` bucket keeps its own count; only a synthetic
+        // one takes the histogram's.
+        let wire = histogram_family(dto::Histogram {
+            sample_count: Some(9),
+            bucket: vec![classic_bucket(f64::INFINITY, 3), classic_bucket(2.0, 4)],
+            ..dto::Histogram::default()
+        });
+        let owned = parse(&wire, TS, classic)?;
+        assert_eq!(owned.len(), 3);
+        assert_eq!(owned[2].sample.value, 3.0);
+        Ok(())
+    }
+
+    /// Prometheus uses a float count whenever it is non-zero
+    /// (`GetSampleCountFloat() != 0`, `GetCumulativeCountFloat() != 0`),
+    /// negative and NaN values included.
+    #[test]
+    fn classic_float_counts_override_when_non_zero() -> Result<(), ParseError> {
+        let classic = Options {
+            native_histograms: false,
+            ..options()
+        };
+        let wire = histogram_family(dto::Histogram {
+            sample_count: Some(9),
+            sample_count_float: Some(-2.0),
+            bucket: vec![
+                dto::Bucket {
+                    cumulative_count: Some(1),
+                    cumulative_count_float: Some(f64::NAN),
+                    upper_bound: Some(1.0),
+                },
+                dto::Bucket {
+                    cumulative_count: Some(2),
+                    cumulative_count_float: Some(-1.5),
+                    upper_bound: Some(2.0),
+                },
+                dto::Bucket {
+                    cumulative_count: Some(3),
+                    cumulative_count_float: Some(0.0),
+                    upper_bound: Some(3.0),
+                },
+            ],
+            ..dto::Histogram::default()
+        });
+        let owned = parse(&wire, TS, classic)?;
+        let batch = parse_batch(&wire, TS, classic)?.to_timeseries();
+        for series in [&owned, &batch] {
+            let values: Vec<f64> = series.iter().map(|s| s.sample.value).collect();
+            // _count, _sum, le=1, le=2, le=3, synthetic +Inf.
+            assert_eq!(values.len(), 6);
+            assert_eq!(values[0], -2.0);
+            assert!(values[2].is_nan());
+            assert_eq!(values[3], -1.5);
+            assert_eq!(values[4], 3.0);
+            assert_eq!(values[5], -2.0);
+        }
+        Ok(())
+    }
+
+    /// Prometheus skips a family without metrics before validating its
+    /// name, help or type.
+    #[test]
+    fn empty_families_are_skipped_before_validation() -> Result<(), ParseError> {
+        let empty = |name: &str, kind: i32, help: Option<Vec<u8>>| dto::MetricFamily {
+            name: Some(name.to_owned()),
+            help,
+            r#type: Some(kind),
+            metric: Vec::new(),
+        };
+        let counter = family(
+            "ok_total",
+            dto::MetricType::Counter,
+            vec![dto::Metric {
+                counter: Some(dto::Counter { value: Some(1.0) }),
+                ..dto::Metric::default()
+            }],
+        );
+        let wire = body(&[
+            empty("", 0, None),
+            empty("bad name", 0, None),
+            empty("unknown_type", 42, None),
+            empty("bad_help", 0, Some(vec![0xff, 0xfe])),
+            counter,
+        ]);
+        let owned = parse(&wire, TS, options())?;
+        assert_eq!(names(&owned), ["ok_total"]);
+        assert_eq!(parse_batch(&wire, TS, options())?.to_timeseries(), owned);
+        Ok(())
+    }
+
+    /// Prometheus fails the scrape on HELP text that is not valid UTF-8.
+    #[test]
+    fn invalid_utf8_help_fails_the_scrape() {
+        let with_help = |help: Vec<u8>| {
+            body(&[dto::MetricFamily {
+                help: Some(help),
+                ..family(
+                    "m_total",
+                    dto::MetricType::Counter,
+                    vec![dto::Metric {
+                        counter: Some(dto::Counter { value: Some(1.0) }),
+                        ..dto::Metric::default()
+                    }],
+                )
+            }])
+        };
+        let valid = with_help("Requests, über alles.".as_bytes().to_vec());
+        assert!(parse(&valid, TS, options()).is_ok());
+        assert!(parse_batch(&valid, TS, options()).is_ok());
+        let invalid = with_help(vec![b'o', b'k', 0xc3]);
+        let err = parse(&invalid, TS, options()).expect_err("invalid help");
+        assert!(err.to_string().contains("help"), "{err}");
+        let err = parse_batch(&invalid, TS, options()).expect_err("invalid help");
+        assert!(err.to_string().contains("help"), "{err}");
+    }
+
+    /// Only the span/bucket consistency check runs at parse time, as in
+    /// Prometheus' parser; everything else waits for
+    /// [`finish_native_histograms`], which sees only the series that are
+    /// still in the batch.
+    #[test]
+    fn parse_batch_with_labels_defers_all_but_the_consistency_check() {
+        let parse_deferred = |wire: &[u8]| {
+            parse_batch_with_labels(
+                wire,
+                TS,
+                options(),
+                false,
+                &mut StringInterner::default(),
+                Vec::new(),
+            )
+        };
+        let inconsistent = histogram_family(dto::Histogram {
+            positive_span: vec![span(0, 2)],
+            positive_delta: vec![1],
+            ..dto::Histogram::default()
+        });
+        assert!(parse_deferred(&inconsistent).is_err());
+
+        let count_mismatch = histogram_family(dto::Histogram {
+            sample_count: Some(7),
+            schema: Some(12),
+            positive_span: vec![span(0, 1)],
+            positive_delta: vec![1],
+            ..dto::Histogram::default()
+        });
+        let mut batch = parse_deferred(&count_mismatch).expect("deferred");
+        assert!(finish_native_histograms(&mut batch, 0).is_err());
+        // Without the series (as after relabeling drops it), nothing fails.
+        batch.series.clear();
+        assert!(finish_native_histograms(&mut batch, 0).is_ok());
     }
 }

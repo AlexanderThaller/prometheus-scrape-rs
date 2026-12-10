@@ -630,3 +630,30 @@ const CASES: &[Case] = &[
         output: Some(&[("__name__", "disk_usage_bytes"), ("__unit__", "bytes")]),
     },
 ];
+
+/// Upstream `TestConfig_UnmarshalNullRegex` (`relabel_test.go` line 1777): a
+/// quoted `'null'` is the regex `null`, and an omitted regex is the default.
+/// Extended with what `yaml.v2` does for an unquoted null: the field's zero
+/// value, which for `regex` Prometheus turns into the empty regex.
+#[test]
+fn upstream_unmarshal_null_regex() {
+    let configs: Vec<RelabelConfig> = serde_saphyr::from_str(
+        r"
+- source_labels: [plane]
+  regex: 'null'
+  target_label: plane
+  replacement: ''
+- source_labels: [__address__]
+  target_label: __param_target
+- source_labels: [plane]
+  regex:
+  target_label: plane
+  replacement:
+",
+    )
+    .expect("parses");
+    assert_eq!(configs[0].regex.source, "null");
+    assert_eq!(configs[1].regex.source, "(.*)");
+    assert_eq!(configs[2].regex.source, "");
+    assert_eq!(configs[2].replacement, "");
+}

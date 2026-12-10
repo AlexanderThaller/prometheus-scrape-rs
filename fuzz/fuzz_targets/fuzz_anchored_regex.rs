@@ -24,7 +24,7 @@ fuzz_target!(|data: FuzzInput| {
     // Go RE2 syntax the same way `AnchoredRegex::new` does.
     let reference = regex::RegexBuilder::new(&format!(
         "^(?s:{})$",
-        go_regex_to_rust(&data.pattern)
+        go_regex_to_rust(&data.pattern).expect("AnchoredRegex::new accepted it")
     ))
     .size_limit(256 * 1024 * 1024)
     .build()

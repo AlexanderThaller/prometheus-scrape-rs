@@ -31,7 +31,10 @@ use crate::config::ScrapeConfig;
 ///
 /// This is also the on-disk format of `file_sd` files (a list of groups,
 /// JSON or YAML — JSON parses as YAML).
+///
+/// Unknown keys are rejected, as Prometheus does for `file_sd` files.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetGroup {
     #[serde(default, deserialize_with = "crate::config::null_as_default")]
     pub targets: Vec<String>,
@@ -334,7 +337,7 @@ fn read_file_sd(
     let mut seen_paths = HashSet::new();
     for config in configs {
         for pattern in &config.files {
-            let paths = match glob::glob(pattern) {
+            let paths = match glob::glob(&go_glob_pattern(pattern)) {
                 Ok(paths) => paths,
                 Err(err) => {
                     warn!(job, pattern, %err, "invalid file_sd glob pattern");
@@ -362,9 +365,8 @@ fn read_file_sd(
                         continue;
                     }
                 };
-                match serde_saphyr::from_str::<Option<Vec<TargetGroup>>>(&contents) {
-                    Ok(parsed) => {
-                        let mut parsed = parsed.unwrap_or_default();
+                match parse_file_sd(&contents) {
+                    Ok(mut parsed) => {
                         let filepath = path.display().to_string();
                         for group in &mut parsed {
                             group
@@ -388,9 +390,65 @@ fn read_file_sd(
     groups
 }
 
+/// Adapt a `file_sd` pattern for the `glob` crate: Go's `filepath.Glob`
+/// treats a run of `*` within a name like a single `*`, while `glob` rejects
+/// a `**` that is not a whole path component. Config validation already
+/// limits the `*`s to the file name.
+fn go_glob_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains("**") {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let (dir, name) = pattern
+        .rfind('/')
+        .map_or(("", pattern), |slash| pattern.split_at(slash + 1));
+    let mut collapsed = String::with_capacity(pattern.len());
+    collapsed.push_str(dir);
+    for ch in name.chars() {
+        if !(ch == '*' && collapsed.ends_with('*') && collapsed.len() > dir.len()) {
+            collapsed.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(collapsed)
+}
+
+/// Parse a `file_sd` file (JSON parses as YAML). An empty file has no groups;
+/// a `null` list item is an error, as in Prometheus.
+fn parse_file_sd(contents: &str) -> anyhow::Result<Vec<TargetGroup>> {
+    serde_saphyr::from_str::<Option<Vec<Option<TargetGroup>>>>(contents)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|group| group.ok_or_else(|| anyhow::anyhow!("nil target group item found")))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_stars_in_file_sd_names_glob_like_go() {
+        assert_eq!(
+            go_glob_pattern("/etc/sd/targets**.json"),
+            "/etc/sd/targets*.json"
+        );
+        assert_eq!(go_glob_pattern("a***b*.yml"), "a*b*.yml");
+        assert_eq!(go_glob_pattern("/etc/sd/*.json"), "/etc/sd/*.json");
+        assert!(glob::Pattern::new(&go_glob_pattern("/etc/sd/targets**.json")).is_ok());
+    }
+
+    #[test]
+    fn file_sd_rejects_unknown_keys_and_null_items() {
+        assert_eq!(parse_file_sd("").expect("empty"), Vec::new());
+        assert_eq!(parse_file_sd("[]").expect("empty list"), Vec::new());
+        let err = parse_file_sd(r#"[{"targets": ["a:9100"], "lables": {"env": "prod"}}]"#)
+            .expect_err("a misspelt key must be rejected")
+            .to_string();
+        assert!(err.contains("lables"), "unexpected error: {err}");
+        let err = parse_file_sd("- targets: ['a:9100']\n- null\n")
+            .expect_err("a null item must be rejected")
+            .to_string();
+        assert!(err.contains("nil target group"), "unexpected error: {err}");
+    }
 
     #[test]
     fn target_group_parses_json_and_yaml() -> anyhow::Result<()> {

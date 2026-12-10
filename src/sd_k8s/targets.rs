@@ -348,16 +348,6 @@ fn find_container_id<'a>(
         .unwrap_or("")
 }
 
-fn pod_container_id<'a>(pod: &'a Pod, name: &str, is_init: bool) -> &'a str {
-    let status = pod.status.as_ref();
-    let statuses = if is_init {
-        status.and_then(|s| s.init_container_statuses.as_deref())
-    } else {
-        status.and_then(|s| s.container_statuses.as_deref())
-    };
-    find_container_id(statuses, name)
-}
-
 /// Regular containers followed by init containers, paired with whether each
 /// is an init container. Mirrors `append(pod.Spec.Containers,
 /// pod.Spec.InitContainers...)` plus the `i >= len(Containers)` init check.
@@ -495,18 +485,24 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
         add_object_meta_labels(&mut slice_labels, &slice.metadata, "endpointslice", true);
 
         // Owning service via the service-name slice label.
-        if let Some(service_name) = slice
+        let service = slice
             .metadata
             .labels
             .as_ref()
             .and_then(|labels| labels.get(SERVICE_NAME_LABEL))
-            && let Some(service) = services.get(&(namespace, service_name.as_str()))
-        {
+            .and_then(|service_name| services.get(&(namespace, service_name.as_str())));
+        if let Some(service) = service {
             slice_labels.insert(
                 LBL_NAMESPACE.to_owned(),
                 service.metadata.namespace.clone().unwrap_or_default(),
             );
             add_object_meta_labels(&mut slice_labels, &service.metadata, "service", true);
+        }
+
+        // The secondary slice of a dual-stack service would duplicate the
+        // primary slice's targets; like Prometheus, it yields an empty group.
+        if service.is_some_and(|service| non_primary_ip_family_slice(service, slice)) {
+            continue;
         }
 
         // Tracks, per referenced pod, the container ports already emitted so
@@ -562,8 +558,6 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
                     let base = merged_base.get_or_insert_with(|| {
                         let mut base = slice_labels.clone();
                         insert_pod_labels(&mut base, pod, true);
-                        let node = pod.spec.as_ref().and_then(|s| s.node_name.as_deref());
-                        add_node_labels(&mut base, nodes, node);
                         base
                     });
                     let port_number = cport.container_port.to_string();
@@ -572,7 +566,6 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
                     let mut labels = base.clone();
                     insert_container_port_labels(
                         &mut labels,
-                        pod,
                         container,
                         is_init,
                         cport,
@@ -595,19 +588,33 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
     groups
 }
 
+/// Whether `slice` is the secondary slice of a dual-stack service: its
+/// address type is not the service's primary IP family. Port of
+/// `nonPrimaryIPFamilySlice` in Prometheus' endpointslice discovery.
+fn non_primary_ip_family_slice(service: &Service, slice: &EndpointSlice) -> bool {
+    let Some(spec) = &service.spec else {
+        return false;
+    };
+    if !matches!(
+        spec.ip_family_policy.as_deref(),
+        Some("PreferDualStack" | "RequireDualStack")
+    ) {
+        return false;
+    }
+    spec.ip_families
+        .as_deref()
+        .and_then(<[String]>::first)
+        .is_some_and(|primary| *primary != slice.address_type)
+}
+
 fn insert_container_port_labels(
     labels: &mut BTreeMap<String, String>,
-    pod: &Pod,
     container: &Container,
     is_init: bool,
     cport: &k8s_openapi::api::core::v1::ContainerPort,
     port_number: String,
 ) {
     labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
-    labels.insert(
-        LBL_POD_CONTAINER_ID.to_owned(),
-        pod_container_id(pod, &container.name, is_init).to_owned(),
-    );
     labels.insert(
         LBL_POD_CONTAINER_IMAGE.to_owned(),
         container.image.clone().unwrap_or_default(),
@@ -757,39 +764,42 @@ fn build_endpoint_target<'a, S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
     insert_pod_labels(labels, pod, false);
 
     // Container/port labels: the container whose port matches this endpoint
-    // port number.
-    if let Some(port_number) = port.port {
-        'outer: for (container, is_init) in all_containers(pod) {
-            for cport in container.ports.as_deref().unwrap_or_default() {
-                if cport.container_port == port_number {
-                    labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
-                    labels.insert(
-                        LBL_POD_CONTAINER_ID.to_owned(),
-                        pod_container_id(pod, &container.name, is_init).to_owned(),
-                    );
-                    labels.insert(
-                        LBL_POD_CONTAINER_IMAGE.to_owned(),
-                        container.image.clone().unwrap_or_default(),
-                    );
-                    labels.insert(
-                        LBL_POD_CONTAINER_PORT_NAME.to_owned(),
-                        cport.name.clone().unwrap_or_default(),
-                    );
-                    if let Some(number) = &port_str {
-                        labels.insert(LBL_POD_CONTAINER_PORT_NUMBER.to_owned(), number.clone());
-                    }
-                    labels.insert(
-                        LBL_POD_CONTAINER_PORT_PROTOCOL.to_owned(),
-                        cport.protocol.clone().unwrap_or_default(),
-                    );
-                    labels.insert(
-                        LBL_POD_CONTAINER_INIT.to_owned(),
-                        bool_str(is_init).to_owned(),
-                    );
-                    break 'outer;
-                }
-            }
+    // port number. Like Prometheus, the last matching container wins (init
+    // containers come last). Unlike the pod role, no container ID is set.
+    let matched = port.port.and_then(|port_number| {
+        all_containers(pod)
+            .filter_map(|(container, is_init)| {
+                container
+                    .ports
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|cport| cport.container_port == port_number)
+                    .map(|cport| (container, is_init, cport))
+            })
+            .last()
+    });
+    if let Some((container, is_init, cport)) = matched {
+        labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
+        labels.insert(
+            LBL_POD_CONTAINER_IMAGE.to_owned(),
+            container.image.clone().unwrap_or_default(),
+        );
+        labels.insert(
+            LBL_POD_CONTAINER_PORT_NAME.to_owned(),
+            cport.name.clone().unwrap_or_default(),
+        );
+        if let Some(number) = &port_str {
+            labels.insert(LBL_POD_CONTAINER_PORT_NUMBER.to_owned(), number.clone());
         }
+        labels.insert(
+            LBL_POD_CONTAINER_PORT_PROTOCOL.to_owned(),
+            cport.protocol.clone().unwrap_or_default(),
+        );
+        labels.insert(
+            LBL_POD_CONTAINER_INIT.to_owned(),
+            bool_str(is_init).to_owned(),
+        );
     }
 
     // Record the port so additional (uncovered) ports can be added later.
@@ -1235,6 +1245,114 @@ mod tests {
             groups
                 .iter()
                 .any(|g| g.targets == ["10.0.0.5:7000".to_owned()])
+        );
+    }
+
+    #[test]
+    fn endpointslice_targets_carry_no_container_id_and_extra_ports_no_node_labels() {
+        let service = Arc::new(sample_service());
+        let pod = Arc::new(sample_pod());
+        let node = Arc::new(Node {
+            metadata: ObjectMeta {
+                name: Some("node-a".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let services = HashMap::from([(("default", "web"), &service)]);
+        let pods = HashMap::from([(("default", "web-0"), &pod)]);
+        let nodes: HashMap<&str, &Arc<Node>> = HashMap::from([("node-a", &node)]);
+        let groups = endpointslice_target_groups(
+            &[Arc::new(sample_slice())],
+            &services,
+            &pods,
+            Some(&nodes),
+        );
+
+        // The container ID is a pod-role label only.
+        let endpoint = &find(&groups, "10.0.0.5:8080").labels;
+        assert!(!endpoint.contains_key(&format!("{META_PREFIX}pod_container_id")));
+        assert_eq!(endpoint[&format!("{META_PREFIX}node_name")], "node-a");
+
+        // Extra pod-port targets get pod labels but no node metadata.
+        let extra = &find(&groups, "10.0.0.5:9090").labels;
+        assert!(!extra.contains_key(&format!("{META_PREFIX}pod_container_id")));
+        assert!(!extra.contains_key(&format!("{META_PREFIX}node_name")));
+        assert_eq!(extra[&format!("{META_PREFIX}pod_name")], "web-0");
+    }
+
+    #[test]
+    fn endpointslice_port_matches_the_last_declaring_container() {
+        let service = Arc::new(sample_service());
+        let mut pod = sample_pod();
+        // A native sidecar (init container) declares the same port as `app`.
+        pod.spec.as_mut().expect("spec").init_containers = Some(vec![container(
+            "proxy",
+            "proxy:1",
+            vec![port("proxy-http", 8080, "TCP")],
+        )]);
+        let pod = Arc::new(pod);
+        let services = HashMap::from([(("default", "web"), &service)]);
+        let pods = HashMap::from([(("default", "web-0"), &pod)]);
+        let groups =
+            endpointslice_target_groups(&[Arc::new(sample_slice())], &services, &pods, NO_NODES);
+        let l = &find(&groups, "10.0.0.5:8080").labels;
+        assert_eq!(l[&format!("{META_PREFIX}pod_container_name")], "proxy");
+        assert_eq!(
+            l[&format!("{META_PREFIX}pod_container_port_name")],
+            "proxy-http"
+        );
+        assert_eq!(l[&format!("{META_PREFIX}pod_container_init")], "true");
+    }
+
+    #[test]
+    fn secondary_slice_of_a_dual_stack_service_has_no_targets() {
+        let mut service = sample_service();
+        service.spec = Some(ServiceSpec {
+            ip_family_policy: Some("PreferDualStack".to_owned()),
+            ip_families: Some(vec!["IPv4".to_owned(), "IPv6".to_owned()]),
+            ..ServiceSpec::default()
+        });
+        let service = Arc::new(service);
+        let services = HashMap::from([(("default", "web"), &service)]);
+        let pod = Arc::new(sample_pod());
+        let pods = HashMap::from([(("default", "web-0"), &pod)]);
+
+        let mut v6 = sample_slice();
+        v6.metadata.name = Some("web-v6".to_owned());
+        v6.address_type = "IPv6".to_owned();
+        for endpoint in v6.endpoints.as_mut().expect("endpoints") {
+            endpoint.addresses = vec!["fd00::5".to_owned()];
+        }
+        let groups = endpointslice_target_groups(
+            &[Arc::new(sample_slice()), Arc::new(v6.clone())],
+            &services,
+            &pods,
+            NO_NODES,
+        );
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.targets == ["10.0.0.5:8080".to_owned()])
+        );
+        assert!(groups.iter().all(|g| !g.targets[0].starts_with("[fd00")));
+        // The extra pod-port target is not duplicated by the IPv6 slice.
+        assert_eq!(
+            groups
+                .iter()
+                .filter(|g| g.targets == ["10.0.0.5:9090".to_owned()])
+                .count(),
+            1
+        );
+
+        // Single-stack services keep every slice.
+        let single = Arc::new(sample_service());
+        let services = HashMap::from([(("default", "web"), &single)]);
+        let groups = endpointslice_target_groups(&[Arc::new(v6)], &services, &pods, NO_NODES);
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.targets == ["[fd00::5]:8080".to_owned()])
         );
     }
 

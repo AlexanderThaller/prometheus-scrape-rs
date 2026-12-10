@@ -47,7 +47,9 @@ The agent-mode subset of the Prometheus configuration format:
   `scrape_native_histograms`, `always_scrape_classic_histograms`,
   `native_histogram_bucket_limit`, `metric_name_validation_scheme`,
   `metric_name_escaping_scheme`, `basic_auth`, `authorization`,
-  `bearer_token(_file)`, `tls_config` (`insecure_skip_verify`, `ca_file`),
+  `bearer_token(_file)`, `tls_config` (`insecure_skip_verify`, `ca_file`;
+  no `proxy_url`: like Prometheus without it, scrapes and remote writes
+  connect directly and ignore `HTTP(S)_PROXY`),
   `static_configs`, `file_sd_configs`, `kubernetes_sd_configs`,
   `relabel_configs`, `metric_relabel_configs`
 - `remote_write`: `url`, `name`, `remote_timeout`, `headers`, auth as above,
@@ -120,10 +122,18 @@ drops native histograms; set both to ship them. Also as in Prometheus:
   (classic-only) are always ingested as classic series.
 - With native histograms off, protobuf bodies are still parsed and every
   histogram is converted to its classic series.
-- Schemas finer than 8 are reduced to 8. `native_histogram_bucket_limit`
-  (default `0`, unlimited) reduces resolution further until a histogram
-  fits, and fails the scrape if it cannot. `native_histogram_min_bucket_factor`
-  is not supported.
+- Native histograms are validated like Prometheus' `Histogram.Validate`
+  after `metric_relabel_configs`, so a histogram that relabeling drops does
+  not fail the scrape over its schema, counts or bucket limit; an invalid one
+  that is kept does. As in Prometheus' parser, only the span/bucket
+  consistency check (span lengths must add up to the bucket count) runs
+  while parsing, before relabeling. That includes the
+  schema: only exponential schemas -4 to 8 are accepted. Finer schemas (9
+  to 52, which Prometheus reserves) are only reduced by Prometheus when
+  `native_histogram_min_bucket_factor` is set, which is not supported here,
+  so like Prometheus with the default configuration they fail the scrape.
+  `native_histogram_bucket_limit` (default `0`, unlimited) reduces
+  resolution until a histogram fits, and fails the scrape if it cannot.
 - Staleness markers for vanished native histograms are float stale-NaN
   samples, as in Prometheus.
 
@@ -134,7 +144,9 @@ Prometheus': `OpenMetricsText1.0.0`, `OpenMetricsText0.0.1`,
 `PrometheusText1.0.0`, `PrometheusText0.0.4`, with `PrometheusProto` first
 when native histograms are on. The response's `Content-Type` decides which
 parser runs; a missing or unknown type is parsed as Prometheus text, as
-before. There is no `fallback_scrape_protocol`.
+before. As in Prometheus, only the media type counts: the protobuf `proto`
+and `encoding` parameters are not checked. There is no
+`fallback_scrape_protocol`.
 
 OpenMetrics bodies follow Prometheus' OpenMetrics parser where it changes
 the samples: timestamps are seconds (milliseconds truncated), a body must end
@@ -235,7 +247,9 @@ ships for Prometheus itself.
   protobuf parser (summaries and classic histograms expanded, native
   histograms validated and passed through).
 - **Scraping** (`src/scrape.rs`): one tokio task per target with a
-  deterministic FNV-1a jitter offset spreading scrapes over the interval.
+  deterministic per-target offset spreading scrapes over the interval. Like
+  Prometheus, the offset is pinned to the wall clock, so a target restarted
+  by a reload keeps its schedule.
 - **Sending** (`src/remote_write.rs`): per-endpoint batching queues honoring
   `queue_config`; retries forever with exponential backoff on 429/5xx and
   transport errors, drops the batch on other 4xx (per spec). Backpressure is

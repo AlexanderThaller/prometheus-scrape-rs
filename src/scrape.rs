@@ -722,6 +722,26 @@ fn build_targets(
     targets
 }
 
+/// Whether a relabeled `__address__` is usable: not empty, and (like
+/// Prometheus' `CheckTargetAddress`) not a URL.
+fn is_valid_target_address(job: &str, address: &str) -> bool {
+    if address.is_empty() {
+        warn!(
+            job,
+            "target has empty __address__ after relabeling; skipped"
+        );
+        return false;
+    }
+    if address.contains('/') {
+        warn!(
+            job,
+            address, "__address__ is not a valid hostname (contains '/'); target skipped"
+        );
+        return false;
+    }
+    true
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper sharing hoisted job config and relabel scratch across targets"
@@ -783,11 +803,7 @@ fn build_single_target(
     };
 
     let address = get_label(&labels, "__address__").to_owned();
-    if address.is_empty() {
-        warn!(
-            job = job.job_name,
-            "target has empty __address__ after relabeling; skipped"
-        );
+    if !is_valid_target_address(&job.job_name, &address) {
         return None;
     }
     let (interval, timeout, timeout_header) = match target_durations(&labels) {
@@ -1011,37 +1027,24 @@ enum BodyFormat {
 }
 
 impl BodyFormat {
-    fn from_content_type(content_type: Option<&str>) -> anyhow::Result<Self> {
+    /// Like Prometheus' `extractMediaType`, only the media type matters: the
+    /// protobuf `proto` and `encoding` parameters are not checked (the body
+    /// is always read as delimited `MetricFamily` messages).
+    fn from_content_type(content_type: Option<&str>) -> Self {
         let Some(content_type) = content_type else {
-            return Ok(Self::Text);
+            return Self::Text;
         };
-        let mut parts = content_type.split(';');
-        let media_type = parts.next().unwrap_or_default().trim().to_lowercase();
-        if media_type == OPENMETRICS_MEDIA_TYPE {
-            return Ok(Self::OpenMetrics);
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        match media_type.as_str() {
+            OPENMETRICS_MEDIA_TYPE => Self::OpenMetrics,
+            crate::protobuf::MEDIA_TYPE => Self::Protobuf,
+            _ => Self::Text,
         }
-        if media_type != crate::protobuf::MEDIA_TYPE {
-            return Ok(Self::Text);
-        }
-        let mut proto = "";
-        let mut encoding = "";
-        for parameter in parts {
-            if let Some((key, value)) = parameter.split_once('=') {
-                let value = value.trim().trim_matches('"');
-                match key.trim().to_lowercase().as_str() {
-                    "proto" => proto = value,
-                    "encoding" => encoding = value,
-                    _ => {}
-                }
-            }
-        }
-        if proto != crate::protobuf::MESSAGE_TYPE {
-            anyhow::bail!("unsupported protobuf message type {proto:?} in {content_type:?}");
-        }
-        if encoding != "delimited" {
-            anyhow::bail!("unsupported protobuf encoding {encoding:?} in {content_type:?}");
-        }
-        Ok(Self::Protobuf)
     }
 }
 
@@ -1144,6 +1147,35 @@ fn parse_body(
     }
 }
 
+/// Deterministic per-target hash that spreads scrapes over the interval,
+/// like Prometheus' scrape loop offset (including query params so blackbox
+/// targets sharing a path spread out too).
+fn target_phase_hash(target: &Target) -> u64 {
+    let mut hasher = crate::hash::FxHasher::default();
+    std::hash::Hasher::write(&mut hasher, target.url.as_bytes());
+    for (k, v) in &target.params {
+        std::hash::Hasher::write(&mut hasher, k.as_bytes());
+        std::hash::Hasher::write(&mut hasher, v.as_bytes());
+    }
+    std::hash::Hasher::finish(&hasher)
+}
+
+/// Delay until a target's first scrape. The phase (`hash % interval`) is
+/// pinned to the wall clock, like Prometheus' `Target.offset`, so a loop
+/// restarted by a reload keeps its schedule instead of shifting by the
+/// restart time and skipping up to one interval.
+fn first_scrape_delay(interval: Duration, hash: u64, now: std::time::SystemTime) -> Duration {
+    let interval_nanos = interval.as_nanos().max(1);
+    let now_nanos = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() % interval_nanos);
+    let mut next = interval_nanos - now_nanos + u128::from(hash) % interval_nanos;
+    if next > interval_nanos {
+        next -= interval_nanos;
+    }
+    Duration::from_nanos(u64::try_from(next).unwrap_or(u64::MAX))
+}
+
 async fn scrape_loop(
     target: Arc<Target>,
     client: crate::auth::TlsClient,
@@ -1153,23 +1185,17 @@ async fn scrape_loop(
     mut shutdown: watch::Receiver<bool>,
     mut removed: watch::Receiver<bool>,
 ) {
-    // Deterministic per-target offset spreads scrapes over the interval,
-    // like Prometheus' scrapeloop offset (including query params so blackbox
-    // targets sharing a path spread out too).
     let interval = target.interval.max(Duration::from_millis(1));
-    let mut offset_hasher = crate::hash::FxHasher::default();
-    std::hash::Hasher::write(&mut offset_hasher, target.url.as_bytes());
-    for (k, v) in &target.params {
-        std::hash::Hasher::write(&mut offset_hasher, k.as_bytes());
-        std::hash::Hasher::write(&mut offset_hasher, v.as_bytes());
-    }
-    let offset_nanos = std::hash::Hasher::finish(&offset_hasher)
-        % u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+    let first_delay = first_scrape_delay(
+        interval,
+        target_phase_hash(&target),
+        std::time::SystemTime::now(),
+    );
     tokio::select! {
         biased;
         _ = shutdown.wait_for(|stop| *stop) => return,
         _ = removed.wait_for(|gone| *gone) => return,
-        () = tokio::time::sleep(Duration::from_nanos(offset_nanos)) => {}
+        () = tokio::time::sleep(first_delay) => {}
     }
 
     let mut ticker = tokio::time::interval(interval);
@@ -1231,12 +1257,14 @@ async fn scrape_loop(
 
         let mut batch = outcome.series;
         let mut report_values = outcome.report_values;
+        let fingerprint = tracker.drop_duplicate_series(&mut batch);
         let (markers, added) = tracker.advance_scrape(
             &target,
             &batch,
             outcome.retained_body,
             outcome.start_ms,
             outcome.flush_cache,
+            Some(fingerprint),
         );
         report_values[4] = to_f64(added);
         if target.track_staleness {
@@ -1583,8 +1611,64 @@ impl SeriesTracker {
         start_ms: i64,
     ) -> SeriesBatch {
         let flush = !batch.series.is_empty();
-        self.advance_scrape(target, batch, retained_body, start_ms, flush)
+        self.advance_scrape(target, batch, retained_body, start_ms, flush, None)
             .0
+    }
+
+    /// Like Prometheus, a series exposed more than once in one scrape keeps
+    /// its first sample: a later sample without an explicit timestamp is
+    /// dropped (`ErrDuplicateSampleForTimestamp`), so the receiver never
+    /// sees two values for one series and timestamp. The dropped samples
+    /// still count in `scrape_samples_post_metric_relabeling`, as upstream.
+    ///
+    /// Series are compared by their final labels (Prometheus compares the
+    /// raw exposition text; series that only collide after relabeling are
+    /// also deduplicated here, where Prometheus would forward both).
+    ///
+    /// Returns the fingerprint of the resulting batch for
+    /// [`Self::advance_scrape`]. In the steady state the batch matches the
+    /// cached (duplicate-free) scrape and this is one O(N) pass.
+    fn drop_duplicate_series(&self, batch: &mut SeriesBatch) -> SeriesFingerprint {
+        let fp = fingerprint_batch(batch);
+        // The fingerprint ignores timestamps and order, so with explicitly
+        // timestamped samples a match does not prove the batch is
+        // duplicate-free (`m 3 2000` + `m 4` matches `m 1` + `m 2 500`).
+        if batch.series.len() < 2 || (fp.explicit == 0 && self.cache.fingerprint == Some(fp)) {
+            return fp;
+        }
+        let mut order: Vec<(u64, u32)> = batch
+            .series
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    entry.identity_hash,
+                    u32::try_from(index).unwrap_or(u32::MAX),
+                )
+            })
+            .collect();
+        order.sort_unstable();
+        let mut drop = Vec::new();
+        for run in order.chunk_by(|a, b| a.0 == b.0) {
+            // `run` is sorted by index: the first occurrence is kept.
+            for &(_, index) in &run[1..] {
+                if !batch.series[index as usize].has_explicit_timestamp {
+                    drop.push(index);
+                }
+            }
+        }
+        if drop.is_empty() {
+            return fp;
+        }
+        drop.sort_unstable();
+        let mut drop = drop.into_iter().peekable();
+        let mut index = 0u32;
+        batch.series.retain(|_| {
+            let keep = drop.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+        fingerprint_batch(batch)
     }
 
     /// Advance by one scrape. Returns the staleness markers for every
@@ -1603,6 +1687,7 @@ impl SeriesTracker {
         retained_body: Option<ScrapeBody>,
         start_ms: i64,
         flush: bool,
+        fingerprint: Option<SeriesFingerprint>,
     ) -> (SeriesBatch, usize) {
         if !flush {
             debug_assert!(batch.series.is_empty(), "non-flushing scrapes emit nothing");
@@ -1626,7 +1711,7 @@ impl SeriesTracker {
         // multiset fingerprint matches the cached scrape, the series set is
         // unchanged — nothing added, nothing vanished; skip collecting,
         // sorting, diffing, and recompressing the retained body.
-        let fp = fingerprint_batch(batch);
+        let fp = fingerprint.unwrap_or_else(|| fingerprint_batch(batch));
         if self.cache.fingerprint == Some(fp) {
             if self.staleness {
                 let was_stale = std::mem::take(&mut self.marked_stale);
@@ -1972,7 +2057,7 @@ impl BenchSeriesTracker {
     #[inline]
     pub fn advance_added(&mut self, batch: &SeriesBatch, start_ms: i64) -> usize {
         self.tracker
-            .advance_scrape(&self.target, batch, None, start_ms, true)
+            .advance_scrape(&self.target, batch, None, start_ms, true, None)
             .1
     }
 }
@@ -2017,7 +2102,6 @@ async fn scrape_once(
     let started = std::time::Instant::now();
     let client = client.get();
     let result = fetch(target, &client, http, body_pool, scratch.last_body_len).await;
-    let duration = started.elapsed();
 
     let mut up = 0.0;
     let mut scraped = 0usize;
@@ -2046,30 +2130,17 @@ async fn scrape_once(
                         .add(scraped as u64);
                     finalize_batch(&mut parsed, target, scratch);
                     let final_len = parsed.len();
-                    if scratch.missing_metric_name {
+                    if let Some(message) = post_relabel_error(&mut parsed, target, scratch) {
                         parsed.labels.clear();
                         scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
-                        error = Some(
-                            "metric name removed by metric_relabel_configs; scrape discarded"
-                                .to_owned(),
-                        );
-                    } else if let Some(name) = scratch.invalid_legacy_name.take() {
-                        parsed.labels.clear();
-                        scratch.raw_labels = parsed.labels;
-                        scratch.interner.clear();
-                        error = Some(format!(
-                            "invalid name {name:?} under metric_name_validation_scheme legacy; \
-                             scrape discarded"
-                        ));
-                    } else if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
-                        parsed.labels.clear();
-                        scratch.raw_labels = parsed.labels;
-                        scratch.interner.clear();
-                        error = Some(format!(
-                            "sample_limit exceeded ({final_len} > {}); scrape discarded",
-                            target.sample_limit
-                        ));
+                        // Prometheus keeps counting past sample_limit, so
+                        // `scrape_samples_post_metric_relabeling` still
+                        // reports every sample relabeling kept.
+                        if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
+                            kept = final_len;
+                        }
+                        error = Some(message);
                     } else {
                         up = 1.0;
                         kept = final_len;
@@ -2095,6 +2166,9 @@ async fn scrape_once(
         }
     }
 
+    // Like Prometheus, the duration covers parsing and relabeling too, not
+    // just the fetch (its report runs after append).
+    let duration = started.elapsed();
     ScrapeOutcome {
         series: batch,
         report_values: [
@@ -2111,6 +2185,36 @@ async fn scrape_once(
         start_ms,
         error,
     }
+}
+
+/// The checks that fail a scrape after [`finalize_batch`], in order: a
+/// metric name removed by relabeling, a name the legacy rules reject,
+/// `sample_limit`, and the native histograms that survived relabeling
+/// (validated and fit into `native_histogram_bucket_limit` in place, as
+/// Prometheus' appenders do). Returns the scrape error, if any.
+fn post_relabel_error(
+    parsed: &mut SeriesBatch,
+    target: &Target,
+    scratch: &mut ScrapeScratch,
+) -> Option<String> {
+    if scratch.missing_metric_name {
+        return Some("metric name removed by metric_relabel_configs; scrape discarded".to_owned());
+    }
+    if let Some(name) = scratch.invalid_legacy_name.take() {
+        return Some(format!(
+            "invalid name {name:?} under metric_name_validation_scheme legacy; scrape discarded"
+        ));
+    }
+    let final_len = parsed.len();
+    if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
+        return Some(format!(
+            "sample_limit exceeded ({final_len} > {}); scrape discarded",
+            target.sample_limit
+        ));
+    }
+    crate::protobuf::finish_native_histograms(parsed, target.protobuf.bucket_limit)
+        .err()
+        .map(|err| format!("invalid native histogram: {err}; scrape discarded"))
 }
 
 /// Under legacy name validation, the first metric or label name in `labels`
@@ -2216,7 +2320,7 @@ async fn fetch(
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
-    )?;
+    );
     let bytes = read_body(
         &mut response,
         target.body_size_limit,
@@ -2718,8 +2822,15 @@ pub(crate) fn run_staleness_sequence_for_test(
         // Like `scrape_target`: any non-empty body flushes the cache, even
         // if relabeling dropped every series.
         let flush = !body.is_empty();
-        let (markers, added) =
-            tracker.advance_scrape(&target, &parsed, Some(retained), start_ms, flush);
+        let fingerprint = tracker.drop_duplicate_series(&mut parsed);
+        let (markers, added) = tracker.advance_scrape(
+            &target,
+            &parsed,
+            Some(retained),
+            start_ms,
+            flush,
+            Some(fingerprint),
+        );
         out.push((parsed.to_timeseries(), markers.to_timeseries(), added));
     }
     out
@@ -2728,6 +2839,39 @@ pub(crate) fn run_staleness_sequence_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_scrape_is_pinned_to_the_wall_clock_phase() {
+        let interval = Duration::from_secs(60);
+        let at = |secs: u64| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        let hash = 15_000_000_000; // phase: 15s into each minute
+        // Wherever in the minute the loop starts, its first scrape lands on
+        // second 15 of a minute, so a restart keeps the schedule.
+        assert_eq!(
+            first_scrape_delay(interval, hash, at(6_000)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            first_scrape_delay(interval, hash, at(6_010)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            first_scrape_delay(interval, hash, at(6_014)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            first_scrape_delay(interval, hash, at(6_016)),
+            Duration::from_secs(59)
+        );
+        assert_eq!(
+            first_scrape_delay(interval, hash, at(6_015)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            first_scrape_delay(interval, hash + 60_000_000_000, at(6_010)),
+            Duration::from_secs(5)
+        );
+    }
 
     fn label_vec(pairs: &[(&str, &str)]) -> Vec<Label> {
         pairs
@@ -2859,6 +3003,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duplicates_after_an_explicit_timestamp_are_dropped_on_a_fingerprint_match() {
+        let target = test_target();
+        let mut tracker = SeriesTracker::new(false);
+        // Scrape 1: the plain sample comes first, so both are kept.
+        let mut first = simulate_scrape(&target, "m 1\nm 2 500\n", 1_000);
+        let fingerprint = tracker.drop_duplicate_series(&mut first);
+        assert_eq!(first.len(), 2);
+        tracker.advance_scrape(&target, &first, None, 1_000, true, Some(fingerprint));
+        // Scrape 2 has the same fingerprint, but the plain sample follows
+        // the timestamped one and must be dropped.
+        let mut second = simulate_scrape(&target, "m 3 2000\nm 4\n", 2_000);
+        tracker.drop_duplicate_series(&mut second);
+        let values: Vec<f64> = second
+            .to_timeseries()
+            .iter()
+            .map(|series| series.sample.value)
+            .collect();
+        assert_eq!(values, [3.0]);
+    }
+
+    #[test]
+    fn duplicate_series_in_one_scrape_keep_the_first_sample() {
+        let target = test_target();
+        let tracker = SeriesTracker::new(false);
+        let body = "m{a=\"1\"} 1\nm{a=\"1\"} 2\nn 1 1000\nn 2 2000\no 5\nm{a=\"1\"} 3\n";
+        let mut batch = simulate_scrape(&target, body, 5_000);
+        assert_eq!(batch.len(), 6);
+        let fingerprint = tracker.drop_duplicate_series(&mut batch);
+        assert_eq!(fingerprint, fingerprint_batch(&batch));
+        let samples: Vec<(String, f64, i64)> = batch
+            .to_timeseries()
+            .into_iter()
+            .map(|series| {
+                let name = series
+                    .labels
+                    .iter()
+                    .find(|label| label.name == "__name__")
+                    .map_or_else(String::new, |label| label.value.to_string());
+                (name, series.sample.value, series.sample.timestamp)
+            })
+            .collect();
+        // The first `m` wins; explicitly timestamped duplicates are kept,
+        // as in Prometheus (`seriesAlreadyScraped && parsedTimestamp == nil`).
+        assert_eq!(
+            samples,
+            [
+                ("m".to_owned(), 1.0, 5_000),
+                ("n".to_owned(), 1.0, 1_000),
+                ("n".to_owned(), 2.0, 2_000),
+                ("o".to_owned(), 5.0, 5_000),
+            ]
+        );
+    }
+
     /// A scrape body as the tracker receives it from `fetch`.
     fn retained(body: &str) -> ScrapeBody {
         ScrapeBody {
@@ -2959,6 +3158,7 @@ mod tests {
 
         let family = dto::MetricFamily {
             name: Some("my.metric".to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Counter as i32),
             metric: vec![dto::Metric {
                 label: vec![dto::LabelPair {
@@ -3178,6 +3378,45 @@ mod tests {
     }
 
     #[test]
+    fn blackbox_style_url_targets_are_relabeled_and_urls_left_in_address_are_skipped()
+    -> anyhow::Result<()> {
+        let job: ScrapeConfig = serde_saphyr::from_str(
+            r"
+job_name: blackbox
+relabel_configs:
+  - source_labels: [__address__]
+    target_label: __param_target
+  - target_label: __address__
+    replacement: 127.0.0.1:9115
+",
+        )?;
+        let global: GlobalConfig = serde_saphyr::from_str("{}")?;
+        let external: Arc<[Label]> = Arc::new([]);
+        let groups = [TargetGroup {
+            targets: vec!["https://example.com/health".into()],
+            labels: std::collections::BTreeMap::new(),
+        }];
+        let targets = build_targets(&job, &global, &groups, &external, false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].request_url.as_ref().map(reqwest::Url::as_str),
+            Some("http://127.0.0.1:9115/metrics?target=https%3A%2F%2Fexample.com%2Fhealth")
+        );
+
+        // Discovered (or relabeled) addresses that still hold a URL are not
+        // targets, as in Prometheus' `CheckTargetAddress`.
+        let job: ScrapeConfig = serde_saphyr::from_str("job_name: files\n")?;
+        let groups = [TargetGroup {
+            targets: vec!["http://host:9100".into(), "ok:9100".into()],
+            labels: std::collections::BTreeMap::new(),
+        }];
+        let targets = build_targets(&job, &global, &groups, &external, false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].url, "http://ok:9100/metrics");
+        Ok(())
+    }
+
+    #[test]
     fn build_targets_applies_relabeling() -> anyhow::Result<()> {
         let yaml = r#"
 job_name: test
@@ -3336,20 +3575,22 @@ relabel_configs:
             ),
         ] {
             assert_eq!(
-                BodyFormat::from_content_type(content_type).expect("supported"),
+                BodyFormat::from_content_type(content_type),
                 expected,
                 "{content_type:?}"
             );
         }
-        for unsupported in [
+        // Prometheus ignores the protobuf parameters.
+        for bare in [
             "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; \
              encoding=text",
             "application/vnd.google.protobuf; proto=other.Message; encoding=delimited",
             "application/vnd.google.protobuf",
         ] {
-            assert!(
-                BodyFormat::from_content_type(Some(unsupported)).is_err(),
-                "{unsupported}"
+            assert_eq!(
+                BodyFormat::from_content_type(Some(bare)),
+                BodyFormat::Protobuf,
+                "{bare}"
             );
         }
     }
@@ -3363,6 +3604,7 @@ relabel_configs:
 
         let native = |name: &str| dto::MetricFamily {
             name: Some(name.to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Histogram as i32),
             metric: vec![dto::Metric {
                 histogram: Some(dto::Histogram {
@@ -3380,6 +3622,7 @@ relabel_configs:
         };
         let mut families = vec![dto::MetricFamily {
             name: Some("requests_total".to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Counter as i32),
             metric: vec![dto::Metric {
                 counter: Some(dto::Counter { value: Some(1.0) }),
@@ -3397,6 +3640,102 @@ relabel_configs:
             bytes: PooledBodyBuf::from_vec(bytes),
             format: BodyFormat::Protobuf,
         }
+    }
+
+    /// Like Prometheus, where `Histogram.Validate` and the bucket limit run
+    /// in the appender: a native histogram that metric relabeling drops
+    /// cannot fail the scrape, and one that survives is checked (and fit
+    /// into the bucket limit) afterwards.
+    #[test]
+    fn native_histograms_are_validated_after_metric_relabeling() {
+        use prost::Message as _;
+
+        use crate::protobuf::dto;
+
+        let native = |name: &str, schema: i32, buckets: u32| dto::MetricFamily {
+            name: Some(name.to_owned()),
+            help: None,
+            r#type: Some(dto::MetricType::Histogram as i32),
+            metric: vec![dto::Metric {
+                histogram: Some(dto::Histogram {
+                    sample_count: Some(u64::from(buckets)),
+                    schema: Some(schema),
+                    // Indices from 1: 2k-1 and 2k merge one schema down.
+                    positive_span: vec![dto::BucketSpan {
+                        offset: Some(1),
+                        length: Some(buckets),
+                    }],
+                    positive_delta: std::iter::once(1)
+                        .chain(std::iter::repeat_n(0, buckets as usize - 1))
+                        .collect(),
+                    ..dto::Histogram::default()
+                }),
+                ..dto::Metric::default()
+            }],
+        };
+        let body_of = |families: &[dto::MetricFamily]| {
+            let mut bytes = Vec::new();
+            for family in families {
+                family
+                    .encode_length_delimited(&mut bytes)
+                    .expect("Vec grows as needed");
+            }
+            ScrapeBody {
+                bytes: PooledBodyBuf::from_vec(bytes),
+                format: BodyFormat::Protobuf,
+            }
+        };
+        let check = |target: &Target, body: &ScrapeBody| {
+            let mut scratch = ScrapeScratch::default();
+            let mut parsed = parse_body(
+                target,
+                &body.bytes,
+                body.format,
+                1_000,
+                &mut scratch.interner,
+                Vec::new(),
+            )
+            .expect("only the span/bucket consistency is checked at parse time");
+            finalize_batch(&mut parsed, target, &mut scratch);
+            post_relabel_error(&mut parsed, target, &mut scratch).map_or(Ok(parsed), Err)
+        };
+        let drop_bad: Vec<RelabelConfig> = serde_saphyr::from_str(
+            "- source_labels: [__name__]\n  regex: bad_.*\n  action: drop\n",
+        )
+        .expect("rules parse");
+
+        // Schema 9 fails Prometheus' `Validate`.
+        let invalid_schema = body_of(&[native("ok_seconds", 0, 1), native("bad_seconds", 9, 1)]);
+        let err = check(&test_target(), &invalid_schema).expect_err("schema 9 fails");
+        assert!(
+            err.contains("bad_seconds") && err.contains("schema 9"),
+            "{err}"
+        );
+        let dropped = Target {
+            metric_relabel_configs: drop_bad.clone(),
+            ..test_target()
+        };
+        let batch = check(&dropped, &invalid_schema).expect("the bad histogram is dropped");
+        assert_eq!(batch.histogram_count(0..batch.len()), 1);
+
+        // The bucket limit, too, applies only to surviving histograms, and
+        // reduces their resolution in place.
+        let mut limited = test_target();
+        limited.protobuf.bucket_limit = 1;
+        let over_limit = body_of(&[native("ok_seconds", 0, 1), native("bad_seconds", -4, 3)]);
+        let err = check(&limited, &over_limit).expect_err("3 buckets at schema -4 exceed 1");
+        assert!(err.contains("native_histogram_bucket_limit"), "{err}");
+        limited.metric_relabel_configs = drop_bad;
+        assert!(check(&limited, &over_limit).is_ok());
+        let reducible = body_of(&[native("ok_seconds", 2, 2)]);
+        let batch = check(&limited, &reducible).expect("reduced to fit");
+        let histogram = batch
+            .series
+            .iter()
+            .find_map(|entry| batch.entry_histogram(entry))
+            .expect("native histogram");
+        assert_eq!(histogram.schema, 1);
+        assert_eq!(histogram.positive_deltas, [2]);
     }
 
     fn simulate_body(target: &Target, body: &ScrapeBody, start_ms: i64) -> SeriesBatch {
@@ -4109,6 +4448,48 @@ scrape_configs:
         format!("http://{addr}/metrics")
     }
 
+    /// Scrape a canned 200 text response once with `target`.
+    async fn scrape_body_once(mut target: Target, body: &'static str) -> ScrapeOutcome {
+        crate::auth::ensure_crypto_provider();
+        let response: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        target.url = serve_once(response).await;
+        target.request_url = None;
+        let http = JobHttpConfig {
+            accept: reqwest::header::HeaderValue::from_static("text/plain"),
+            credentials: Credentials::default(),
+        };
+        let client: crate::auth::TlsClient = reqwest::Client::new().into();
+        let pool = Arc::new(BodyBufferPool::default());
+        scrape_once(
+            &target,
+            &client,
+            &http,
+            &pool,
+            &mut ScrapeScratch::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sample_limit_still_reports_samples_kept_by_relabeling() {
+        let mut target = test_target();
+        target.sample_limit = 1;
+        let outcome = scrape_body_once(target, "a 1\nb 1\nc 1\n").await;
+        assert!(outcome.error.is_some());
+        assert!(outcome.series.is_empty());
+        // up, duration, scraped, post_metric_relabeling: like Prometheus'
+        // TestScrapeLoopAppendSampleLimit (total 3, added 3).
+        assert_eq!(outcome.report_values[0], 0.0);
+        assert_eq!(outcome.report_values[2], 3.0);
+        assert_eq!(outcome.report_values[3], 3.0);
+    }
+
     #[tokio::test]
     async fn fetch_accepts_only_200_and_enforces_the_exact_body_limit() {
         crate::auth::ensure_crypto_provider();
@@ -4279,11 +4660,21 @@ scrape_configs:
     ) -> (usize, usize) {
         let (markers, added) = match body {
             Some(body) => {
-                let batch = simulate_scrape(target, body, start_ms);
+                let mut batch = simulate_scrape(target, body, start_ms);
+                let fingerprint = tracker.drop_duplicate_series(&mut batch);
                 let retained_body = target.track_staleness.then(|| retained(body));
-                tracker.advance_scrape(target, &batch, retained_body, start_ms, !body.is_empty())
+                tracker.advance_scrape(
+                    target,
+                    &batch,
+                    retained_body,
+                    start_ms,
+                    !body.is_empty(),
+                    Some(fingerprint),
+                )
             }
-            None => tracker.advance_scrape(target, &SeriesBatch::default(), None, start_ms, false),
+            None => {
+                tracker.advance_scrape(target, &SeriesBatch::default(), None, start_ms, false, None)
+            }
         };
         (markers.len(), added)
     }

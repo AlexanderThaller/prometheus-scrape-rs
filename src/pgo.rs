@@ -350,6 +350,7 @@ fn training_protobuf_body() -> anyhow::Result<Vec<u8>> {
     };
     let counters = dto::MetricFamily {
         name: Some("http_requests_total".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Counter as i32),
         metric: (0..200)
             .map(|i| dto::Metric {
@@ -370,6 +371,7 @@ fn training_protobuf_body() -> anyhow::Result<Vec<u8>> {
 
     let summary = dto::MetricFamily {
         name: Some("rpc_duration_seconds".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Summary as i32),
         metric: (0..20)
             .map(|i| dto::Metric {
@@ -396,6 +398,7 @@ fn training_protobuf_body() -> anyhow::Result<Vec<u8>> {
 fn encode_training_histograms(buf: &mut Vec<u8>) -> anyhow::Result<()> {
     let native = dto::MetricFamily {
         name: Some("request_duration_seconds".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Histogram as i32),
         metric: (0..80)
             .map(|i| dto::Metric {
@@ -431,6 +434,7 @@ fn encode_training_histograms(buf: &mut Vec<u8>) -> anyhow::Result<()> {
 
     let classic = dto::MetricFamily {
         name: Some("db_query_duration_seconds".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Histogram as i32),
         metric: (0..40)
             .map(|i| dto::Metric {
