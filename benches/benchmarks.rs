@@ -334,7 +334,8 @@ fn protobuf_scrape_body() -> Vec<u8> {
                     value: Some(format!("handler_endpoint_name_{i}")),
                 }],
                 histogram: Some(dto::Histogram {
-                    sample_count: Some(120),
+                    // Buckets (46) plus the zero bucket (5).
+                    sample_count: Some(51),
                     sample_sum: Some(14.5),
                     schema: Some(3),
                     zero_threshold: Some(1e-128),
@@ -400,6 +401,7 @@ fn bench_protobuf_parse(c: &mut Criterion) {
         bucket_limit: 0,
         ..protobuf::Options::default()
     };
+    protobuf::parse(&body, 1_700_000_000_000, options).expect("benchmark body must parse");
     let mut group = c.benchmark_group("protobuf_parse");
     group.throughput(Throughput::Bytes(body.len() as u64));
     group.bench_function("mixed_metrics", |b| {
@@ -439,6 +441,14 @@ fn bench_batch_parse(c: &mut Criterion) {
         bucket_limit: 0,
         ..protobuf::Options::default()
     };
+    protobuf::parse_batch_with_options(
+        &pb_body,
+        1_700_000_000_000,
+        pb_opts,
+        true,
+        &mut StringInterner::default(),
+    )
+    .expect("benchmark body must parse");
     group.throughput(Throughput::Bytes(pb_body.len() as u64));
     group.bench_function("protobuf_parse_mixed_metrics", |b| {
         let mut interner = StringInterner::default();

@@ -2377,10 +2377,22 @@ fn drop_empty_buckets<T: Copy>(
                             span.length += 1;
                         }
                     }
-                    Some(previous) => out_spans.push(BucketSpan {
-                        offset: to_i32(index - previous - 1)?,
-                        length: 1,
-                    }),
+                    Some(previous) => {
+                        // Dropping empty buckets can widen a gap past what
+                        // one span offset holds; bridge it with empty spans.
+                        let mut gap = index - previous - 1;
+                        while gap > i64::from(i32::MAX) {
+                            out_spans.push(BucketSpan {
+                                offset: i32::MAX,
+                                length: 0,
+                            });
+                            gap -= i64::from(i32::MAX);
+                        }
+                        out_spans.push(BucketSpan {
+                            offset: to_i32(gap)?,
+                            length: 1,
+                        });
+                    }
                     None => out_spans.push(BucketSpan {
                         offset: to_i32(index)?,
                         length: 1,
@@ -3001,6 +3013,31 @@ mod tests {
         assert_eq!(
             absolute(&histogram.positive_spans, &histogram.positive_deltas),
             [(1, 1), (3, 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_bridges_gaps_wider_than_a_span_offset() -> Result<(), ParseError> {
+        // Index -2 holds 1, -1 is empty, i32::MAX holds 1: once -1 is gone
+        // the gap from -2 no longer fits one i32 offset.
+        let exposed = dto::Histogram {
+            sample_count: Some(2),
+            sample_sum: Some(1.0),
+            schema: Some(0),
+            positive_span: vec![span(-2, 2), span(i32::MAX, 1)],
+            positive_delta: vec![1, -1, 1],
+            ..dto::Histogram::default()
+        };
+        let series = parse(&histogram_family(exposed.clone()), TS, options())?;
+        assert_eq!(
+            parse_batch(&histogram_family(exposed), TS, options())?.to_timeseries(),
+            series
+        );
+        let histogram = series[0].histogram.as_deref().expect("native histogram");
+        assert_eq!(
+            absolute(&histogram.positive_spans, &histogram.positive_deltas),
+            [(-2, 1), (i64::from(i32::MAX), 1)]
         );
         Ok(())
     }

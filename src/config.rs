@@ -218,9 +218,15 @@ impl Config {
             }
             for sd in &mut job.file_sd_configs {
                 for pattern in &mut sd.files {
-                    let mut path = PathBuf::from(&*pattern);
-                    join_dir(dir, &mut path);
-                    *pattern = path.to_string_lossy().into_owned();
+                    if !pattern.is_empty() && Path::new(pattern.as_str()).is_relative() {
+                        // The directory is literal: a `[` or `*` in it must
+                        // not turn into glob syntax.
+                        let escaped = glob::Pattern::escape(&dir.to_string_lossy());
+                        *pattern = Path::new(&escaped)
+                            .join(pattern.as_str())
+                            .to_string_lossy()
+                            .into_owned();
+                    }
                 }
             }
         }
@@ -2639,6 +2645,12 @@ remote_write:
 ",
         )
         .expect("valid config");
+        let mut bracketed = config.clone();
+        bracketed.resolve_paths(Path::new("/tmp/agent[prod]"));
+        assert_eq!(
+            bracketed.scrape_configs[0].file_sd_configs[0].files[0],
+            "/tmp/agent[[]prod[]]/targets/*.json"
+        );
         config.resolve_paths(Path::new("/etc/prometheus"));
         let job = &config.scrape_configs[0];
         assert_eq!(

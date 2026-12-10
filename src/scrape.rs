@@ -525,6 +525,11 @@ impl Target {
     /// label set. Targets with equal identity are the same series source.
     fn identity(&self) -> u64 {
         let mut hasher = crate::hash::FxHasher::default();
+        // Prometheus hashes the target's `__scrape_interval__` and
+        // `__scrape_timeout__` labels too: a changed interval restarts the
+        // loop.
+        hasher.write_u64(u64::try_from(self.interval.as_nanos()).unwrap_or(u64::MAX));
+        hasher.write_u64(u64::try_from(self.timeout.as_nanos()).unwrap_or(u64::MAX));
         hasher.write(self.url.as_bytes());
         hasher.write_u64(self.params.len() as u64);
         for (name, value) in &self.params {
@@ -3723,6 +3728,15 @@ relabel_configs:
         ]);
 
         assert_ne!(a.identity(), b.identity());
+
+        // A changed `__scrape_interval__` / `__scrape_timeout__` is a new
+        // target, as in Prometheus' target hash.
+        let before = a.identity();
+        a.interval *= 2;
+        let slower = a.identity();
+        assert_ne!(slower, before);
+        a.timeout /= 2;
+        assert_ne!(a.identity(), slower);
     }
 
     #[test]

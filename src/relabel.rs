@@ -254,19 +254,32 @@ pub fn go_regex_to_rust(pattern: &str) -> std::borrow::Cow<'_, str> {
     while let Some(c) = chars.next() {
         if in_class {
             match c {
-                '\\' => match chars.next() {
-                    Some('d') => out.push_str("0-9"),
-                    Some('w') => out.push_str("0-9A-Za-z_"),
-                    Some('s') => out.push_str(r"\t\n\f\r "),
-                    Some('D') => out.push_str("[^0-9]"),
-                    Some('W') => out.push_str("[^0-9A-Za-z_]"),
-                    Some('S') => out.push_str(r"[^\t\n\f\r ]"),
-                    Some(next) => {
+                '\\' => {
+                    let expanded = match chars.peek() {
+                        Some('d') => Some("0-9"),
+                        Some('w') => Some("0-9A-Za-z_"),
+                        Some('s') => Some(r"\t\n\f\r "),
+                        Some('D') => Some("[^0-9]"),
+                        Some('W') => Some("[^0-9A-Za-z_]"),
+                        Some('S') => Some(r"[^\t\n\f\r ]"),
+                        _ => None,
+                    };
+                    if let Some(expanded) = expanded {
+                        chars.next();
+                        out.push_str(expanded);
+                        // A `-` after a class escape is a literal in Go, not
+                        // a range from the expansion's last char.
+                        if chars.peek() == Some(&'-') {
+                            chars.next();
+                            out.push_str(r"\-");
+                        }
+                    } else {
                         out.push('\\');
-                        out.push(next);
+                        if let Some(next) = chars.next() {
+                            out.push(next);
+                        }
                     }
-                    None => out.push('\\'),
-                },
+                }
                 '[' if chars.peek() == Some(&':') => {
                     // POSIX class `[:alpha:]`: copy through the closing `:]`.
                     out.push('[');
@@ -2198,6 +2211,22 @@ fn go_to_lower(s: &str) -> String {
         .collect()
 }
 
+/// The only chars whose full uppercase mapping expands but that still have
+/// a (different) simple uppercase mapping, which Go uses: Greek vowels with
+/// ypogegrammeni map to their prosgegrammeni forms (`ᾀ` → `ᾈ`). Everything
+/// else that expands (`ß`, `ﬁ`, `ΐ`, ...) has no simple mapping.
+fn greek_iota_subscript_upper(c: char) -> char {
+    match c {
+        '\u{1F80}'..='\u{1F87}' | '\u{1F90}'..='\u{1F97}' | '\u{1FA0}'..='\u{1FA7}' => {
+            char::from_u32(u32::from(c) + 8).unwrap_or(c)
+        }
+        '\u{1FB3}' => '\u{1FBC}',
+        '\u{1FC3}' => '\u{1FCC}',
+        '\u{1FF3}' => '\u{1FFC}',
+        _ => c,
+    }
+}
+
 /// Uppercase like Go's `strings.ToUpper`: one rune to one rune. Chars whose
 /// full uppercase mapping expands (`ß` → `SS`, `ﬁ` → `FI`) have no simple
 /// mapping in Go and are kept as-is.
@@ -2210,7 +2239,7 @@ fn go_to_upper(s: &str) -> String {
             let mut upper = c.to_uppercase();
             match (upper.next(), upper.next()) {
                 (Some(u), None) => u,
-                _ => c,
+                _ => greek_iota_subscript_upper(c),
             }
         })
         .collect()
@@ -3301,6 +3330,15 @@ mod tests {
         assert!(posix.matches("1x2"));
         let leading_bracket = AnchoredRegex::new(r"[]a]+").unwrap();
         assert!(leading_bracket.matches("]a"));
+        let hyphen = AnchoredRegex::new(r"[\s-z]+").unwrap();
+        assert!(hyphen.matches(" -z"));
+        assert!(
+            !hyphen.matches("5"),
+            "`-` after a class escape is literal in Go"
+        );
+        let word_hyphen = AnchoredRegex::new(r"[\w-z]+").unwrap();
+        assert!(word_hyphen.matches("a-z"));
+        assert!(!word_hyphen.matches("`"));
         let escaped_backslash = AnchoredRegex::new(r"\\d").unwrap();
         assert!(escaped_backslash.matches(r"\d"));
     }
@@ -3331,5 +3369,11 @@ mod tests {
         );
         assert_eq!(super::go_to_upper("ﬁx"), "ﬁX");
         assert_eq!(super::go_to_upper("éa"), "ÉA");
+        assert_eq!(super::go_to_upper("ᾀᾳῳ"), "ᾈᾼῼ");
+        assert_eq!(
+            super::go_to_upper("ᾈ"),
+            "ᾈ",
+            "titlecase forms have no uppercase"
+        );
     }
 }
