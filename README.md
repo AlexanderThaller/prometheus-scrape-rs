@@ -140,7 +140,8 @@ OpenMetrics bodies follow Prometheus' OpenMetrics parser where it changes
 the samples: timestamps are seconds (milliseconds truncated), a body must end
 with `# EOF`, and `_created` lines are kept as ordinary series, which is
 Prometheus' default without `created-timestamp-zero-ingestion`. Exemplars are
-skipped, as in every format here. Targets that offer OpenMetrics, as many
+checked as Prometheus checks them (a malformed one fails the scrape) and then
+dropped, as in every format here. Targets that offer OpenMetrics, as many
 client libraries do, now answer in it instead of Prometheus text; put the
 Prometheus text formats first in `scrape_protocols` to keep the previous
 behaviour, `_created` series included.
@@ -223,10 +224,12 @@ ships for Prometheus itself.
 - **Parser** (`src/parser.rs`): single-pass, byte-level, regex-free parser
   for the text exposition formats 0.0.4 and 1.0.0 (quoted UTF-8 names)
   and OpenMetrics 1.0 (timestamps in seconds, `# EOF` required); OpenMetrics
-  exemplars are skipped, and `le`/`quantile` values normalized. It accepts
+  exemplars are validated and dropped, and `le`/`quantile` values
+  normalized. It accepts
   and rejects what Prometheus' text parser does: in the Prometheus format the
   comma between labels is optional, a timestamp is integer milliseconds with
   nothing after it, and a malformed `# HELP`/`# TYPE` line fails the scrape.
+  `tests/upstream_parse.rs` checks it against Prometheus' own parser.
 - **Protobuf parser** (`src/protobuf.rs`): decodes delimited
   `MetricFamily` messages with `prost` and converts them like Prometheus'
   protobuf parser (summaries and classic histograms expanded, native

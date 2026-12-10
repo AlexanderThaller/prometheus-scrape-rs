@@ -56,11 +56,6 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/upstream/scrape-r
 /// fails the test, so this list only ever shrinks.
 const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
     (
-        "omparse/omerrors/malformed_exemplar.om.txt",
-        "Prometheus fails the scrape on a malformed exemplar; we skip exemplars without parsing \
-         them",
-    ),
-    (
         "protobufparse/textparse/TestProtobufParse.pb",
         "`test_histogram` counts 175 observations but has 19 in its buckets. Prometheus' parser \
          passes it on and the appender's `Validate` then fails the scrape; we fail it while \

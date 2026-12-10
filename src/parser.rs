@@ -3,7 +3,8 @@
 //!
 //! The two share their syntax; `OpenMetrics` differs in what the parser has
 //! to know: timestamps are seconds rather than milliseconds, exemplars may
-//! follow them (and are skipped), labels must be separated by commas, and the
+//! follow them (checked like Prometheus checks them, then dropped), labels
+//! must be separated by commas, and the
 //! body must end with `# EOF`. The Prometheus format follows upstream's
 //! `PromParser`: an optional comma between labels, integer-millisecond
 //! timestamps, and `# HELP` / `# TYPE` lines that must be well formed.
@@ -1948,13 +1949,109 @@ fn parse_trailing(
             i += 1;
         }
     }
-    if i < end && !exemplar(i) {
-        return Err(ParseError::new(
-            line_no,
-            format!("unexpected trailing content: {:?}", str_from(body, i, end)),
-        ));
+    if i < end {
+        if !exemplar(i) {
+            return Err(ParseError::new(
+                line_no,
+                format!("unexpected trailing content: {:?}", str_from(body, i, end)),
+            ));
+        }
+        check_exemplar(body, i + 1, end, line_no)?;
     }
     Ok((timestamp, has_explicit_timestamp))
+}
+
+/// Check an `OpenMetrics` exemplar from just past its `#`:
+/// ` {label="value",...} value [timestamp]`, the whole rest of the line. A
+/// malformed exemplar fails the scrape, as in Prometheus; a valid one is
+/// dropped, as this agent forwards samples only. Label names follow the same
+/// rules as a series' (quoted names allowed), but a bare quoted string, a
+/// metric name, is not allowed; the value and timestamp are `OpenMetrics`
+/// floats, the timestamp finite.
+#[cold]
+#[inline(never)]
+fn check_exemplar(body: &str, mut i: usize, end: usize, line_no: usize) -> Result<(), ParseError> {
+    let bytes = body.as_bytes();
+    let invalid = |what: &str| ParseError::new(line_no, format!("invalid exemplar: {what}"));
+    let skip_spaces = |mut i: usize| {
+        while i < end && is_space(bytes[i]) {
+            i += 1;
+        }
+        i
+    };
+
+    if i >= end || !is_space(bytes[i]) {
+        return Err(invalid("expected ' {' after '#'"));
+    }
+    i = skip_spaces(i);
+    if i >= end || bytes[i] != b'{' {
+        return Err(invalid("expected '{' after '#'"));
+    }
+    i += 1;
+    loop {
+        i = skip_spaces(i);
+        if i >= end {
+            return Err(invalid("unterminated label set"));
+        }
+        if bytes[i] == b'}' {
+            i += 1;
+            break;
+        }
+        if is_name_start(bytes[i], false) {
+            i = scan_name_continue(bytes, i + 1, end, false);
+        } else if bytes[i] == b'"' {
+            i = parse_quoted_name(body, i, end, line_no, "label")?.1;
+            let after = skip_spaces(i);
+            if after < end && matches!(bytes[after], b',' | b'}') {
+                return Err(invalid("metric name not allowed"));
+            }
+        } else {
+            return Err(invalid("expected label name"));
+        }
+        i = skip_spaces(i);
+        if i >= end || bytes[i] != b'=' {
+            return Err(invalid("expected '=' after label name"));
+        }
+        i = skip_spaces(i + 1);
+        if i >= end || bytes[i] != b'"' {
+            return Err(invalid("expected label value"));
+        }
+        i = skip_spaces(parse_label_value(body, i, end, line_no)?.1);
+        if i < end && bytes[i] == b',' {
+            i += 1;
+        } else if i < end && bytes[i] == b'}' {
+            i += 1;
+            break;
+        } else {
+            return Err(invalid("expected ',' or '}' after label value"));
+        }
+    }
+
+    let token = |start: usize| {
+        let mut stop = start;
+        while stop < end && !is_space(bytes[stop]) {
+            stop += 1;
+        }
+        (str_from(body, start, stop), stop)
+    };
+    if i >= end || !is_space(bytes[i]) {
+        return Err(invalid("expected a value after the labels"));
+    }
+    let (value, next) = token(skip_spaces(i));
+    if value.is_empty() || parse_value_slow(value).is_none() {
+        return Err(invalid(&format!("bad value {value:?}")));
+    }
+    i = skip_spaces(next);
+    if i < end {
+        let (ts, next) = token(i);
+        if parse_timestamp_seconds(ts).is_none() {
+            return Err(invalid(&format!("bad timestamp {ts:?}")));
+        }
+        if skip_spaces(next) < end {
+            return Err(invalid("unexpected content after the timestamp"));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a single (already delimited) line.
@@ -2999,13 +3096,49 @@ rpc_duration_seconds_count 2693
     }
 
     #[test]
-    fn exemplar_suffix_ignored() -> Result<(), ParseError> {
+    fn exemplars() -> Result<(), ParseError> {
         // OpenMetrics: an exemplar after the value, or the timestamp.
         let s = parse_openmetrics("m 1 # {trace_id=\"abc\"} 1.0\n# EOF\n", TS, true)?;
         assert!((s[0].sample.value - 1.0).abs() < f64::EPSILON);
         assert_eq!(s[0].sample.timestamp, TS);
         let s = parse_openmetrics("m 1 1.5 # {trace_id=\"abc\"} 1.0 1520\n# EOF\n", TS, true)?;
         assert_eq!(s[0].sample.timestamp, 1500);
+
+        // Valid exemplars are dropped, malformed ones fail the scrape, as in
+        // Prometheus: empty, quoted-name, trailing-comma and multi-label sets,
+        // special float values.
+        for line in [
+            "m 1 # {} 1",
+            "m 1 # {\"trace.id\"=\"abc\"} NaN",
+            "m 1 # {a=\"1\",b=\"2\",} +Inf 17",
+            "m 1 # { a = \"1\" } -1e3",
+        ] {
+            parse_both_openmetrics(&format!("{line}\n# EOF\n"))
+                .map_err(|e| ParseError::new(0, format!("{line:?}: {e}")))?;
+        }
+        for line in [
+            "m 1 #",
+            "m 1 # ",
+            "m 1 #{a=\"1\"} 1",
+            "m 1 # a=\"1\" 1",
+            "m 1 # {a=\"1\"}",
+            "m 1 # {a=\"1\"} ",
+            "m 1 # {a=\"1\"}1",
+            "m 1 # {a=\"1\" 1",
+            "m 1 # {a=1} 1",
+            "m 1 # {a} 1",
+            "m 1 # {\"m\"} 1",
+            "m 1 # {a=\"1\" b=\"2\"} 1",
+            "m 1 # {a=\"1\"} x",
+            "m 1 # {a=\"1\"} 1 x",
+            "m 1 # {a=\"1\"} 1 NaN",
+            "m 1 # {a=\"1\"} 1 2 3",
+        ] {
+            assert!(
+                parse_both_openmetrics(&format!("{line}\n# EOF\n")).is_err(),
+                "accepted {line:?}"
+            );
+        }
 
         // The Prometheus format has no exemplars: upstream rejects a `#`
         // after the value or timestamp.
