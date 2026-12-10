@@ -173,13 +173,32 @@ fn expand_external_label_value(value: &str, lookup: impl Fn(&str) -> Option<Stri
     out
 }
 
-/// Deserialize a YAML null (a key without a value) as `T::default()`.
+/// Deserialize a YAML null (a key without a value) as `T::default()`, which
+/// for scalars is Go's zero value — what `yaml.v2` stores for a null in
+/// Prometheus, even where the field's default is something else.
 pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Deserialize a name scheme where null or `""` means unset, as for
+/// Prometheus' `metric_name_validation_scheme` (common's
+/// `ValidationScheme.Set("")`) and `metric_name_escaping_scheme` (a string
+/// whose `""` means "derive from the validation scheme").
+fn empty_as_unset<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::IntoDeserializer as _;
+    match Option::<String>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(name) if name.is_empty() => Ok(None),
+        Some(name) => T::deserialize(name.as_str().into_deserializer()).map(Some),
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -339,14 +358,20 @@ pub struct GlobalConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct RawGlobalConfig {
+    /// A YAML null is zero, which (like an explicit `0s`) means the default.
+    #[serde(deserialize_with = "null_as_default")]
     scrape_interval: PromDuration,
     scrape_timeout: Option<PromDuration>,
     #[serde(deserialize_with = "null_as_default")]
     external_labels: BTreeMap<String, String>,
     scrape_protocols: Option<Vec<ScrapeProtocol>>,
+    #[serde(deserialize_with = "null_as_default")]
     scrape_native_histograms: bool,
+    #[serde(deserialize_with = "null_as_default")]
     always_scrape_classic_histograms: bool,
+    #[serde(deserialize_with = "empty_as_unset")]
     metric_name_validation_scheme: Option<NameValidationScheme>,
+    #[serde(deserialize_with = "empty_as_unset")]
     metric_name_escaping_scheme: Option<NameEscapingScheme>,
     // Accepted but unused, like Prometheus agent mode: rule evaluation and
     // query logging do not exist in a scraping agent.
@@ -530,14 +555,19 @@ impl GlobalConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ScrapeConfig {
+    #[serde(deserialize_with = "null_as_default")]
     pub job_name: String,
     pub scrape_interval: Option<PromDuration>,
     pub scrape_timeout: Option<PromDuration>,
+    #[serde(deserialize_with = "null_as_default")]
     pub metrics_path: String,
+    #[serde(deserialize_with = "null_as_default")]
     pub scheme: String,
     #[serde(deserialize_with = "null_as_default")]
     pub params: HashMap<String, Vec<String>>,
+    #[serde(deserialize_with = "null_as_default")]
     pub honor_labels: bool,
+    #[serde(deserialize_with = "null_as_default")]
     pub honor_timestamps: bool,
     pub basic_auth: Option<BasicAuth>,
     pub authorization: Option<Authorization>,
@@ -545,10 +575,13 @@ pub struct ScrapeConfig {
     pub bearer_token_file: Option<PathBuf>,
     #[serde(deserialize_with = "null_as_default")]
     pub tls_config: TlsConfig,
+    #[serde(deserialize_with = "null_as_default")]
     pub sample_limit: u64,
     /// Maximum decoded scrape body accepted from a target. `0` disables the
     /// limit; unlike Prometheus, the default is a cap rather than unlimited,
     /// so a hostile or broken target cannot push the agent out of memory.
+    /// A YAML null is `0`, as in Prometheus.
+    #[serde(deserialize_with = "null_as_default")]
     pub body_size_limit: PromSize,
     /// Per-job overrides of the [`GlobalConfig`] settings of the same name.
     pub scrape_protocols: Option<Vec<ScrapeProtocol>>,
@@ -557,9 +590,12 @@ pub struct ScrapeConfig {
     /// Maximum buckets of a native histogram; larger ones are reduced in
     /// resolution until they fit, and fail the scrape if they cannot. `0`
     /// disables the limit.
+    #[serde(deserialize_with = "null_as_default")]
     pub native_histogram_bucket_limit: u32,
     /// Per-job overrides of the [`GlobalConfig`] name schemes.
+    #[serde(deserialize_with = "empty_as_unset")]
     pub metric_name_validation_scheme: Option<NameValidationScheme>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
     #[serde(deserialize_with = "null_as_default")]
     pub static_configs: Vec<StaticConfig>,
@@ -1276,7 +1312,7 @@ const DEFAULT_BODY_SIZE_LIMIT: u64 = 128 * 1024 * 1024;
 /// components may be concatenated (`1MiB512KiB`, summed). Every component
 /// needs a unit (`1048576B`, not `1048576`), except the bare `0`, which means
 /// "no limit".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromSize(u64);
 
 impl PromSize {
@@ -1447,7 +1483,7 @@ impl<'de> Deserialize<'de> for PromSize {
 ///
 /// Mirrors the parsing rules of Prometheus's `model.ParseDuration`: one or
 /// more `<number><unit>` groups in strictly descending unit order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromDuration(Duration);
 
 impl PromDuration {
@@ -1632,6 +1668,55 @@ global:
                 "error should mention agent mode: {err}"
             );
         }
+    }
+
+    #[test]
+    fn yaml_null_scalars_are_zero_values_like_prometheus() {
+        let yaml = r#"
+global:
+  scrape_interval:
+  scrape_native_histograms:
+  always_scrape_classic_histograms:
+  metric_name_validation_scheme: ""
+  metric_name_escaping_scheme: ""
+scrape_configs:
+  - job_name: nulls
+    metrics_path:
+    honor_labels:
+    honor_timestamps:
+    sample_limit:
+    body_size_limit:
+    native_histogram_bucket_limit:
+    metric_name_validation_scheme: ""
+    metric_name_escaping_scheme:
+"#;
+        let config = parse_yaml(yaml).expect("must load");
+        assert_eq!(config.global.scrape_interval, PromDuration::from_secs(60));
+        assert!(!config.global.scrape_native_histograms);
+        assert!(!config.global.always_scrape_classic_histograms);
+        assert_eq!(config.global.metric_name_validation_scheme, None);
+        assert_eq!(config.global.metric_name_escaping_scheme, None);
+        let job = &config.scrape_configs[0];
+        assert_eq!(job.metrics_path, "");
+        assert!(!job.honor_labels);
+        assert!(
+            !job.honor_timestamps,
+            "null is false, not the `true` default"
+        );
+        assert_eq!(job.sample_limit, 0);
+        assert_eq!(job.body_size_limit.as_bytes(), 0);
+        assert_eq!(job.native_histogram_bucket_limit, 0);
+        assert_eq!(job.metric_name_validation_scheme, None);
+        assert_eq!(job.metric_name_escaping_scheme, None);
+
+        let err = parse_yaml("scrape_configs:\n  - job_name: a\n    scheme:\n")
+            .expect_err("empty scheme");
+        assert!(err.to_string().contains("scheme"), "{err}");
+        let err = parse_yaml(
+            "scrape_configs:\n  - job_name: a\n    metric_name_validation_scheme: ascii\n",
+        )
+        .expect_err("unknown scheme");
+        assert!(err.to_string().contains("ascii"), "{err}");
     }
 
     #[test]

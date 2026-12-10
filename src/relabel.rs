@@ -2,6 +2,11 @@
 //!
 //! Semantics follow `model/relabel/relabel.go` from the Prometheus repository.
 
+use std::{
+    iter::Peekable,
+    str::Chars,
+};
+
 use compact_str::{
     CompactString,
     ToCompactString as _,
@@ -26,9 +31,8 @@ use crate::{
 
 /// A single relabeling rule.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(try_from = "RawRelabelConfig")]
 pub struct RelabelConfig {
-    #[serde(deserialize_with = "crate::config::null_as_default")]
     pub source_labels: Vec<String>,
     pub separator: String,
     pub target_label: String,
@@ -39,8 +43,69 @@ pub struct RelabelConfig {
     /// Which label names the rule may write. Not part of the YAML: set from
     /// the scrape job's (or, for `write_relabel_configs`, the global)
     /// `metric_name_validation_scheme` when the configuration is loaded.
-    #[serde(skip)]
     pub name_validation: NameValidationScheme,
+}
+
+/// The YAML form of [`RelabelConfig`]. As in Prometheus (`yaml.v2`), a key
+/// with a null value sets the field's zero value (`separator:` is `""`, not
+/// `;`), and an omitted key keeps the default.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawRelabelConfig {
+    /// `Some` for a list, `None` when omitted or null (Go's nil slice):
+    /// Prometheus rejects an explicit `source_labels: []` on `labeldrop` /
+    /// `labelkeep`.
+    source_labels: Option<Vec<String>>,
+    #[serde(deserialize_with = "crate::config::null_as_default")]
+    separator: String,
+    #[serde(deserialize_with = "crate::config::null_as_default")]
+    target_label: String,
+    regex: AnchoredRegex,
+    #[serde(deserialize_with = "crate::config::null_as_default")]
+    modulus: u64,
+    #[serde(deserialize_with = "crate::config::null_as_default")]
+    replacement: String,
+    action: Action,
+}
+
+impl Default for RawRelabelConfig {
+    fn default() -> Self {
+        let defaults = RelabelConfig::default();
+        Self {
+            source_labels: None,
+            separator: defaults.separator,
+            target_label: defaults.target_label,
+            regex: defaults.regex,
+            modulus: defaults.modulus,
+            replacement: defaults.replacement,
+            action: defaults.action,
+        }
+    }
+}
+
+impl TryFrom<RawRelabelConfig> for RelabelConfig {
+    type Error = String;
+
+    fn try_from(raw: RawRelabelConfig) -> Result<Self, String> {
+        if matches!(raw.action, Action::LabelDrop | Action::LabelKeep)
+            && raw.source_labels.is_some()
+        {
+            return Err(format!(
+                "{} action requires only 'regex', and no other fields",
+                raw.action.name()
+            ));
+        }
+        Ok(Self {
+            source_labels: raw.source_labels.unwrap_or_default(),
+            separator: raw.separator,
+            target_label: raw.target_label,
+            regex: raw.regex,
+            modulus: raw.modulus,
+            replacement: raw.replacement,
+            action: raw.action,
+            name_validation: NameValidationScheme::default(),
+        })
+    }
 }
 
 impl Default for RelabelConfig {
@@ -102,7 +167,8 @@ impl<'de> Deserialize<'de> for Action {
             }
 
             fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Err(E::unknown_variant("null", VARIANTS))
+                // Go zero value `""`, which Prometheus' `Validate` rejects.
+                Err(E::custom("relabel action cannot be empty"))
             }
 
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -136,6 +202,11 @@ pub struct AnchoredRegex {
     pub source: String,
     pub regex: regex::Regex,
     kind: PatternKind,
+    /// `true` only for the `(.*)` [`Default`] fills in when `regex` is
+    /// omitted. Prometheus tells "omitted" from "written out" by comparing
+    /// against its default regex by pointer, so `keepequal` / `dropequal`
+    /// reject any explicit `regex:`, even `(.*)` or a YAML null.
+    implicit: bool,
 }
 
 /// Structural classification of a pattern, decided once at construction.
@@ -241,69 +312,24 @@ const RELABEL_REGEX_SIZE_LIMIT: usize = 256 * 1024 * 1024;
 /// - Go's `\d`, `\w`, `\s` and `\b` are ASCII-only, Rust's are Unicode-aware
 ///   (`\d` would match `١`, `\w` would match `é`).
 /// - Go supports `\Q...\E` literal quoting; Rust rejects it.
-/// - Inside a bracket class, Go treats `[` (other than `[:name:]`), `&&` and
-///   `~~` literally; Rust reads them as nested classes / set operations.
-#[must_use]
-pub fn go_regex_to_rust(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if !pattern.contains(['\\', '[']) {
-        return std::borrow::Cow::Borrowed(pattern);
+/// - Go reads a `{` that does not start a well-formed repetition (`{n}`,
+///   `{n,}`, `{n,m}` without leading zeros) as a literal, so `/api/{id}` is
+///   valid; Rust rejects it (and accepts `{,m}` and `{01}`). Go also caps
+///   repetition counts at 1000.
+/// - Inside a bracket class, Go treats `[` (other than `[:name:]`), `&&`, `~~`
+///   and `--` literally (`[+--]` is the range `+`..`-`); Rust reads them as
+///   nested classes / set operations.
+///
+/// # Errors
+///
+/// A repetition count Go rejects (`a{1001}`, `a{3,2}`).
+pub fn go_regex_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, regex::Error> {
+    if !pattern.contains(['\\', '[', '{']) {
+        return Ok(std::borrow::Cow::Borrowed(pattern));
     }
     let mut out = String::with_capacity(pattern.len() + 16);
     let mut chars = pattern.chars().peekable();
-    let mut in_class = false;
     while let Some(c) = chars.next() {
-        if in_class {
-            match c {
-                '\\' => {
-                    let expanded = match chars.peek() {
-                        Some('d') => Some("0-9"),
-                        Some('w') => Some("0-9A-Za-z_"),
-                        Some('s') => Some(r"\t\n\f\r "),
-                        Some('D') => Some("[^0-9]"),
-                        Some('W') => Some("[^0-9A-Za-z_]"),
-                        Some('S') => Some(r"[^\t\n\f\r ]"),
-                        _ => None,
-                    };
-                    if let Some(expanded) = expanded {
-                        chars.next();
-                        out.push_str(expanded);
-                        // A `-` after a class escape is a literal in Go, not
-                        // a range from the expansion's last char.
-                        if chars.peek() == Some(&'-') {
-                            chars.next();
-                            out.push_str(r"\-");
-                        }
-                    } else {
-                        out.push('\\');
-                        if let Some(next) = chars.next() {
-                            out.push(next);
-                        }
-                    }
-                }
-                '[' if chars.peek() == Some(&':') => {
-                    // POSIX class `[:alpha:]`: copy through the closing `:]`.
-                    out.push('[');
-                    let mut prev = '[';
-                    for inner in chars.by_ref() {
-                        out.push(inner);
-                        if prev == ':' && inner == ']' {
-                            break;
-                        }
-                        prev = inner;
-                    }
-                }
-                '[' | '&' | '~' => {
-                    out.push('\\');
-                    out.push(c);
-                }
-                ']' => {
-                    out.push(']');
-                    in_class = false;
-                }
-                _ => out.push(c),
-            }
-            continue;
-        }
         match c {
             '\\' => match chars.next() {
                 Some('d') => out.push_str("[0-9]"),
@@ -325,29 +351,190 @@ pub fn go_regex_to_rust(pattern: &str) -> std::borrow::Cow<'_, str> {
                     }
                     out.push_str(&regex::escape(&literal));
                 }
-                Some(next) => {
-                    out.push('\\');
-                    out.push(next);
-                }
+                Some(next) => copy_escape(next, &mut chars, &mut out),
                 None => out.push('\\'),
             },
-            '[' => {
-                out.push('[');
-                in_class = true;
-                if chars.peek() == Some(&'^') {
-                    out.push('^');
-                    chars.next();
+            '[' => translate_class(&mut chars, &mut out),
+            '{' => match parse_go_repeat(chars.clone()) {
+                Some((min, max, len)) => {
+                    out.push('{');
+                    let start = out.len();
+                    out.extend(chars.by_ref().take(len));
+                    if !(0..=1000).contains(&min) || max > 1000 || (max >= 0 && min > max) {
+                        return Err(regex::Error::Syntax(format!(
+                            "invalid repeat count: `{{{}`",
+                            &out[start..]
+                        )));
+                    }
                 }
-                // A `]` right after `[` / `[^` is a literal in both dialects.
-                if chars.peek() == Some(&']') {
-                    out.push_str(r"\]");
-                    chars.next();
-                }
-            }
+                None => out.push_str(r"\{"),
+            },
             _ => out.push(c),
         }
     }
-    std::borrow::Cow::Owned(out)
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+/// Copy the escape `\next` (the `\` and `next` already consumed) to `out`,
+/// including the `{...}` of `\p{Greek}` / `\x{1F600}` and the operands of
+/// `\pL` / `\x41`, so they are not mistaken for repetitions or class items.
+fn copy_escape(next: char, chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    out.push('\\');
+    out.push(next);
+    let operand_len = match next {
+        'p' | 'P' => 1,
+        'x' => 2,
+        _ => return,
+    };
+    if chars.peek() == Some(&'{') {
+        for c in chars.by_ref() {
+            out.push(c);
+            if c == '}' {
+                break;
+            }
+        }
+    } else {
+        out.extend(chars.by_ref().take(operand_len));
+    }
+}
+
+/// Translate a bracket class whose opening `[` was just consumed, through its
+/// closing `]`, following Go's `parseClass`: every item is a single char, a
+/// `lo-hi` range, a POSIX `[:name:]` class or a class escape. A `-` is a range
+/// operator only between a single char and a following non-`]` char;
+/// everywhere else it is a literal, which Rust needs escaped (its `--` is
+/// class difference).
+fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    out.push('[');
+    if chars.peek() == Some(&'^') {
+        out.push('^');
+        chars.next();
+    }
+    // A `]` right after `[` / `[^` is a literal in both dialects.
+    let mut first = true;
+    // The previous item was a single char, so `-x` after it makes a range.
+    let mut range_lo = false;
+    while let Some(c) = chars.next() {
+        if c == ']' && !first {
+            out.push(']');
+            return;
+        }
+        first = false;
+        match c {
+            '-' if range_lo && chars.peek().is_some_and(|&hi| hi != ']') => {
+                out.push('-');
+                match chars.next() {
+                    Some('\\') => {
+                        if let Some(next) = chars.next() {
+                            copy_escape(next, chars, out);
+                        } else {
+                            out.push('\\');
+                        }
+                    }
+                    Some(hi) => push_class_literal(hi, out),
+                    None => {}
+                }
+                range_lo = false;
+            }
+            '\\' => {
+                let expanded = match chars.peek() {
+                    Some('d') => Some("0-9"),
+                    Some('w') => Some("0-9A-Za-z_"),
+                    Some('s') => Some(r"\t\n\f\r "),
+                    Some('D') => Some("[^0-9]"),
+                    Some('W') => Some("[^0-9A-Za-z_]"),
+                    Some('S') => Some(r"[^\t\n\f\r ]"),
+                    _ => None,
+                };
+                if let Some(expanded) = expanded {
+                    chars.next();
+                    out.push_str(expanded);
+                    range_lo = false;
+                } else if let Some(next) = chars.next() {
+                    range_lo = !matches!(next, 'p' | 'P');
+                    copy_escape(next, chars, out);
+                } else {
+                    out.push('\\');
+                }
+            }
+            '[' if chars.peek() == Some(&':') => {
+                // POSIX class `[:alpha:]`: copy through the closing `:]`.
+                out.push('[');
+                let mut prev = '[';
+                for inner in chars.by_ref() {
+                    out.push(inner);
+                    if prev == ':' && inner == ']' {
+                        break;
+                    }
+                    prev = inner;
+                }
+                range_lo = false;
+            }
+            _ => {
+                push_class_literal(c, out);
+                range_lo = true;
+            }
+        }
+    }
+}
+
+/// Push a literal class char, escaping the ones Rust would read as class
+/// syntax (nesting, set operations, ranges).
+fn push_class_literal(c: char, out: &mut String) {
+    if matches!(c, '[' | ']' | '&' | '~' | '-') {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+/// Go's `parseRepeat` on the text after a `{`: the `(min, max, len)` of a
+/// well-formed `n}`, `n,}` or `n,m}` (`max == -1` for "unbounded", `-1` counts
+/// for numbers too big to parse, `len` in chars including the `}`), or `None`
+/// when the `{` is a literal.
+fn parse_go_repeat(mut chars: Peekable<Chars<'_>>) -> Option<(i64, i64, usize)> {
+    let mut len = 0;
+    let mut min = parse_go_int(&mut chars, &mut len)?;
+    let max = match chars.next()? {
+        '}' => return Some((min, min, len + 1)),
+        ',' => {
+            len += 1;
+            if chars.peek() == Some(&'}') {
+                -1
+            } else {
+                let max = parse_go_int(&mut chars, &mut len)?;
+                if max < 0 {
+                    min = -1;
+                }
+                max
+            }
+        }
+        _ => return None,
+    };
+    (chars.next()? == '}').then_some((min, max, len + 1))
+}
+
+/// Go's `parseInt` for repetition counts: decimal digits without a leading
+/// zero, `-1` once the value reaches 1e8.
+fn parse_go_int(chars: &mut Peekable<Chars<'_>>, len: &mut usize) -> Option<i64> {
+    let first = chars.peek().copied().filter(char::is_ascii_digit)?;
+    let mut lookahead = chars.clone();
+    lookahead.next();
+    if first == '0' && lookahead.peek().is_some_and(char::is_ascii_digit) {
+        return None;
+    }
+    let mut n: i64 = 0;
+    while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
+        chars.next();
+        *len += 1;
+        if n >= 0 {
+            n = if n >= 100_000_000 {
+                -1
+            } else {
+                n * 10 + i64::from(digit)
+            };
+        }
+    }
+    Some(n)
 }
 
 fn compile_go_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
@@ -366,7 +553,7 @@ impl PartialEq for AnchoredRegex {
 
 impl AnchoredRegex {
     pub fn new(pattern: &str) -> Result<Self, regex::Error> {
-        let translated = go_regex_to_rust(pattern);
+        let translated = go_regex_to_rust(pattern)?;
         // Validate `pattern` independently first so unbalanced parentheses
         // (e.g. `foo)|(bar`) cannot prematurely close the `^(?s:...)$` group
         // and break anchoring.
@@ -375,6 +562,7 @@ impl AnchoredRegex {
             source: pattern.to_owned(),
             regex: compile_go_regex(&format!("^(?s:{translated})$"))?,
             kind: classify(pattern),
+            implicit: false,
         })
     }
 
@@ -452,7 +640,7 @@ impl RelabelConfig {
                 ));
             }
             Action::KeepEqual | Action::DropEqual
-                if self.regex.source != defaults.regex.source
+                if !self.regex.implicit
                     || self.modulus != defaults.modulus
                     || self.separator != defaults.separator
                     || replacement_set =>
@@ -548,7 +736,9 @@ impl Action {
 impl Default for AnchoredRegex {
     fn default() -> Self {
         #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-        Self::new("(.*)").unwrap()
+        let mut regex = Self::new("(.*)").unwrap();
+        regex.implicit = true;
+        regex
     }
 }
 
@@ -557,7 +747,9 @@ impl<'de> Deserialize<'de> for AnchoredRegex {
     where
         D: serde::Deserializer<'de>,
     {
-        let pattern = String::deserialize(deserializer)?;
+        // A YAML null is Go's zero `Regexp`, which Prometheus replaces with
+        // the empty regex (not the `(.*)` default).
+        let pattern = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
         Self::new(&pattern).map_err(serde::de::Error::custom)
     }
 }
@@ -1456,7 +1648,7 @@ fn eval_plain_replace(
     }
     let caps = config.regex.regex.captures(joined)?;
     replacement_buf.clear();
-    caps.expand(&config.replacement, replacement_buf);
+    go_expand(&caps, &config.replacement, replacement_buf);
     Some(interner.intern(arena, replacement_buf))
 }
 
@@ -1496,12 +1688,12 @@ fn apply_planned_replace(
             return;
         };
         scratch.target.clear();
-        caps.expand(&config.target_label, &mut scratch.target);
+        go_expand(&caps, &config.target_label, &mut scratch.target);
         if !config.name_validation.is_valid_label_name(&scratch.target) {
             return;
         }
         scratch.replacement.clear();
-        caps.expand(&config.replacement, &mut scratch.replacement);
+        go_expand(&caps, &config.replacement, &mut scratch.replacement);
         true
     };
     if matched {
@@ -1783,7 +1975,7 @@ fn apply_batch_labelmap(
                 }
             } else if let Some(caps) = config.regex.regex.captures(arena.get(label.name)) {
                 scratch.target.clear();
-                caps.expand(&config.replacement, &mut scratch.target);
+                go_expand(&caps, &config.replacement, &mut scratch.target);
                 if config.name_validation.is_valid_label_name(&scratch.target) {
                     interner.intern(arena, &scratch.target)
                 } else {
@@ -2032,7 +2224,7 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
             }
             if let Some(caps) = re.captures(&label.name) {
                 name.clear();
-                caps.expand(&config.replacement, &mut name);
+                go_expand(&caps, &config.replacement, &mut name);
                 if config.name_validation.is_valid_label_name(&name) {
                     updates.push((idx, CompactString::from(name.as_str()), label.value.clone()));
                 }
@@ -2157,7 +2349,7 @@ fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scrat
         };
         if !target_plain {
             scratch.target.clear();
-            caps.expand(&config.target_label, &mut scratch.target);
+            go_expand(&caps, &config.target_label, &mut scratch.target);
         }
         let target_name = if target_plain {
             config.target_label.as_str()
@@ -2168,7 +2360,7 @@ fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scrat
             return;
         }
         scratch.replacement.clear();
-        caps.expand(&config.replacement, &mut scratch.replacement);
+        go_expand(&caps, &config.replacement, &mut scratch.replacement);
         CompactString::from(scratch.replacement.as_str())
     };
     let target_name = if target_plain {
@@ -2181,6 +2373,98 @@ fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scrat
     } else {
         set.set(target_name, expanded);
     }
+}
+
+/// Append `template` to `dst` with `$` references replaced from `caps`,
+/// exactly like Go's `Regexp.ExpandString` (which Prometheus uses for
+/// `replacement` and templated `target_label`s); `regex::Captures::expand`
+/// differs in what it accepts as a name and how it treats malformed
+/// references.
+///
+/// - `$$` is a literal `$`.
+/// - `$name` / `${name}`: `name` is the longest run of Unicode letters, decimal
+///   digits and `_`. It is a group number if it is all ASCII digits without a
+///   leading zero; otherwise a group name. A group that does not exist or did
+///   not participate expands to nothing, so `$1µs` and `${01}` are empty.
+/// - A malformed reference (`$` at the end, `${}`, `${1 }`, `$-`) leaves the
+///   `$` as is.
+fn go_expand(caps: &regex::Captures<'_>, template: &str, dst: &mut String) {
+    let mut rest = template;
+    while let Some(dollar) = memchr::memchr(b'$', rest.as_bytes()) {
+        dst.push_str(&rest[..dollar]);
+        rest = &rest[dollar + 1..];
+        if let Some(after) = rest.strip_prefix('$') {
+            dst.push('$');
+            rest = after;
+            continue;
+        }
+        let Some((name, after)) = go_template_ref(rest) else {
+            dst.push('$');
+            continue;
+        };
+        rest = after;
+        let group = match go_group_number(name) {
+            Some(number) => caps.get(number),
+            None => caps.name(name),
+        };
+        if let Some(group) = group {
+            dst.push_str(group.as_str());
+        }
+    }
+    dst.push_str(rest);
+}
+
+/// Go's `regexp.extract`: split a leading `name` or `{name}` off `s` (the
+/// text after a `$`), or `None` when there is none.
+fn go_template_ref(s: &str) -> Option<(&str, &str)> {
+    let (braced, body) = match s.strip_prefix('{') {
+        Some(body) => (true, body),
+        None => (false, s),
+    };
+    let len = body
+        .char_indices()
+        .find(|&(_, c)| !is_go_template_name_char(c))
+        .map_or(body.len(), |(idx, _)| idx);
+    if len == 0 {
+        return None;
+    }
+    let (name, after) = body.split_at(len);
+    if braced {
+        Some((name, after.strip_prefix('}')?))
+    } else {
+        Some((name, after))
+    }
+}
+
+/// Go's `unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_'`.
+#[inline]
+fn is_go_template_name_char(c: char) -> bool {
+    static LETTER_OR_DIGIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
+        regex::Regex::new(r"\A[\p{L}\p{Nd}]\z").unwrap()
+    });
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '_';
+    }
+    LETTER_OR_DIGIT.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// The group number `name` denotes in Go: all ASCII digits without a leading
+/// zero. Go stops parsing at 1e8 and looks such a long name up as a group
+/// name instead, which no group can have.
+fn go_group_number(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if !bytes.iter().all(u8::is_ascii_digit) || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut number = 0usize;
+    for &digit in bytes {
+        if number >= 100_000_000 {
+            return None;
+        }
+        number = number * 10 + usize::from(digit - b'0');
+    }
+    Some(number)
 }
 
 /// MD5-hash `val` and reduce it modulo `modulus`, matching Prometheus:
@@ -3383,5 +3667,248 @@ mod tests {
             "ᾈ",
             "titlecase forms have no uppercase"
         );
+    }
+
+    #[test]
+    fn regex_braces_that_are_not_repetitions_are_literals_like_go() {
+        for pattern in [
+            "/api/{id}",
+            "/users/{id}/posts",
+            "x{",
+            "{",
+            "a{}",
+            "a{,3}",
+            "a{1,2",
+            "a{01}",
+            "a{1,02}",
+            "a{x}",
+            "}{",
+        ] {
+            let regex = AnchoredRegex::new(pattern)
+                .unwrap_or_else(|err| panic!("{pattern:?} must compile like in Go: {err}"));
+            assert!(regex.matches(pattern), "{pattern:?} must match itself");
+        }
+        let id = AnchoredRegex::new("/api/{id}").expect("valid");
+        assert!(!id.matches("/api/id"));
+
+        // Well-formed repetitions keep their meaning.
+        let exact = AnchoredRegex::new("a{2}").expect("valid");
+        assert!(exact.matches("aa") && !exact.matches("a{2}"));
+        let open = AnchoredRegex::new("a{2,}b").expect("valid");
+        assert!(open.matches("aaab") && !open.matches("ab"));
+        let bounded = AnchoredRegex::new("(a{1,2}?)(a*)").expect("valid");
+        assert!(bounded.matches("aaa"));
+        assert!(AnchoredRegex::new("a{1000}").is_ok());
+        assert!(AnchoredRegex::new("a{0,1000}").is_ok());
+
+        // Go caps repetition counts at 1000 and rejects inverted bounds.
+        for pattern in ["a{1001}", "a{2,1001}", "a{1001,}", "a{3,2}", "a{100000000}"] {
+            assert!(
+                AnchoredRegex::new(pattern).is_err(),
+                "{pattern:?} must be rejected like in Go"
+            );
+        }
+
+        // Braces of escapes are not repetitions.
+        let greek = AnchoredRegex::new(r"\p{Greek}+\x{41}\pL").expect("valid");
+        assert!(greek.matches("αβAb"));
+        let class = AnchoredRegex::new(r"[\p{Greek}{]+").expect("valid");
+        assert!(class.matches("α{"));
+    }
+
+    #[test]
+    fn regex_class_dashes_follow_go() {
+        // `[+--]` is the range `+`..`-` (`+`, `,`, `-`), not a class
+        // difference.
+        let plus_dash = AnchoredRegex::new("[+--]+").expect("valid");
+        assert!(plus_dash.matches("+,-"));
+        assert!(!plus_dash.matches("a"));
+        // `[a-c--b]` is `a-c` plus the range `-`..`b`.
+        let ranges = AnchoredRegex::new("[a-c--b]").expect("valid");
+        for value in ["a", "c", "-", "0", "B", "b"] {
+            assert!(ranges.matches(value), "{value:?}");
+        }
+        assert!(!ranges.matches("d"));
+        // `[--/]` is the range `-`..`/`.
+        let dash_lo = AnchoredRegex::new("[--/]").expect("valid");
+        assert!(dash_lo.matches(".") && !dash_lo.matches("a"));
+        // A `-` after a class escape, at the end or after a range is a
+        // literal.
+        let after_escape = AnchoredRegex::new(r"[\d-z]").expect("valid");
+        for value in ["5", "-", "z"] {
+            assert!(after_escape.matches(value), "{value:?}");
+        }
+        assert!(!after_escape.matches("y"));
+        let trailing = AnchoredRegex::new("[a-]").expect("valid");
+        assert!(trailing.matches("-") && !trailing.matches("b"));
+        let after_range = AnchoredRegex::new("[a-c-e]").expect("valid");
+        for value in ["b", "-", "e"] {
+            assert!(after_range.matches(value), "{value:?}");
+        }
+        assert!(!after_range.matches("d"));
+        // `]` first is a literal and can start a range.
+        let bracket = AnchoredRegex::new("[]-a]").expect("valid");
+        assert!(bracket.matches("_") && !bracket.matches("b"));
+        // An escaped range end.
+        let escaped_hi = AnchoredRegex::new(r"[!-\-]").expect("valid");
+        assert!(escaped_hi.matches(",") && !escaped_hi.matches("."));
+        assert!(AnchoredRegex::new("[z-a]").is_err());
+    }
+
+    /// Expand `replacement` for `value` through both relabeling paths.
+    fn expand_both(regex: &str, replacement: &str, value: &str) -> Option<String> {
+        let cfg = RelabelConfig {
+            source_labels: vec!["src".to_owned()],
+            regex: AnchoredRegex::new(regex).expect("valid regex"),
+            target_label: "dst".to_owned(),
+            replacement: replacement.to_owned(),
+            ..config(Action::Replace)
+        };
+        let configs = std::slice::from_ref(&cfg);
+        let owned = process(labels(&[("src", value)]), configs).expect("kept");
+        let owned = get(&owned, "dst").map(str::to_owned);
+
+        let mut arena = StringArena::default();
+        let mut interner = StringInterner::default();
+        let mut refs = vec![LabelRef {
+            name: interner.intern(&mut arena, "src"),
+            value: interner.intern(&mut arena, value),
+        }];
+        let mut relabeler = super::BatchRelabeler::default();
+        relabeler.prepare(configs, &arena, &interner);
+        assert!(relabeler.process(&mut refs, &mut arena, &mut interner, configs));
+        let batch = refs
+            .iter()
+            .find(|r| arena.get(r.name) == "dst")
+            .map(|r| arena.get(r.value).to_owned());
+        assert_eq!(owned, batch, "paths disagree on {replacement:?}");
+        owned
+    }
+
+    #[test]
+    fn replacement_expands_like_go() {
+        // Expectations checked against Go's `regexp.Regexp.ExpandString`.
+        let cases: &[(&str, Option<&str>)] = &[
+            ("x${01}y", Some("xy")),
+            ("$1µs", None),
+            ("$1é", None),
+            ("$1_x", None),
+            ("${1}_x", Some("v_x")),
+            ("${1}µs", Some("vµs")),
+            ("a${}b", Some("a${}b")),
+            ("${1 }", Some("${1 }")),
+            ("${+1}", Some("${+1}")),
+            ("${1", Some("${1")),
+            ("a$", Some("a$")),
+            ("$-$1", Some("$-v")),
+            ("$$1", Some("$1")),
+            ("$$$1", Some("$v")),
+            ("$1$2", Some("v")),
+            ("$0:$1", Some("v:v")),
+            ("$100000000", None),
+            ("pre_$1", Some("pre_v")),
+        ];
+        for &(replacement, want) in cases {
+            assert_eq!(
+                expand_both("(.*)", replacement, "v").as_deref(),
+                want,
+                "replacement {replacement:?}"
+            );
+        }
+        assert_eq!(
+            expand_both("(?P<word>.*)", "${word}x$word", "v").as_deref(),
+            Some("vxv")
+        );
+    }
+
+    #[test]
+    fn templated_target_label_and_labelmap_expand_like_go() {
+        let cfg = RelabelConfig {
+            source_labels: vec!["src".to_owned()],
+            target_label: "t_${1}_$1µs".to_owned(),
+            replacement: "${1}".to_owned(),
+            ..config(Action::Replace)
+        };
+        let out = process(labels(&[("src", "v")]), &[cfg]).expect("kept");
+        assert_eq!(get(&out, "t_v_"), Some("v"));
+
+        let map = RelabelConfig {
+            regex: AnchoredRegex::new("foo_(.+)").expect("valid"),
+            replacement: "${1}_${01}$$".to_owned(),
+            ..config(Action::LabelMap)
+        };
+        let out = process(labels(&[("foo_a", "x")]), &[map]).expect("kept");
+        assert_eq!(get(&out, "a_$"), Some("x"));
+    }
+
+    fn parse_rules(yaml: &str) -> Result<Vec<RelabelConfig>, String> {
+        serde_saphyr::from_str(yaml).map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn yaml_null_fields_are_zero_values_like_prometheus() {
+        let rules = parse_rules(
+            "- source_labels:\n  separator:\n  target_label:\n  regex:\n  modulus:\n  \
+             replacement:\n  action: keep\n",
+        )
+        .expect("nulls parse");
+        let rule = &rules[0];
+        assert_eq!(rule.source_labels, Vec::<String>::new());
+        assert_eq!(rule.separator, "");
+        assert_eq!(rule.target_label, "");
+        assert_eq!(rule.regex.source, "", "null regex is the empty regex");
+        assert!(rule.regex.matches("") && !rule.regex.matches("x"));
+        assert_eq!(rule.modulus, 0);
+        assert_eq!(rule.replacement, "");
+
+        // Omitted keys keep the defaults.
+        let rules = parse_rules("- target_label: t\n").expect("parses");
+        assert_eq!(rules[0].separator, ";");
+        assert_eq!(rules[0].replacement, "$1");
+        assert_eq!(rules[0].regex.source, "(.*)");
+
+        let err = parse_rules("- target_label: t\n  action:\n").expect_err("null action");
+        assert!(err.contains("relabel action cannot be empty"), "{err}");
+    }
+
+    #[test]
+    fn keepequal_rejects_any_explicit_regex() {
+        for action in ["keepequal", "dropequal"] {
+            let base = format!("- source_labels: [a]\n  target_label: b\n  action: {action}\n");
+            parse_rules(&base).expect("parses")[0]
+                .validate()
+                .expect("omitted regex is the default");
+            for regex in ["\"(.*)\"", "\"\"", ""] {
+                let rules = parse_rules(&format!("{base}  regex: {regex}\n")).expect("parses");
+                let err = rules[0]
+                    .validate()
+                    .expect_err(&format!("{action} with regex: {regex} must be rejected"));
+                assert!(err.contains("requires only 'source_labels'"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn labeldrop_rejects_explicit_empty_source_labels() {
+        for action in ["labeldrop", "labelkeep"] {
+            let err = parse_rules(&format!(
+                "- source_labels: []\n  regex: tmp_.*\n  action: {action}\n"
+            ))
+            .expect_err("explicit empty source_labels");
+            assert!(
+                err.contains(&format!(
+                    "{action} action requires only 'regex', and no other fields"
+                )),
+                "{err}"
+            );
+            // A null is Go's nil slice, which is fine.
+            let rules = parse_rules(&format!(
+                "- source_labels:\n  regex: tmp_.*\n  action: {action}\n"
+            ))
+            .expect("null source_labels");
+            rules[0].validate().expect("valid");
+        }
+        // Other actions may list no source labels.
+        parse_rules("- source_labels: []\n  target_label: t\n").expect("replace");
     }
 }

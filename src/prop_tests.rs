@@ -1103,7 +1103,7 @@ proptest! {
         // Prometheus compiles relabel regexes as `^(?s:...)$`: `.` matches `\n`.
         let reference = regex::Regex::new(&format!(
             "^(?s:{})$",
-            crate::relabel::go_regex_to_rust(&pattern)
+            crate::relabel::go_regex_to_rust(&pattern).expect("generated pattern is valid")
         ))
         .expect("reference compiles");
         prop_assert_eq!(

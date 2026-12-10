@@ -43,14 +43,14 @@ const BAD: &[(&str, &str)] = &[
     ("empty_scrape_config.bad.yml", "expected mapping start"),
     (
         "empty_scrape_config_action.bad.yml",
-        "unknown variant `null`",
+        "relabel action cannot be empty",
     ),
     ("empty_static_config.bad.yml", "expected mapping start"),
     (
         "empty_target_relabel_config.bad.yml",
         "expected mapping start",
     ),
-    ("jobname.bad.yml", "cannot deserialize null into string"),
+    ("jobname.bad.yml", "job_name must not be empty"),
     ("keepequal.bad.yml", "KeepEqual requires target_label"),
     (
         "keepequal1.bad.yml",
