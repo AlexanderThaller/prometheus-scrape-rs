@@ -58,9 +58,11 @@ The agent-mode subset of the Prometheus configuration format:
   symbol table — ~40-60% smaller payloads, supported by Mimir >= 2.17),
   `send_native_histograms` (default `false`)
 
-Each endpoint queues at most `capacity * max_shards` series, the same
-bound as Prometheus' per-shard buffers; scrapes arriving at a full queue
-are dropped and counted in `remote_write_dropped_series_total`. Targets are
+Each endpoint queues up to `capacity * max_shards` series, the same
+budget as Prometheus' per-shard buffers; scrapes arriving at a full queue
+are dropped and counted in `remote_write_dropped_series_total`. A single
+scrape larger than the whole budget is still accepted while the queue is
+empty, so a big target is never dropped outright. Targets are
 spread over `max_shards` shards, and a target's next scrape is only sent once
 every request of its previous one finished, so samples of a series always
 arrive in order; the requests of one large scrape still go out in parallel.
@@ -68,7 +70,10 @@ arrive in order; the requests of one large scrape still go out in parallel.
 Secret files (`password_file`, `credentials_file`, `bearer_token_file`) and
 `ca_file` are re-read when they change, checked at most every 5 seconds, so
 rotated tokens and CA bundles take effect without a reload. A file that
-becomes unreadable or empty keeps the last good value and logs a warning.
+becomes unreadable, or a token or CA file that becomes empty or invalid,
+keeps the last good value and logs a warning; an empty `password_file` is a
+valid empty Basic-auth password and is applied. Files are re-read off the
+request path: a stalled read delays the rotation, never a scrape.
 
 `body_size_limit` (`100MB`, `64MiB`, `1048576B`, or `0` to disable; as in
 Prometheus, any other number needs a unit)

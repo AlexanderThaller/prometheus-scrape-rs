@@ -521,15 +521,26 @@ struct Target {
 }
 
 impl Target {
-    /// Stable identity across discovery updates: URL, params and final
-    /// label set. Targets with equal identity are the same series source.
+    /// Stable identity across discovery updates: URL, params, final label
+    /// set, interval and timeout. Targets with equal identity keep their
+    /// scrape loop.
     fn identity(&self) -> u64 {
         let mut hasher = crate::hash::FxHasher::default();
         // Prometheus hashes the target's `__scrape_interval__` and
         // `__scrape_timeout__` labels too: a changed interval restarts the
         // loop.
+        hasher.write_u64(self.delivery_key());
         hasher.write_u64(u64::try_from(self.interval.as_nanos()).unwrap_or(u64::MAX));
         hasher.write_u64(u64::try_from(self.timeout.as_nanos()).unwrap_or(u64::MAX));
+        hasher.finish()
+    }
+
+    /// Picks the remote-write shard for the target's samples: URL, params
+    /// and final label set. Unlike [`Self::identity`] it ignores interval
+    /// and timeout, so when a timing change restarts the loop, the new loop's
+    /// samples queue behind the old loop's on the same shard.
+    fn delivery_key(&self) -> u64 {
+        let mut hasher = crate::hash::FxHasher::default();
         hasher.write(self.url.as_bytes());
         hasher.write_u64(self.params.len() as u64);
         for (name, value) in &self.params {
@@ -1245,7 +1256,7 @@ async fn scrape_loop(
             &mut scratch.interner,
             &mut scratch.line_labels,
         );
-        remote_write.send_batch(target.identity(), batch);
+        remote_write.send_batch(target.delivery_key(), batch);
     }
 }
 
@@ -1278,7 +1289,7 @@ fn emit_removed_markers(
         series = markers.len(),
         "target removed; staleness markers sent"
     );
-    remote_write.send_batch(target.identity(), markers);
+    remote_write.send_batch(target.delivery_key(), markers);
 }
 
 fn log_scrape_transition(
@@ -2633,7 +2644,9 @@ pub(crate) fn run_staleness_sequence_for_test(
             bytes: buf,
             format: BodyFormat::Text,
         };
-        let flush = !parsed.series.is_empty();
+        // Like `scrape_target`: any non-empty body flushes the cache, even
+        // if relabeling dropped every series.
+        let flush = !body.is_empty();
         let (markers, added) =
             tracker.advance_scrape(&target, &parsed, Some(retained), start_ms, flush);
         out.push((parsed.to_timeseries(), markers.to_timeseries(), added));
@@ -3898,11 +3911,16 @@ relabel_configs:
         // A changed `__scrape_interval__` / `__scrape_timeout__` is a new
         // target, as in Prometheus' target hash.
         let before = a.identity();
+        let key = a.delivery_key();
         a.interval *= 2;
         let slower = a.identity();
         assert_ne!(slower, before);
         a.timeout /= 2;
         assert_ne!(a.identity(), slower);
+        // ... but its samples stay on the same remote-write shard, behind
+        // the old loop's.
+        assert_eq!(a.delivery_key(), key);
+        assert_ne!(a.delivery_key(), b.delivery_key());
     }
 
     #[test]
@@ -4286,5 +4304,28 @@ scrape_configs:
             assert_eq!(scrape("m{tmp=\"y\",a=\"1\"} 2\n", 2_000), 0, "{staleness}");
             assert_eq!(scrape("m{a=\"2\",tmp=\"y\"} 3\n", 3_000), 1, "{staleness}");
         }
+    }
+
+    /// A non-empty scrape whose series are all dropped by relabeling still
+    /// flushes the cache, like Prometheus' `iterDone(len(body) > 0)`: a
+    /// series seen before it counts as added again afterwards.
+    #[test]
+    fn scrape_series_added_flushes_when_relabeling_drops_everything() {
+        let relabel: Vec<RelabelConfig> =
+            serde_saphyr::from_str("- source_labels: [__name__]\n  regex: m\n  action: keep\n")
+                .expect("valid config");
+        let steps = run_staleness_sequence_for_test(
+            &[("m 1\n", 1_000), ("n 1\n", 2_000), ("m 1\n", 3_000)],
+            relabel.clone(),
+        );
+        let added: Vec<usize> = steps.iter().map(|step| step.2).collect();
+        assert_eq!(added, [1, 0, 1]);
+        // An empty body keeps the cache.
+        let steps = run_staleness_sequence_for_test(
+            &[("m 1\n", 1_000), ("", 2_000), ("m 1\n", 3_000)],
+            relabel,
+        );
+        let added: Vec<usize> = steps.iter().map(|step| step.2).collect();
+        assert_eq!(added, [1, 0, 0]);
     }
 }

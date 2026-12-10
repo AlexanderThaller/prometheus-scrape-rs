@@ -204,7 +204,14 @@ pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
 }
 
 /// Start an endpoint's sender task and return its queue.
-fn spawn_endpoint(endpoint: Endpoint) -> (EndpointQueue, JoinHandle<()>) {
+///
+/// The task delivers nothing before every task in `after` finished: those
+/// are senders to the same URL still draining after a reload, and their
+/// older samples must reach the receiver first. Scrapes queue meanwhile.
+fn spawn_endpoint(
+    endpoint: Endpoint,
+    after: Vec<JoinHandle<()>>,
+) -> (EndpointQueue, JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let queue = EndpointQueue {
@@ -213,7 +220,13 @@ fn spawn_endpoint(endpoint: Endpoint) -> (EndpointQueue, JoinHandle<()>) {
         queued: Arc::clone(&queued),
         limit: endpoint.queue_limit,
     };
-    let task = tokio::spawn(endpoint.run(rx, queued));
+    let task = tokio::spawn(async move {
+        for previous in after {
+            // A panicked predecessor is done too.
+            let _ = previous.await;
+        }
+        endpoint.run(rx, queued).await;
+    });
     (queue, task)
 }
 
@@ -227,7 +240,7 @@ pub fn spawn_prepared(prepared: PreparedEndpoints) -> (RemoteWriteHandle, Vec<Jo
     let mut queues = Vec::with_capacity(prepared.0.len());
     let mut tasks = Vec::with_capacity(prepared.0.len());
     for (endpoint, _config) in prepared.0 {
-        let (queue, task) = spawn_endpoint(endpoint);
+        let (queue, task) = spawn_endpoint(endpoint, Vec::new());
         queues.push(queue);
         tasks.push(task);
     }
@@ -249,6 +262,12 @@ pub fn spawn(
     configs: &[RemoteWriteConfig],
 ) -> anyhow::Result<(RemoteWriteHandle, Vec<JoinHandle<()>>)> {
     Ok(spawn_prepared(prepare(configs)?))
+}
+
+/// An endpoint of the new configuration during [`RemoteWriteManager::apply`].
+enum Slot {
+    Kept(RunningEndpoint),
+    New(Endpoint, RemoteWriteConfig),
 }
 
 struct RunningEndpoint {
@@ -287,31 +306,56 @@ impl RemoteWriteManager {
     /// enqueue to it anymore.
     pub fn apply(&mut self, prepared: PreparedEndpoints) -> RemoteWriteHandle {
         let mut previous = std::mem::take(&mut self.running);
-        for (endpoint, config) in prepared.0 {
-            if let Some(pos) = previous.iter().position(|running| running.config == config) {
-                let running = previous.swap_remove(pos);
+        let slots: Vec<_> = prepared
+            .0
+            .into_iter()
+            .map(|(endpoint, config)| {
+                match previous.iter().position(|running| running.config == config) {
+                    Some(pos) => {
+                        let running = previous.swap_remove(pos);
+                        info!(
+                            endpoint = &*running.queue.name,
+                            "remote_write configuration unchanged; keeping its queue"
+                        );
+                        Slot::Kept(running)
+                    }
+                    None => Slot::New(endpoint, config),
+                }
+            })
+            .collect();
+        let mut draining: Vec<(String, JoinHandle<()>)> = previous
+            .into_iter()
+            .map(|removed| {
                 info!(
-                    endpoint = &*running.queue.name,
-                    "remote_write configuration unchanged; keeping its queue"
+                    endpoint = &*removed.queue.name,
+                    "remote_write endpoint removed or changed; draining it"
                 );
-                self.running.push(running);
-            } else {
-                let (queue, task) = spawn_endpoint(endpoint);
-                self.running.push(RunningEndpoint {
-                    config,
-                    queue,
-                    task,
-                });
-            }
+                drop(removed.queue);
+                (removed.config.url, removed.task)
+            })
+            .collect();
+        for slot in slots {
+            let running = match slot {
+                Slot::Kept(running) => running,
+                Slot::New(endpoint, config) => {
+                    // Changed headers, name, auth, ...: same receiver, so
+                    // wait for the old sender's samples to land first.
+                    let after = draining
+                        .extract_if(.., |(url, _)| *url == config.url)
+                        .map(|(_, task)| task)
+                        .collect();
+                    let (queue, task) = spawn_endpoint(endpoint, after);
+                    RunningEndpoint {
+                        config,
+                        queue,
+                        task,
+                    }
+                }
+            };
+            self.running.push(running);
         }
-        for removed in previous {
-            info!(
-                endpoint = &*removed.queue.name,
-                "remote_write endpoint removed or changed; draining it"
-            );
-            drop(removed.queue);
-            self.stopping.push(removed.task);
-        }
+        self.stopping
+            .extend(draining.into_iter().map(|(_, task)| task));
         self.stopping.retain(|task| !task.is_finished());
         RemoteWriteHandle {
             queues: self
@@ -427,11 +471,19 @@ impl PendingQueue {
     }
 }
 
-/// Delivery tasks in flight and the shard each one belongs to.
+/// Delivery tasks in flight, with the shard each one belongs to and the
+/// series it carries.
 #[derive(Default)]
 struct InFlight {
     tasks: JoinSet<()>,
-    shard_of: std::collections::HashMap<tokio::task::Id, usize>,
+    shard_of: std::collections::HashMap<tokio::task::Id, (usize, usize)>,
+}
+
+impl InFlight {
+    /// Series in requests that have not finished yet.
+    fn series(&self) -> usize {
+        self.shard_of.values().map(|&(_, series)| series).sum()
+    }
 }
 
 #[derive(Default)]
@@ -664,8 +716,8 @@ impl Endpoint {
         // applied per request so rotated secret files take effect.
         let timeout = config.remote_timeout.as_duration();
         let tls = config.tls_config.clone();
-        let client = crate::auth::TlsClient::new(&config.tls_config, move || {
-            crate::auth::build_client_with_headers(timeout, &tls, default_headers.clone())
+        let client = crate::auth::TlsClient::new(&config.tls_config, move |ca| {
+            crate::auth::build_client_with_headers(timeout, &tls, default_headers.clone(), ca)
         })
         .with_context(|| format!("remote_write {name}: building client"))?;
 
@@ -749,11 +801,12 @@ impl Endpoint {
             taken.clear();
             match payload {
                 Some(payload) => {
+                    let series = payload.series_count;
                     let sender = Arc::clone(&self.sender);
                     let task = in_flight.tasks.spawn(async move {
                         sender.deliver(payload).await;
                     });
-                    in_flight.shard_of.insert(task.id(), index);
+                    in_flight.shard_of.insert(task.id(), (index, series));
                 }
                 // Nothing survived write relabeling: no request in flight.
                 None => queue.finish(index),
@@ -782,7 +835,7 @@ impl Endpoint {
                 err.id()
             }
         };
-        if let Some(shard) = in_flight.shard_of.remove(&id) {
+        if let Some((shard, _)) = in_flight.shard_of.remove(&id) {
             queue.finish(shard);
         }
     }
@@ -875,18 +928,31 @@ impl Endpoint {
                 Ok(None) => break,
                 Err(_) => {
                     let pending = queue.len();
+                    let unsent = in_flight.series();
                     warn!(
                         endpoint = self.sender.name,
                         pending_series = pending,
+                        in_flight_series = unsent,
                         in_flight = in_flight.tasks.len(),
                         stall_timeout_secs = stall_timeout.as_secs(),
                         "remote-write shutdown drain stalled; aborting remaining deliveries"
                     );
+                    in_flight.tasks.abort_all();
+                    // A request may still finish (delivered or given up on,
+                    // and counted there) before the abort reaches it: only
+                    // the aborted ones are dropped here.
+                    let mut aborted = 0;
+                    while let Some(joined) = in_flight.tasks.join_next_with_id().await {
+                        if let Err(err) = joined
+                            && err.is_cancelled()
+                            && let Some((_, series)) = in_flight.shard_of.remove(&err.id())
+                        {
+                            aborted += series;
+                        }
+                    }
                     crate::telemetry::METRICS
                         .remote_write_dropped_series_total
-                        .add(pending as u64);
-                    in_flight.tasks.abort_all();
-                    while in_flight.tasks.join_next().await.is_some() {}
+                        .add((pending + aborted) as u64);
                     return;
                 }
             }
@@ -2585,6 +2651,74 @@ queue_config:
         assert_eq!(manager.stopping.len() + manager.running.len(), 3);
         drop(second);
         tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await?;
+        Ok(())
+    }
+
+    /// A reload that changes only an endpoint's headers replaces its sender,
+    /// but the new one waits for the old one to drain: the old sender's
+    /// samples, held back by the receiver, still arrive first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replaced_endpoint_waits_for_its_predecessor() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, seen, _max, server) = ordering_receiver().await?;
+        let old = ordering_config(addr)?;
+        let mut new = old.clone();
+        new.headers
+            .insert("X-Generation".to_owned(), "2".to_owned());
+
+        let mut manager = RemoteWriteManager::default();
+        let handle = manager.apply(prepare(&[old])?);
+        handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 1)]));
+        drop(handle);
+        let handle = manager.apply(prepare(&[new])?);
+        handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", 2)]));
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(10), manager.shutdown()).await?;
+        server.abort();
+        assert_eq!(*seen.lock().expect("lock"), [1, 2]);
+        Ok(())
+    }
+
+    /// When a shutdown drain stalls, the series of the aborted requests are
+    /// counted as dropped, not only the ones still queued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_drain_counts_aborted_requests_as_dropped() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        // Accepts connections and never answers: every request times out
+        // and is retried, so the drain makes no progress.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let config: RemoteWriteConfig = serde_saphyr::from_str(&format!(
+            "
+url: http://{addr}/api/v1/write
+remote_timeout: 1s
+queue_config:
+  max_samples_per_send: 10
+  batch_send_deadline: 1ms
+"
+        ))?;
+        let dropped = || {
+            crate::telemetry::METRICS
+                .remote_write_dropped_series_total
+                .get()
+        };
+        let before = dropped();
+        let (handle, tasks) = spawn(&[config])?;
+        let three: Vec<TimeSeries> = (0..3).map(|i| series(&format!("s{i}"), 1)).collect();
+        handle.send_batch(1, SeriesBatch::from_timeseries(&three));
+        drop(handle);
+        for task in tasks {
+            // The stall timeout is 10s at least.
+            tokio::time::timeout(Duration::from_secs(30), task).await??;
+        }
+        server.abort();
+        assert_eq!(dropped() - before, 3);
         Ok(())
     }
 
