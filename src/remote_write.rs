@@ -1,10 +1,19 @@
 //! Prometheus remote-write 1.0 sender.
 //!
-//! One sender task per configured endpoint. Samples arrive as batches of
-//! [`TimeSeries`] over a bounded channel (backpressure: the scrape side drops
-//! and counts when an endpoint's queue is full), are accumulated until
-//! `max_samples_per_send` or `batch_send_deadline`, then encoded as a snappy
-//! compressed protobuf `WriteRequest`.
+//! One sender task per configured endpoint. Each scrape's samples arrive as
+//! one batch keyed by its target. The scrape side drops and counts a batch
+//! when the endpoint already queues `capacity * max_shards` series, like
+//! Prometheus' per-shard buffers. Batches are routed to one of `max_shards`
+//! shards by target, accumulated until `max_samples_per_send` or
+//! `batch_send_deadline`, then encoded as a snappy compressed protobuf
+//! `WriteRequest`.
+//!
+//! Ordering: a series always comes from one target, and a target's batches
+//! stay in one shard's FIFO. A shard only sends the next batch once every
+//! request of the previous one has finished, so a newer sample can never
+//! overtake an older one (receivers reject out-of-order samples with a 400
+//! that drops the whole request). Requests carrying chunks of one and the
+//! same batch may run concurrently: a scrape holds each series once.
 //!
 //! Retry semantics follow the remote-write 1.0 spec: retry forever with
 //! exponential backoff on 429/5xx and transport errors, never retry other
@@ -60,71 +69,99 @@ use crate::{
     },
 };
 
+/// One scrape's batch on its way to an endpoint, with the key that orders it.
+struct QueuedBatch {
+    /// The target's identity: batches with the same key are delivered in
+    /// order.
+    key: u64,
+    batch: Arc<SeriesBatch>,
+}
+
+/// The sending side of one endpoint's queue.
+#[derive(Debug, Clone)]
+struct EndpointQueue {
+    name: Arc<str>,
+    tx: mpsc::UnboundedSender<QueuedBatch>,
+    /// Series queued for the endpoint but not yet handed to a request. The
+    /// channel itself is unbounded; this count bounds its memory.
+    queued: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl EndpointQueue {
+    /// Reserve room for `series`. A batch larger than the whole limit is still
+    /// accepted into an empty queue, or a big target could never be sent.
+    fn try_reserve(&self, series: usize) -> bool {
+        self.queued
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                let after = queued.saturating_add(series);
+                (queued == 0 || after <= self.limit).then_some(after)
+            })
+            .is_ok()
+    }
+}
+
 /// Cheap-to-clone handle used by scrape loops to fan samples out to all
 /// configured remote-write endpoints.
 #[derive(Debug, Clone)]
 pub struct RemoteWriteHandle {
-    senders: Vec<mpsc::Sender<Arc<SeriesBatch>>>,
+    queues: Vec<EndpointQueue>,
     /// Total series dropped because an endpoint queue was full.
     dropped: Arc<AtomicU64>,
-    /// Closed automatically when the last handle clone drops so endpoints whose
-    /// `rx.recv()` branch is paused at capacity still wake immediately and
-    /// begin their bounded shutdown drain.
-    _close: Arc<tokio::sync::watch::Sender<()>>,
 }
 
 impl RemoteWriteHandle {
-    /// Fan a [`SeriesBatch`] out to every endpoint. Non-blocking: a full
-    /// endpoint queue drops the batch for that endpoint (logged and counted).
+    /// Fan one scrape's [`SeriesBatch`] out to every endpoint. `key`
+    /// identifies the target the batch came from: batches with the same key
+    /// are delivered in order. Non-blocking: an endpoint whose queue is full
+    /// drops the batch (logged and counted).
     ///
     /// Wrapping the batch in an [`Arc`] makes multi-endpoint fan-out zero-copy
     /// (atomic refcount increment instead of deep-cloning the batch per
     /// endpoint).
-    pub fn send_batch(&self, batch: SeriesBatch) {
-        if batch.is_empty() {
+    pub fn send_batch(&self, key: u64, batch: SeriesBatch) {
+        if batch.is_empty() || self.queues.is_empty() {
             return;
         }
-        let Some((last_sender, rest_senders)) = self.senders.split_last() else {
-            return;
-        };
+        let series = batch.len();
         let batch = Arc::new(batch);
-        for (i, sender) in rest_senders.iter().enumerate() {
-            self.try_send_one(i, sender, Arc::clone(&batch));
+        for queue in &self.queues {
+            if !queue.try_reserve(series) {
+                self.record_drop(queue, series, "remote-write queue full; dropping series");
+                continue;
+            }
+            let queued = QueuedBatch {
+                key,
+                batch: Arc::clone(&batch),
+            };
+            if queue.tx.send(queued).is_err() {
+                queue.queued.fetch_sub(series, Ordering::AcqRel);
+                self.record_drop(queue, series, "remote-write queue closed; dropping series");
+            }
         }
-        self.try_send_one(rest_senders.len(), last_sender, batch);
     }
 
-    fn try_send_one(
-        &self,
-        endpoint: usize,
-        sender: &mpsc::Sender<Arc<SeriesBatch>>,
-        payload: Arc<SeriesBatch>,
-    ) {
-        if let Err(
-            mpsc::error::TrySendError::Full(payload) | mpsc::error::TrySendError::Closed(payload),
-        ) = sender.try_send(payload)
-        {
-            let count = payload.len() as u64;
-            crate::telemetry::METRICS
-                .remote_write_dropped_series_total
-                .add(count);
-            let total = self.dropped.fetch_add(count, Ordering::Relaxed) + count;
-            warn!(
-                endpoint,
-                dropped = payload.len(),
-                total_dropped = total,
-                "remote-write queue full or closed; dropping series"
-            );
-        }
+    fn record_drop(&self, queue: &EndpointQueue, series: usize, message: &'static str) {
+        let count = series as u64;
+        crate::telemetry::METRICS
+            .remote_write_dropped_series_total
+            .add(count);
+        let total = self.dropped.fetch_add(count, Ordering::Relaxed) + count;
+        warn!(
+            endpoint = &*queue.name,
+            dropped = series,
+            total_dropped = total,
+            "{message}"
+        );
     }
 
     /// Fan owned [`TimeSeries`] out to every endpoint (used by self-monitoring
-    /// and public callers).
+    /// and public callers), all under one ordering key.
     pub fn send(&self, batch: Vec<TimeSeries>) {
-        if batch.is_empty() || self.senders.is_empty() {
+        if batch.is_empty() || self.queues.is_empty() {
             return;
         }
-        self.send_batch(SeriesBatch::from_timeseries_owned(batch));
+        self.send_batch(0, SeriesBatch::from_timeseries_owned(batch));
     }
 
     #[must_use]
@@ -138,7 +175,7 @@ impl RemoteWriteHandle {
 ///
 /// Building endpoints during config load / reload eliminates TOCTOU crashes
 /// when TLS CA or secret files change while the previous pipeline is draining.
-pub struct PreparedEndpoints(Vec<(Endpoint, usize)>);
+pub struct PreparedEndpoints(Vec<(Endpoint, RemoteWriteConfig)>);
 
 impl std::fmt::Debug for PreparedEndpoints {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -153,7 +190,7 @@ impl std::fmt::Debug for PreparedEndpoints {
 pub fn prepare(configs: &[RemoteWriteConfig]) -> anyhow::Result<PreparedEndpoints> {
     let mut prepared = Vec::with_capacity(configs.len());
     for config in configs {
-        prepared.push((Endpoint::new(config)?, queue_slots(config)));
+        prepared.push((Endpoint::new(config)?, config.clone()));
     }
     Ok(PreparedEndpoints(prepared))
 }
@@ -166,6 +203,20 @@ pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Start an endpoint's sender task and return its queue.
+fn spawn_endpoint(endpoint: Endpoint) -> (EndpointQueue, JoinHandle<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let queue = EndpointQueue {
+        name: Arc::from(endpoint.sender.name.as_str()),
+        tx,
+        queued: Arc::clone(&queued),
+        limit: endpoint.queue_limit,
+    };
+    let task = tokio::spawn(endpoint.run(rx, queued));
+    (queue, task)
+}
+
 /// Spawn one sender task per previously prepared remote-write endpoint.
 ///
 /// Infallible once [`prepare`] succeeded. Dropping all clones of the returned
@@ -173,19 +224,17 @@ pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
 /// the join handles for a clean shutdown.
 #[must_use]
 pub fn spawn_prepared(prepared: PreparedEndpoints) -> (RemoteWriteHandle, Vec<JoinHandle<()>>) {
-    let mut senders = Vec::with_capacity(prepared.0.len());
+    let mut queues = Vec::with_capacity(prepared.0.len());
     let mut tasks = Vec::with_capacity(prepared.0.len());
-    let (close_tx, close_rx) = tokio::sync::watch::channel(());
-    for (endpoint, slots) in prepared.0 {
-        let (tx, rx) = mpsc::channel(slots);
-        senders.push(tx);
-        tasks.push(tokio::spawn(endpoint.run(rx, close_rx.clone())));
+    for (endpoint, _config) in prepared.0 {
+        let (queue, task) = spawn_endpoint(endpoint);
+        queues.push(queue);
+        tasks.push(task);
     }
     (
         RemoteWriteHandle {
-            senders,
+            queues,
             dropped: Arc::new(AtomicU64::new(0)),
-            _close: Arc::new(close_tx),
         },
         tasks,
     )
@@ -202,11 +251,96 @@ pub fn spawn(
     Ok(spawn_prepared(prepare(configs)?))
 }
 
-/// The queue is bounded in batches, but `queue_config.capacity` is in
-/// samples; scrape batches are typically hundreds of samples, so dividing by
-/// a nominal batch size keeps memory in the same ballpark as Prometheus.
-fn queue_slots(config: &RemoteWriteConfig) -> usize {
-    (config.queue_config.capacity / 100).max(16)
+struct RunningEndpoint {
+    config: RemoteWriteConfig,
+    queue: EndpointQueue,
+    task: JoinHandle<()>,
+}
+
+/// Owns the running remote-write senders across config reloads.
+///
+/// Like Prometheus' `ApplyConfig`, an endpoint whose configuration did not
+/// change keeps its sender task and everything it has queued; only new or
+/// changed endpoints start fresh, and removed ones drain in the background.
+#[derive(Default)]
+pub struct RemoteWriteManager {
+    running: Vec<RunningEndpoint>,
+    stopping: Vec<JoinHandle<()>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for RemoteWriteManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteWriteManager")
+            .field("running", &self.running.len())
+            .field("stopping", &self.stopping.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteWriteManager {
+    /// Switch to `prepared`, reusing running senders with an identical
+    /// configuration, and return a handle to the new set.
+    ///
+    /// Every handle from a previous `apply` must be dropped before calling
+    /// this: a removed endpoint only finishes draining once no handle can
+    /// enqueue to it anymore.
+    pub fn apply(&mut self, prepared: PreparedEndpoints) -> RemoteWriteHandle {
+        let mut previous = std::mem::take(&mut self.running);
+        for (endpoint, config) in prepared.0 {
+            if let Some(pos) = previous.iter().position(|running| running.config == config) {
+                let running = previous.swap_remove(pos);
+                info!(
+                    endpoint = &*running.queue.name,
+                    "remote_write configuration unchanged; keeping its queue"
+                );
+                self.running.push(running);
+            } else {
+                let (queue, task) = spawn_endpoint(endpoint);
+                self.running.push(RunningEndpoint {
+                    config,
+                    queue,
+                    task,
+                });
+            }
+        }
+        for removed in previous {
+            info!(
+                endpoint = &*removed.queue.name,
+                "remote_write endpoint removed or changed; draining it"
+            );
+            drop(removed.queue);
+            self.stopping.push(removed.task);
+        }
+        self.stopping.retain(|task| !task.is_finished());
+        RemoteWriteHandle {
+            queues: self
+                .running
+                .iter()
+                .map(|running| running.queue.clone())
+                .collect(),
+            dropped: Arc::clone(&self.dropped),
+        }
+    }
+
+    /// Series dropped because a queue was full, across all reloads.
+    #[must_use]
+    pub fn total_dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Close every queue and wait for all senders to flush and exit. Every
+    /// handle must be dropped first.
+    pub async fn shutdown(self) {
+        let mut tasks = self.stopping;
+        for running in self.running {
+            drop(running.queue);
+            tasks.push(running.task);
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
 }
 
 struct PendingChunk {
@@ -246,6 +380,25 @@ impl PendingQueue {
         self.chunks.push_back(PendingChunk { batch, offset: 0 });
     }
 
+    /// The batch at the front of the queue.
+    fn front(&self) -> Option<&Arc<SeriesBatch>> {
+        self.chunks.front().map(|chunk| &chunk.batch)
+    }
+
+    /// Like [`Self::take_up_to`], but never past the front batch.
+    fn take_front_batch(
+        &mut self,
+        max: usize,
+        out: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
+    ) -> usize {
+        let Some(front) = self.chunks.front() else {
+            out.clear();
+            return 0;
+        };
+        let remaining = front.batch.len() - front.offset;
+        self.take_up_to(max.min(remaining), out)
+    }
+
     fn take_up_to(&mut self, max: usize, out: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>) -> usize {
         out.clear();
         let mut taken = 0usize;
@@ -271,6 +424,116 @@ impl PendingQueue {
         }
         self.total_series -= taken;
         taken
+    }
+}
+
+/// Delivery tasks in flight and the shard each one belongs to.
+#[derive(Default)]
+struct InFlight {
+    tasks: JoinSet<()>,
+    shard_of: std::collections::HashMap<tokio::task::Id, usize>,
+}
+
+#[derive(Default)]
+struct Shard {
+    pending: PendingQueue,
+    in_flight: usize,
+    /// Set while every in-flight request of this shard carries part of this
+    /// one batch: more of its chunks may go out concurrently (a scrape holds
+    /// each series once), but nothing queued after it.
+    in_flight_batch: Option<Arc<SeriesBatch>>,
+}
+
+/// An endpoint's pending batches, split into shards by ordering key.
+struct ShardedQueue {
+    shards: Vec<Shard>,
+    /// Round-robin start for [`Endpoint::dispatch_ready`].
+    cursor: usize,
+    /// Series pending across all shards.
+    total: usize,
+    /// Shared with the [`EndpointQueue`] that reserved room for them.
+    queued: Arc<AtomicUsize>,
+}
+
+impl ShardedQueue {
+    fn new(shards: usize, queued: Arc<AtomicUsize>) -> Self {
+        Self {
+            shards: (0..shards.max(1)).map(|_| Shard::default()).collect(),
+            cursor: 0,
+            total: 0,
+            queued,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.total
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    fn push(&mut self, key: u64, batch: Arc<SeriesBatch>) {
+        // The remainder is below `shards.len()`, so it always fits.
+        let index = usize::try_from(key % self.shards.len() as u64).unwrap_or(0);
+        self.total += batch.len();
+        self.shards[index].pending.push(batch);
+    }
+
+    /// Give back `series` reserved by the sender once they leave the queue.
+    fn release(&self, series: usize) {
+        if series > 0 {
+            self.queued.fetch_sub(series, Ordering::AcqRel);
+        }
+    }
+
+    /// Take the next chunk of shard `index` into `out` if it may be sent now,
+    /// returning the number of series taken.
+    fn take_ready(
+        &mut self,
+        index: usize,
+        max: usize,
+        deadline_due: bool,
+        out: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
+    ) -> Option<usize> {
+        let shard = &mut self.shards[index];
+        if shard.pending.is_empty() {
+            return None;
+        }
+        let taken = if shard.in_flight == 0 {
+            if shard.pending.len() < max && !deadline_due {
+                return None;
+            }
+            let taken = shard.pending.take_up_to(max, out);
+            // A chunk that is part of a batch with more left lets the rest of
+            // that batch follow concurrently.
+            shard.in_flight_batch = match (out.as_slice(), shard.pending.front()) {
+                ([(batch, _)], Some(front)) if Arc::ptr_eq(batch, front) => Some(Arc::clone(batch)),
+                _ => None,
+            };
+            taken
+        } else {
+            // Busy: only more of the batch already in flight may go out (its
+            // tail right away, since nothing else can join it).
+            match (&shard.in_flight_batch, shard.pending.front()) {
+                (Some(current), Some(front)) if Arc::ptr_eq(current, front) => {
+                    shard.pending.take_front_batch(max, out)
+                }
+                _ => return None,
+            }
+        };
+        shard.in_flight += 1;
+        self.total -= taken;
+        Some(taken)
+    }
+
+    /// A request of shard `index` finished (or never started).
+    fn finish(&mut self, index: usize) {
+        let shard = &mut self.shards[index];
+        shard.in_flight = shard.in_flight.saturating_sub(1);
+        if shard.in_flight == 0 {
+            shard.in_flight_batch = None;
+        }
     }
 }
 
@@ -325,7 +588,9 @@ struct Endpoint {
     sender: Arc<HttpSender>,
     send_native_histograms: bool,
     write_relabel_configs: Vec<RelabelConfig>,
-    capacity: usize,
+    /// Most series queued before new batches are dropped: `capacity` per
+    /// shard, as in Prometheus.
+    queue_limit: usize,
     max_in_flight: usize,
     max_samples_per_send: usize,
     batch_send_deadline: Duration,
@@ -418,7 +683,11 @@ impl Endpoint {
             sender,
             send_native_histograms: config.send_native_histograms,
             write_relabel_configs: config.write_relabel_configs.clone(),
-            capacity: config.queue_config.capacity,
+            queue_limit: config
+                .queue_config
+                .capacity
+                .max(1)
+                .saturating_mul(config.queue_config.max_shards.max(1)),
             max_in_flight: config.queue_config.max_shards.max(1),
             max_samples_per_send: config.queue_config.max_samples_per_send.max(1),
             batch_send_deadline: config
@@ -449,57 +718,84 @@ impl Endpoint {
         }
     }
 
+    /// Start requests for every shard that is ready, while fewer than
+    /// `max_in_flight` are running and no request is backing off.
     fn dispatch_ready(
         &self,
-        pending: &mut PendingQueue,
+        queue: &mut ShardedQueue,
         taken: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
         state: &mut SenderScratch,
-        in_flight: &mut JoinSet<()>,
+        in_flight: &mut InFlight,
         deadline_due: &mut bool,
-    ) -> bool {
-        let mut dispatched_any = false;
-        while in_flight.len() < self.max_in_flight
+    ) {
+        let shard_count = queue.shards.len();
+        let mut idle_passes = 0;
+        while in_flight.tasks.len() < self.max_in_flight
             && self.sender.retrying.load(Ordering::Relaxed) == 0
+            && idle_passes < shard_count
         {
-            // A full queue is ready too: with `capacity < max_samples_per_send`
-            // it would otherwise stop receiving (dropping scrapes upstream)
-            // until the next `batch_send_deadline` tick.
-            let ready = pending.len() >= self.max_samples_per_send.min(self.capacity.max(1))
-                || (*deadline_due && !pending.is_empty());
-            if !ready {
-                break;
-            }
-            pending.take_up_to(self.max_samples_per_send, taken);
+            let index = queue.cursor;
+            queue.cursor = (queue.cursor + 1) % shard_count;
+            let Some(taken_series) =
+                queue.take_ready(index, self.max_samples_per_send, *deadline_due, taken)
+            else {
+                idle_passes += 1;
+                continue;
+            };
+            idle_passes = 0;
+            queue.release(taken_series);
             let payload = self.encode_taken(taken, state);
             taken.clear();
-            if pending.is_empty() {
-                *deadline_due = false;
-            }
-            if let Some(payload) = payload {
-                let sender = Arc::clone(&self.sender);
-                in_flight.spawn(async move {
-                    sender.deliver(payload).await;
-                });
-                dispatched_any = true;
+            match payload {
+                Some(payload) => {
+                    let sender = Arc::clone(&self.sender);
+                    let task = in_flight.tasks.spawn(async move {
+                        sender.deliver(payload).await;
+                    });
+                    in_flight.shard_of.insert(task.id(), index);
+                }
+                // Nothing survived write relabeling: no request in flight.
+                None => queue.finish(index),
             }
         }
-        dispatched_any
+        if queue.is_empty() {
+            *deadline_due = false;
+        }
     }
 
-    async fn run(
-        self,
-        mut rx: mpsc::Receiver<Arc<SeriesBatch>>,
-        mut close_rx: tokio::sync::watch::Receiver<()>,
+    /// Bookkeeping for a finished delivery task.
+    fn delivery_finished(
+        &self,
+        joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+        queue: &mut ShardedQueue,
+        in_flight: &mut InFlight,
     ) {
+        let id = match joined {
+            Ok((id, ())) => id,
+            Err(err) => {
+                error!(
+                    endpoint = self.sender.name,
+                    %err,
+                    "remote-write delivery task panicked or was aborted"
+                );
+                err.id()
+            }
+        };
+        if let Some(shard) = in_flight.shard_of.remove(&id) {
+            queue.finish(shard);
+        }
+    }
+
+    async fn run(self, mut rx: mpsc::UnboundedReceiver<QueuedBatch>, queued: Arc<AtomicUsize>) {
         info!(
             endpoint = self.sender.name,
             max_in_flight = self.max_in_flight,
             "remote-write sender started"
         );
-        let mut pending = PendingQueue::default();
+        let mut queue = ShardedQueue::new(self.max_in_flight, queued);
         let mut state = SenderScratch::default();
         let mut taken: Vec<(Arc<SeriesBatch>, Range<usize>)> = Vec::new();
-        let mut in_flight: JoinSet<()> = JoinSet::new();
+        let mut in_flight = InFlight::default();
         let mut deadline = tokio::time::interval_at(
             tokio::time::Instant::now() + self.batch_send_deadline,
             self.batch_send_deadline,
@@ -508,77 +804,43 @@ impl Endpoint {
         let mut deadline_due = false;
 
         loop {
-            let accept_more = pending.is_empty() || pending.len() < self.capacity;
-            let arm_deadline = !pending.is_empty() && !deadline_due;
             tokio::select! {
                 biased;
-                Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    if let Err(err) = joined {
-                        error!(
-                            endpoint = self.sender.name,
-                            %err,
-                            "remote-write delivery task panicked"
-                        );
-                    }
-                    if self.dispatch_ready(
-                        &mut pending,
-                        &mut taken,
-                        &mut state,
-                        &mut in_flight,
-                        &mut deadline_due,
-                    ) {
-                        deadline.reset();
-                    }
+                Some(joined) = in_flight.tasks.join_next_with_id(), if !in_flight.tasks.is_empty() => {
+                    self.delivery_finished(joined, &mut queue, &mut in_flight);
                 }
-                received = rx.recv(), if accept_more => match received {
-                    Some(batch) => {
-                        let was_empty = pending.is_empty();
-                        if let Some(batch) = self.filter_for_endpoint(batch) {
-                            pending.push(batch);
-                            if self.dispatch_ready(
-                                &mut pending,
-                                &mut taken,
-                                &mut state,
-                                &mut in_flight,
-                                &mut deadline_due,
-                            ) || was_empty
-                            {
-                                deadline.reset();
+                received = rx.recv() => match received {
+                    Some(queued) => {
+                        let series = queued.batch.len();
+                        match self.filter_for_endpoint(queued.batch) {
+                            Some(batch) => {
+                                // Dropped native histograms leave the queue now.
+                                queue.release(series - batch.len());
+                                queue.push(queued.key, batch);
                             }
+                            None => queue.release(series),
                         }
                     }
                     None => break,
                 },
-                // When `pending` is at capacity (`!accept_more`), `rx.recv()` is
-                // disabled; watching `close_rx` wakes immediately on handle drop
-                // so shutdown enters the bounded drain without waiting for a
-                // stuck in-flight delivery to finish.
-                _ = close_rx.changed(), if !accept_more => {
-                    while let Ok(batch) = rx.try_recv() {
-                        if let Some(batch) = self.filter_for_endpoint(batch) {
-                            pending.push(batch);
-                        }
-                    }
-                    break;
-                }
-                _ = deadline.tick(), if arm_deadline => {
-                    deadline_due = true;
-                    if self.dispatch_ready(
-                        &mut pending,
-                        &mut taken,
-                        &mut state,
-                        &mut in_flight,
-                        &mut deadline_due,
-                    ) {
-                        deadline.reset();
+                _ = deadline.tick() => {
+                    if !queue.is_empty() {
+                        deadline_due = true;
                     }
                 }
             }
+            self.dispatch_ready(
+                &mut queue,
+                &mut taken,
+                &mut state,
+                &mut in_flight,
+                &mut deadline_due,
+            );
         }
 
         // Clean shutdown: flush every queued sample and wait for all in-flight
         // deliveries to finish before exiting (aborting if delivery stalls).
-        self.drain_on_shutdown(&mut pending, &mut taken, &mut state, &mut in_flight)
+        self.drain_on_shutdown(&mut queue, &mut taken, &mut state, &mut in_flight)
             .await;
         info!(endpoint = self.sender.name, "remote-write sender stopped");
     }
@@ -593,44 +855,37 @@ impl Endpoint {
     /// shutdown or config reload.
     async fn drain_on_shutdown(
         &self,
-        pending: &mut PendingQueue,
+        queue: &mut ShardedQueue,
         taken: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
         state: &mut SenderScratch,
-        in_flight: &mut JoinSet<()>,
+        in_flight: &mut InFlight,
     ) {
         const MIN_SHUTDOWN_STALL_TIMEOUT: Duration = Duration::from_secs(10);
         let stall_timeout = self.remote_timeout.max(MIN_SHUTDOWN_STALL_TIMEOUT);
 
-        while !pending.is_empty() || !in_flight.is_empty() {
-            if !pending.is_empty() {
-                let mut deadline_due = true;
-                if self.dispatch_ready(pending, taken, state, in_flight, &mut deadline_due) {
-                    continue;
-                }
-            }
-            if in_flight.is_empty() {
+        loop {
+            let mut deadline_due = true;
+            self.dispatch_ready(queue, taken, state, in_flight, &mut deadline_due);
+            if in_flight.tasks.is_empty() {
                 break;
             }
-            match tokio::time::timeout(stall_timeout, in_flight.join_next()).await {
-                Ok(Some(Ok(()))) => {}
-                Ok(Some(Err(err))) => {
-                    error!(
-                        endpoint = self.sender.name,
-                        %err,
-                        "remote-write delivery task panicked"
-                    );
-                }
+            match tokio::time::timeout(stall_timeout, in_flight.tasks.join_next_with_id()).await {
+                Ok(Some(joined)) => self.delivery_finished(joined, queue, in_flight),
                 Ok(None) => break,
                 Err(_) => {
+                    let pending = queue.len();
                     warn!(
                         endpoint = self.sender.name,
-                        pending_series = pending.len(),
-                        in_flight = in_flight.len(),
+                        pending_series = pending,
+                        in_flight = in_flight.tasks.len(),
                         stall_timeout_secs = stall_timeout.as_secs(),
                         "remote-write shutdown drain stalled; aborting remaining deliveries"
                     );
-                    in_flight.abort_all();
-                    while in_flight.join_next().await.is_some() {}
+                    crate::telemetry::METRICS
+                        .remote_write_dropped_series_total
+                        .add(pending as u64);
+                    in_flight.tasks.abort_all();
+                    while in_flight.tasks.join_next().await.is_some() {}
                     return;
                 }
             }
@@ -2090,26 +2345,246 @@ mod tests {
         assert!(q.is_empty());
     }
 
+    fn test_queue(limit: usize) -> (EndpointQueue, mpsc::UnboundedReceiver<QueuedBatch>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = EndpointQueue {
+            name: Arc::from("test"),
+            tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            limit,
+        };
+        (queue, rx)
+    }
+
     #[test]
     fn send_batch_fans_out_zero_copy_arc_to_multiple_endpoints() {
-        let (tx1, mut rx1) = mpsc::channel(4);
-        let (tx2, mut rx2) = mpsc::channel(4);
-        let (close_tx, _close_rx) = tokio::sync::watch::channel(());
+        let (q1, mut rx1) = test_queue(16);
+        let (q2, mut rx2) = test_queue(16);
         let handle = RemoteWriteHandle {
-            senders: vec![tx1, tx2],
+            queues: vec![q1, q2],
             dropped: Arc::new(AtomicU64::new(0)),
-            _close: Arc::new(close_tx),
         };
         let batch = SeriesBatch::from_timeseries(&[series("up", 1), series("down", 2)]);
-        handle.send_batch(batch);
+        handle.send_batch(7, batch);
 
         let a = rx1.try_recv().expect("endpoint 1 received batch");
         let b = rx2.try_recv().expect("endpoint 2 received batch");
         assert!(
-            Arc::ptr_eq(&a, &b),
+            Arc::ptr_eq(&a.batch, &b.batch),
             "multi-endpoint fan-out must share the same SeriesBatch allocation"
         );
-        assert_eq!(a.len(), 2);
+        assert_eq!((a.key, a.batch.len()), (7, 2));
+    }
+
+    #[test]
+    fn queue_limit_counts_series_not_batches() {
+        let (queue, mut rx) = test_queue(3);
+        let queued = Arc::clone(&queue.queued);
+        let handle = RemoteWriteHandle {
+            queues: vec![queue],
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let two = || SeriesBatch::from_timeseries(&[series("a", 1), series("b", 1)]);
+        handle.send_batch(1, two());
+        // 2 + 2 > 3: dropped, counted.
+        handle.send_batch(2, two());
+        assert_eq!(handle.total_dropped(), 2);
+        assert_eq!(queued.load(Ordering::Acquire), 2);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+
+        // A batch larger than the limit still fits an empty queue, or a big
+        // target could never be sent.
+        queued.store(0, Ordering::Release);
+        let big: Vec<TimeSeries> = (0..5).map(|i| series(&format!("s{i}"), 1)).collect();
+        handle.send_batch(3, SeriesBatch::from_timeseries(&big));
+        assert_eq!(queued.load(Ordering::Acquire), 5);
+        assert_eq!(handle.total_dropped(), 2);
+    }
+
+    #[test]
+    fn sharded_queue_never_lets_a_newer_batch_overtake() {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let mut queue = ShardedQueue::new(2, queued);
+        let batch = |n: usize, ts: i64| {
+            let series: Vec<TimeSeries> = (0..n).map(|i| series(&format!("s{i}"), ts)).collect();
+            Arc::new(SeriesBatch::from_timeseries(&series))
+        };
+        let first = batch(5, 1);
+        let second = batch(1, 2);
+        // Same key, same shard (key 4 % 2 == 0).
+        queue.push(4, Arc::clone(&first));
+        queue.push(4, Arc::clone(&second));
+        let mut out = Vec::new();
+
+        // Chunks of the first batch may run concurrently...
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), Some(2));
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), Some(2));
+        // ...including its short tail, sent without waiting for the deadline.
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), Some(1));
+        assert!(Arc::ptr_eq(&out[0].0, &first));
+        // The second batch waits until every request of the first finished.
+        assert_eq!(queue.take_ready(0, 2, true, &mut out), None);
+        queue.finish(0);
+        queue.finish(0);
+        assert_eq!(queue.take_ready(0, 2, true, &mut out), None);
+        queue.finish(0);
+        assert_eq!(queue.take_ready(0, 2, true, &mut out), Some(1));
+        assert!(Arc::ptr_eq(&out[0].0, &second));
+        assert!(queue.is_empty());
+        // The other shard was never involved.
+        assert_eq!(queue.take_ready(1, 2, true, &mut out), None);
+    }
+
+    /// A remote-write 1.0 receiver recording every sample timestamp in the
+    /// order requests are processed. The first request is held back, so a
+    /// sender that does not keep order lets later requests overtake it.
+    async fn ordering_receiver() -> anyhow::Result<(
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<i64>>>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        use tokio::io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let srv_seen = Arc::clone(&seen);
+        let srv_max = Arc::clone(&max_concurrent);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&srv_seen);
+                let max_concurrent = Arc::clone(&srv_max);
+                let active = Arc::clone(&active);
+                let first = Arc::clone(&first);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body_start = loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&raw[..end]).to_lowercase();
+                            let len: usize = headers
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + len {
+                                break end + 4;
+                            }
+                        }
+                    };
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_concurrent.fetch_max(current, Ordering::SeqCst);
+                    if first.swap(false, Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    let body = snap::raw::Decoder::new()
+                        .decompress_vec(&raw[body_start..])
+                        .expect("snappy body");
+                    let request = crate::model::tests::PbWriteRequest::decode(body.as_slice())
+                        .expect("write request");
+                    {
+                        let mut seen = seen.lock().expect("lock");
+                        for series in &request.timeseries {
+                            seen.extend(series.samples.iter().map(|s| s.timestamp));
+                        }
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        Ok((addr, seen, max_concurrent, server))
+    }
+
+    fn ordering_config(addr: std::net::SocketAddr) -> anyhow::Result<RemoteWriteConfig> {
+        Ok(serde_saphyr::from_str(&format!(
+            "
+url: http://{addr}/api/v1/write
+queue_config:
+  max_shards: 8
+  max_samples_per_send: 1
+  batch_send_deadline: 20ms
+"
+        ))?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn samples_of_one_target_arrive_in_order() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, seen, _max, server) = ordering_receiver().await?;
+        let (handle, tasks) = spawn(&[ordering_config(addr)?])?;
+        // Four scrapes of one target queue up behind a slow first request.
+        for ts in 1..=4 {
+            handle.send_batch(42, SeriesBatch::from_timeseries(&[series("up", ts)]));
+        }
+        drop(handle);
+        for task in tasks {
+            task.await?;
+        }
+        server.abort();
+        assert_eq!(*seen.lock().expect("lock"), [1, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_large_scrape_is_sent_concurrently() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, seen, max_concurrent, server) = ordering_receiver().await?;
+        let (handle, tasks) = spawn(&[ordering_config(addr)?])?;
+        let series: Vec<TimeSeries> = (0..4).map(|i| series(&format!("s{i}"), 1)).collect();
+        handle.send_batch(42, SeriesBatch::from_timeseries(&series));
+        drop(handle);
+        for task in tasks {
+            task.await?;
+        }
+        server.abort();
+        assert_eq!(seen.lock().expect("lock").len(), 4);
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) >= 2,
+            "chunks of one scrape hold distinct series and may be sent in parallel"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manager_keeps_unchanged_endpoints_across_reloads() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let config = |url: &str| -> anyhow::Result<RemoteWriteConfig> {
+            Ok(serde_saphyr::from_str(&format!("url: {url}\n"))?)
+        };
+        let a = config("http://127.0.0.1:1/a")?;
+        let b = config("http://127.0.0.1:1/b")?;
+        let mut manager = RemoteWriteManager::default();
+        let first = manager.apply(prepare(&[a.clone(), b])?);
+        let kept_queue = Arc::clone(&first.queues[0].queued);
+        drop(first);
+
+        // `a` is unchanged and keeps its queue; `b` is replaced by `c`.
+        let c = config("http://127.0.0.1:1/c")?;
+        let second = manager.apply(prepare(&[a, c])?);
+        assert!(Arc::ptr_eq(&second.queues[0].queued, &kept_queue));
+        assert_eq!(manager.stopping.len() + manager.running.len(), 3);
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(5), manager.shutdown()).await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2203,13 +2678,13 @@ queue_config:
         ))?;
 
         let (handle, tasks) = spawn(&[cfg])?;
-        // Send 6 full batches of 2 series (12 series total): first request gets
-        // 503 and retries; after recovery, subsequent batches fly concurrently.
-        for i in 0..6 {
-            handle.send_batch(SeriesBatch::from_timeseries(&[
-                series(&format!("m_{i}_0"), 100 + i),
-                series(&format!("m_{i}_1"), 100 + i),
-            ]));
+        // 6 batches of 2 series from distinct targets: the first request gets
+        // 503 and retries; after recovery, the others fly concurrently.
+        for i in 0_i64..6 {
+            let batch: Vec<_> = (0..2)
+                .map(|j| series(&format!("m_{i}_{j}"), 100 + i))
+                .collect();
+            handle.send_batch(i.unsigned_abs(), SeriesBatch::from_timeseries(&batch));
         }
         drop(handle);
         for task in tasks {

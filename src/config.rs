@@ -865,7 +865,7 @@ impl Default for FileSdConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BasicAuth {
     pub username: String,
@@ -873,7 +873,7 @@ pub struct BasicAuth {
     pub password_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Authorization {
     pub r#type: String,
@@ -945,7 +945,7 @@ pub(crate) const RESERVED_REMOTE_WRITE_HEADERS: &[&str] = &[
     "x-amz-content-sha256",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RemoteWriteConfig {
     pub url: String,
@@ -1060,7 +1060,7 @@ impl RemoteWriteConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QueueConfig {
     pub capacity: usize,
@@ -2033,14 +2033,14 @@ scrape_configs:
         assert_eq!(scrape.sample_limit, 0);
         assert!(scrape.static_configs.is_empty());
         assert!(scrape.file_sd_configs.is_empty());
-        assert!(scrape.relabel_configs.is_empty());
-        assert!(scrape.metric_relabel_configs.is_empty());
+        assert_eq!(scrape.relabel_configs, [] as [RelabelConfig; 0]);
+        assert_eq!(scrape.metric_relabel_configs, [] as [RelabelConfig; 0]);
         assert!(!scrape.tls_config.insecure_skip_verify);
 
         assert_eq!(scrape.interval(&config.global), Duration::from_mins(1));
         assert_eq!(scrape.timeout(&config.global), Duration::from_secs(10));
 
-        assert!(config.remote_write.is_empty());
+        assert_eq!(config.remote_write, [] as [RemoteWriteConfig; 0]);
     }
 
     #[test]
@@ -2559,7 +2559,7 @@ remote_write:
         );
         assert!(config.global.external_labels.is_empty());
         assert_eq!(config.scrape_configs.len(), 1);
-        assert!(config.remote_write.is_empty());
+        assert_eq!(config.remote_write, [] as [RemoteWriteConfig; 0]);
         assert_eq!(
             expand_env_vars("literal $$(HOME) stay"),
             "literal $(HOME) stay"

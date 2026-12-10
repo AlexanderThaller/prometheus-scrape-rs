@@ -1244,7 +1244,7 @@ async fn scrape_loop(
             &mut scratch.interner,
             &mut scratch.line_labels,
         );
-        remote_write.send_batch(batch);
+        remote_write.send_batch(target.identity(), batch);
     }
 }
 
@@ -1277,7 +1277,7 @@ fn emit_removed_markers(
         series = markers.len(),
         "target removed; staleness markers sent"
     );
-    remote_write.send_batch(markers);
+    remote_write.send_batch(target.identity(), markers);
 }
 
 fn log_scrape_transition(

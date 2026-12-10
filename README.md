@@ -25,6 +25,8 @@ serves Kubernetes-style probes — there is deliberately no web UI:
 - `POST /-/reload`, `POST /-/quit` — lifecycle API, enabled with
   `--web.enable-lifecycle`; a failed reload keeps the current config
   running and returns 500, like Prometheus. SIGHUP also reloads.
+  `remote_write` endpoints whose configuration is unchanged keep running
+  through a reload, with everything they have queued.
 
 For drop-in use in existing Prometheus deployments (e.g. via
 prometheus-operator), the server-only flags `--agent`,
@@ -49,12 +51,19 @@ The agent-mode subset of the Prometheus configuration format:
   `static_configs`, `file_sd_configs`, `kubernetes_sd_configs`,
   `relabel_configs`, `metric_relabel_configs`
 - `remote_write`: `url`, `name`, `remote_timeout`, `headers`, auth as above,
-  `write_relabel_configs`, `queue_config` (`capacity`,
+  `write_relabel_configs`, `queue_config` (`capacity`, `max_shards`,
   `max_samples_per_send`, `batch_send_deadline`, `min_backoff`,
   `max_backoff`), `protobuf_message` (`prometheus.WriteRequest` default,
   or `io.prometheus.write.v2.Request` for remote-write 2.0 with its
   symbol table — ~40-60% smaller payloads, supported by Mimir >= 2.17),
   `send_native_histograms` (default `false`)
+
+Each endpoint queues at most `capacity * max_shards` series, the same
+bound as Prometheus' per-shard buffers; scrapes arriving at a full queue
+are dropped and counted in `remote_write_dropped_series_total`. Targets are
+spread over `max_shards` shards, and a target's next scrape is only sent once
+every request of its previous one finished, so samples of a series always
+arrive in order; the requests of one large scrape still go out in parallel.
 
 `body_size_limit` (`100MB`, `64MiB`, `1048576B`, or `0` to disable; as in
 Prometheus, any other number needs a unit)
