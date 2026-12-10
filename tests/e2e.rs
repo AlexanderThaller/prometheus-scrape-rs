@@ -558,6 +558,7 @@ fn native_histogram_body() -> Vec<u8> {
 
     let family = dto::MetricFamily {
         name: Some("request_duration_seconds".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Histogram as i32),
         metric: vec![dto::Metric {
             label: vec![dto::LabelPair {

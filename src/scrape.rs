@@ -2127,34 +2127,17 @@ async fn scrape_once(
                         .add(scraped as u64);
                     finalize_batch(&mut parsed, target, scratch);
                     let final_len = parsed.len();
-                    if scratch.missing_metric_name {
+                    if let Some(message) = post_relabel_error(&mut parsed, target, scratch) {
                         parsed.labels.clear();
                         scratch.raw_labels = parsed.labels;
                         scratch.interner.clear();
-                        error = Some(
-                            "metric name removed by metric_relabel_configs; scrape discarded"
-                                .to_owned(),
-                        );
-                    } else if let Some(name) = scratch.invalid_legacy_name.take() {
-                        parsed.labels.clear();
-                        scratch.raw_labels = parsed.labels;
-                        scratch.interner.clear();
-                        error = Some(format!(
-                            "invalid name {name:?} under metric_name_validation_scheme legacy; \
-                             scrape discarded"
-                        ));
-                    } else if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
-                        // Prometheus keeps counting past the limit, so
+                        // Prometheus keeps counting past sample_limit, so
                         // `scrape_samples_post_metric_relabeling` still
                         // reports every sample relabeling kept.
-                        kept = final_len;
-                        parsed.labels.clear();
-                        scratch.raw_labels = parsed.labels;
-                        scratch.interner.clear();
-                        error = Some(format!(
-                            "sample_limit exceeded ({final_len} > {}); scrape discarded",
-                            target.sample_limit
-                        ));
+                        if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
+                            kept = final_len;
+                        }
+                        error = Some(message);
                     } else {
                         up = 1.0;
                         kept = final_len;
@@ -2199,6 +2182,36 @@ async fn scrape_once(
         start_ms,
         error,
     }
+}
+
+/// The checks that fail a scrape after [`finalize_batch`], in order: a
+/// metric name removed by relabeling, a name the legacy rules reject,
+/// `sample_limit`, and the native histograms that survived relabeling
+/// (validated and fit into `native_histogram_bucket_limit` in place, as
+/// Prometheus' appenders do). Returns the scrape error, if any.
+fn post_relabel_error(
+    parsed: &mut SeriesBatch,
+    target: &Target,
+    scratch: &mut ScrapeScratch,
+) -> Option<String> {
+    if scratch.missing_metric_name {
+        return Some("metric name removed by metric_relabel_configs; scrape discarded".to_owned());
+    }
+    if let Some(name) = scratch.invalid_legacy_name.take() {
+        return Some(format!(
+            "invalid name {name:?} under metric_name_validation_scheme legacy; scrape discarded"
+        ));
+    }
+    let final_len = parsed.len();
+    if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
+        return Some(format!(
+            "sample_limit exceeded ({final_len} > {}); scrape discarded",
+            target.sample_limit
+        ));
+    }
+    crate::protobuf::finish_native_histograms(parsed, target.protobuf.bucket_limit)
+        .err()
+        .map(|err| format!("invalid native histogram: {err}; scrape discarded"))
 }
 
 /// Under legacy name validation, the first metric or label name in `labels`
@@ -3121,6 +3134,7 @@ mod tests {
 
         let family = dto::MetricFamily {
             name: Some("my.metric".to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Counter as i32),
             metric: vec![dto::Metric {
                 label: vec![dto::LabelPair {
@@ -3566,6 +3580,7 @@ relabel_configs:
 
         let native = |name: &str| dto::MetricFamily {
             name: Some(name.to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Histogram as i32),
             metric: vec![dto::Metric {
                 histogram: Some(dto::Histogram {
@@ -3583,6 +3598,7 @@ relabel_configs:
         };
         let mut families = vec![dto::MetricFamily {
             name: Some("requests_total".to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Counter as i32),
             metric: vec![dto::Metric {
                 counter: Some(dto::Counter { value: Some(1.0) }),
@@ -3600,6 +3616,102 @@ relabel_configs:
             bytes: PooledBodyBuf::from_vec(bytes),
             format: BodyFormat::Protobuf,
         }
+    }
+
+    /// Like Prometheus, where `Histogram.Validate` and the bucket limit run
+    /// in the appender: a native histogram that metric relabeling drops
+    /// cannot fail the scrape, and one that survives is checked (and fit
+    /// into the bucket limit) afterwards.
+    #[test]
+    fn native_histograms_are_validated_after_metric_relabeling() {
+        use prost::Message as _;
+
+        use crate::protobuf::dto;
+
+        let native = |name: &str, schema: i32, buckets: u32| dto::MetricFamily {
+            name: Some(name.to_owned()),
+            help: None,
+            r#type: Some(dto::MetricType::Histogram as i32),
+            metric: vec![dto::Metric {
+                histogram: Some(dto::Histogram {
+                    sample_count: Some(u64::from(buckets)),
+                    schema: Some(schema),
+                    // Indices from 1: 2k-1 and 2k merge one schema down.
+                    positive_span: vec![dto::BucketSpan {
+                        offset: Some(1),
+                        length: Some(buckets),
+                    }],
+                    positive_delta: std::iter::once(1)
+                        .chain(std::iter::repeat_n(0, buckets as usize - 1))
+                        .collect(),
+                    ..dto::Histogram::default()
+                }),
+                ..dto::Metric::default()
+            }],
+        };
+        let body_of = |families: &[dto::MetricFamily]| {
+            let mut bytes = Vec::new();
+            for family in families {
+                family
+                    .encode_length_delimited(&mut bytes)
+                    .expect("Vec grows as needed");
+            }
+            ScrapeBody {
+                bytes: PooledBodyBuf::from_vec(bytes),
+                format: BodyFormat::Protobuf,
+            }
+        };
+        let check = |target: &Target, body: &ScrapeBody| {
+            let mut scratch = ScrapeScratch::default();
+            let mut parsed = parse_body(
+                target,
+                &body.bytes,
+                body.format,
+                1_000,
+                &mut scratch.interner,
+                Vec::new(),
+            )
+            .expect("only the span/bucket consistency is checked at parse time");
+            finalize_batch(&mut parsed, target, &mut scratch);
+            post_relabel_error(&mut parsed, target, &mut scratch).map_or(Ok(parsed), Err)
+        };
+        let drop_bad: Vec<RelabelConfig> = serde_saphyr::from_str(
+            "- source_labels: [__name__]\n  regex: bad_.*\n  action: drop\n",
+        )
+        .expect("rules parse");
+
+        // Schema 9 fails Prometheus' `Validate`.
+        let invalid_schema = body_of(&[native("ok_seconds", 0, 1), native("bad_seconds", 9, 1)]);
+        let err = check(&test_target(), &invalid_schema).expect_err("schema 9 fails");
+        assert!(
+            err.contains("bad_seconds") && err.contains("schema 9"),
+            "{err}"
+        );
+        let dropped = Target {
+            metric_relabel_configs: drop_bad.clone(),
+            ..test_target()
+        };
+        let batch = check(&dropped, &invalid_schema).expect("the bad histogram is dropped");
+        assert_eq!(batch.histogram_count(0..batch.len()), 1);
+
+        // The bucket limit, too, applies only to surviving histograms, and
+        // reduces their resolution in place.
+        let mut limited = test_target();
+        limited.protobuf.bucket_limit = 1;
+        let over_limit = body_of(&[native("ok_seconds", 0, 1), native("bad_seconds", -4, 3)]);
+        let err = check(&limited, &over_limit).expect_err("3 buckets at schema -4 exceed 1");
+        assert!(err.contains("native_histogram_bucket_limit"), "{err}");
+        limited.metric_relabel_configs = drop_bad;
+        assert!(check(&limited, &over_limit).is_ok());
+        let reducible = body_of(&[native("ok_seconds", 2, 2)]);
+        let batch = check(&limited, &reducible).expect("reduced to fit");
+        let histogram = batch
+            .series
+            .iter()
+            .find_map(|entry| batch.entry_histogram(entry))
+            .expect("native histogram");
+        assert_eq!(histogram.schema, 1);
+        assert_eq!(histogram.positive_deltas, [2]);
     }
 
     fn simulate_body(target: &Target, body: &ScrapeBody, start_ms: i64) -> SeriesBatch {

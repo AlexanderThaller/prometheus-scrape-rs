@@ -296,6 +296,7 @@ fn protobuf_scrape_body() -> Vec<u8> {
     let mut buf = Vec::new();
     let counters = dto::MetricFamily {
         name: Some("http_requests_total".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Counter as i32),
         metric: (0..250)
             .map(|i| dto::Metric {
@@ -326,6 +327,7 @@ fn protobuf_scrape_body() -> Vec<u8> {
 
     let native = dto::MetricFamily {
         name: Some("request_duration_seconds".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Histogram as i32),
         metric: (0..100)
             .map(|i| dto::Metric {
@@ -361,6 +363,7 @@ fn protobuf_scrape_body() -> Vec<u8> {
 
     let classic = dto::MetricFamily {
         name: Some("db_query_duration_seconds".to_owned()),
+        help: None,
         r#type: Some(dto::MetricType::Histogram as i32),
         metric: (0..50)
             .map(|i| dto::Metric {

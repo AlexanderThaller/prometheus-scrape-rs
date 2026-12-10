@@ -484,6 +484,7 @@ fn arb_dto_family() -> impl Strategy<Value = dto::MetricFamily> {
                 .collect();
             dto::MetricFamily {
                 name: Some(name.to_owned()),
+                help: None,
                 r#type: Some(kind as i32),
                 metric: metrics,
             }
@@ -1172,6 +1173,7 @@ proptest! {
 
         let fam = dto::MetricFamily {
             name: Some("prop_native_hist".to_owned()),
+            help: None,
             r#type: Some(dto::MetricType::Histogram as i32),
             metric: vec![dto::Metric {
                 histogram: Some(h),

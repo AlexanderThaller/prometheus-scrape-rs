@@ -122,10 +122,15 @@ drops native histograms; set both to ship them. Also as in Prometheus:
   (classic-only) are always ingested as classic series.
 - With native histograms off, protobuf bodies are still parsed and every
   histogram is converted to its classic series.
-- Schemas finer than 8 are reduced to 8. `native_histogram_bucket_limit`
-  (default `0`, unlimited) reduces resolution further until a histogram
-  fits, and fails the scrape if it cannot. `native_histogram_min_bucket_factor`
-  is not supported.
+- Native histograms are validated like Prometheus' `Histogram.Validate`
+  after `metric_relabel_configs`, so a histogram that relabeling drops never
+  fails the scrape; an invalid one that is kept does. That includes the
+  schema: only exponential schemas -4 to 8 are accepted. Finer schemas (9
+  to 52, which Prometheus reserves) are only reduced by Prometheus when
+  `native_histogram_min_bucket_factor` is set, which is not supported here,
+  so like Prometheus with the default configuration they fail the scrape.
+  `native_histogram_bucket_limit` (default `0`, unlimited) reduces
+  resolution until a histogram fits, and fails the scrape if it cannot.
 - Staleness markers for vanished native histograms are float stale-NaN
   samples, as in Prometheus.
 
