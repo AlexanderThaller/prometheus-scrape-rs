@@ -1,0 +1,10 @@
+
+remote_write:
+  - name: mimir
+    url: http://mimir.integration.svc:9009/api/v1/push
+    protobuf_message: io.prometheus.write.v2.Request
+    send_native_histograms: true
+    headers:
+      X-Scope-OrgID: rs-rw2
+    queue_config:
+      batch_send_deadline: 5s

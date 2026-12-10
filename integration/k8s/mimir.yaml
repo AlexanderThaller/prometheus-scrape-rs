@@ -1,0 +1,101 @@
+# Mimir in monolithic mode with filesystem storage. Multi-tenant: every
+# agent writes with its own X-Scope-OrgID. Limits are raised so that no
+# agent is throttled — a rejected sample would show up as a diff.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimir
+  namespace: integration
+data:
+  mimir.yaml: |
+    target: all
+    multitenancy_enabled: true
+    server:
+      http_listen_port: 9009
+      grpc_listen_port: 9095
+      log_level: warn
+    common:
+      storage:
+        backend: filesystem
+        filesystem:
+          dir: /data/common
+    blocks_storage:
+      backend: filesystem
+      filesystem:
+        dir: /data/blocks
+      bucket_store:
+        sync_dir: /data/tsdb-sync
+      tsdb:
+        dir: /data/tsdb
+    compactor:
+      data_dir: /data/compactor
+      sharding_ring:
+        kvstore: {store: memberlist}
+    distributor:
+      ring:
+        instance_addr: 127.0.0.1
+        kvstore: {store: memberlist}
+    ingester:
+      ring:
+        instance_addr: 127.0.0.1
+        kvstore: {store: memberlist}
+        replication_factor: 1
+    store_gateway:
+      sharding_ring:
+        replication_factor: 1
+    ruler_storage:
+      backend: filesystem
+      filesystem:
+        dir: /data/rules
+    limits:
+      ingestion_rate: 10000000
+      ingestion_burst_size: 100000000
+      max_global_series_per_user: 0
+      max_global_series_per_metric: 0
+      max_label_names_per_series: 100
+      native_histograms_ingestion_enabled: true
+      max_fetched_series_per_query: 0
+      max_fetched_chunks_per_query: 0
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimir
+  namespace: integration
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: mimir}
+  template:
+    metadata:
+      labels: {app: mimir}
+    spec:
+      containers:
+        - name: mimir
+          image: docker.io/grafana/mimir:3.2.7
+          args: [-config.file=/etc/mimir/mimir.yaml]
+          ports:
+            - {name: http, containerPort: 9009}
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/mimir}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: config
+          configMap: {name: mimir}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir
+  namespace: integration
+spec:
+  type: NodePort
+  selector: {app: mimir}
+  ports:
+    - {name: http, port: 9009, targetPort: http, nodePort: 30009}

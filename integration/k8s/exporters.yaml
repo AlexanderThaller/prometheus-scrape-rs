@@ -1,0 +1,146 @@
+# Targets for the agents to scrape.
+---
+# fixtures: nginx serving pgo-corpus/*.prom (mounted into the k3s node by
+# run.sh) with the Prometheus text content type.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fixtures-nginx
+  namespace: integration
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      root /fixtures;
+      types { }
+      default_type "text/plain; version=0.0.4; charset=utf-8";
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fixtures
+  namespace: integration
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: fixtures}
+  template:
+    metadata:
+      labels: {app: fixtures}
+    spec:
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx:1.29-alpine
+          ports:
+            - {name: http, containerPort: 8080}
+          volumeMounts:
+            - {name: conf, mountPath: /etc/nginx/conf.d}
+            - {name: fixtures, mountPath: /fixtures, readOnly: true}
+      volumes:
+        - name: conf
+          configMap: {name: fixtures-nginx}
+        - name: fixtures
+          hostPath: {path: /fixtures, type: Directory}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fixtures
+  namespace: integration
+spec:
+  selector: {app: fixtures}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: integration
+spec:
+  selector:
+    matchLabels: {app: node-exporter}
+  template:
+    metadata:
+      labels: {app: node-exporter}
+    spec:
+      containers:
+        - name: node-exporter
+          image: quay.io/prometheus/node-exporter:v1.13.1
+          args:
+            - --path.procfs=/host/proc
+            - --path.sysfs=/host/sys
+            - --web.listen-address=:9100
+          ports:
+            - {name: metrics, containerPort: 9100}
+          volumeMounts:
+            - {name: proc, mountPath: /host/proc, readOnly: true}
+            - {name: sys, mountPath: /host/sys, readOnly: true}
+      volumes:
+        - name: proc
+          hostPath: {path: /proc}
+        - name: sys
+          hostPath: {path: /sys}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kube-state-metrics
+  namespace: integration
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: integration-kube-state-metrics
+rules:
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: integration-kube-state-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: integration-kube-state-metrics
+subjects:
+  - kind: ServiceAccount
+    name: kube-state-metrics
+    namespace: integration
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kube-state-metrics
+  namespace: integration
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: kube-state-metrics}
+  template:
+    metadata:
+      labels: {app: kube-state-metrics}
+    spec:
+      serviceAccountName: kube-state-metrics
+      containers:
+        - name: kube-state-metrics
+          image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.21.0
+          args: [--port=8080, --telemetry-port=8081]
+          ports:
+            - {name: http-metrics, containerPort: 8080}
+            - {name: telemetry, containerPort: 8081}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-state-metrics
+  namespace: integration
+  labels: {app: kube-state-metrics}
+spec:
+  selector: {app: kube-state-metrics}
+  ports:
+    - {name: http-metrics, port: 8080, targetPort: http-metrics}
+    - {name: telemetry, port: 8081, targetPort: telemetry}

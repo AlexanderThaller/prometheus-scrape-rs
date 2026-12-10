@@ -1,0 +1,97 @@
+# ClickHouse with its built-in Prometheus protocol handlers: remote writes
+# land in a TimeSeries table per agent, /metrics is scraped like an exporter.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clickhouse
+  namespace: integration
+data:
+  prometheus.xml: |
+    <clickhouse>
+      <logger><level>warning</level></logger>
+      <prometheus>
+        <port>9363</port>
+        <handlers>
+          <metrics>
+            <url>/metrics</url>
+            <handler>
+              <type>expose_metrics</type>
+              <metrics>true</metrics>
+              <asynchronous_metrics>true</asynchronous_metrics>
+              <events>true</events>
+              <errors>true</errors>
+            </handler>
+          </metrics>
+          <rs_rw1>
+            <url>/write/rs_rw1</url>
+            <handler>
+              <type>remote_write</type>
+              <database>metrics</database>
+              <table>rs_rw1</table>
+            </handler>
+          </rs_rw1>
+          <prom_rw1>
+            <url>/write/prom_rw1</url>
+            <handler>
+              <type>remote_write</type>
+              <database>metrics</database>
+              <table>prom_rw1</table>
+            </handler>
+          </prom_rw1>
+        </handlers>
+      </prometheus>
+    </clickhouse>
+  init.sql: |
+    CREATE DATABASE IF NOT EXISTS metrics;
+    CREATE TABLE IF NOT EXISTS metrics.rs_rw1 ENGINE = TimeSeries
+      SETTINGS allow_experimental_time_series_table = 1;
+    CREATE TABLE IF NOT EXISTS metrics.prom_rw1 ENGINE = TimeSeries
+      SETTINGS allow_experimental_time_series_table = 1;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clickhouse
+  namespace: integration
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: clickhouse}
+  template:
+    metadata:
+      labels: {app: clickhouse}
+    spec:
+      containers:
+        - name: clickhouse
+          image: docker.io/clickhouse/clickhouse-server:26.11.15
+          env:
+            - {name: CLICKHOUSE_USER, value: default}
+            - {name: CLICKHOUSE_PASSWORD, value: integration}
+          ports:
+            - {name: http, containerPort: 8123}
+            - {name: prometheus, containerPort: 9363}
+          readinessProbe:
+            httpGet: {path: /ping, port: http}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/clickhouse-server/config.d/prometheus.xml, subPath: prometheus.xml}
+            - {name: config, mountPath: /docker-entrypoint-initdb.d/init.sql, subPath: init.sql}
+            - {name: data, mountPath: /var/lib/clickhouse}
+      volumes:
+        - name: config
+          configMap: {name: clickhouse}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clickhouse
+  namespace: integration
+spec:
+  type: NodePort
+  selector: {app: clickhouse}
+  ports:
+    - {name: http, port: 8123, targetPort: http, nodePort: 30123}
+    - {name: prometheus, port: 9363, targetPort: prometheus}

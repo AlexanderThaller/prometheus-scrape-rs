@@ -1,0 +1,131 @@
+# Shared by all four agents (run.sh appends each agent's remote_write).
+# Each job exercises a different part of the agent; the comment says which.
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+
+scrape_configs:
+  # The committed pgo-corpus bodies, served unchanged by nginx. Static
+  # values, so the tests compare sample values exactly, not just series.
+  # Exercises static_configs, __metrics_path__ from target labels and the
+  # Prometheus text parser (le/quantile normalization, exported_ labels).
+  - job_name: fixtures
+    scrape_protocols: [PrometheusText0.0.4]
+    static_configs:
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /cert-manager.prom, fixture: cert-manager}
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /cilium-agent.prom, fixture: cilium-agent}
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /esphome.prom, fixture: esphome}
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /grafana.prom, fixture: grafana}
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /mimir.prom, fixture: mimir}
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /node-exporter.prom, fixture: node-exporter}
+      - targets: [fixtures.integration.svc:8080]
+        labels: {__metrics_path__: /tasmota.prom, fixture: tasmota}
+    relabel_configs:
+      # One target address for all seven: make instance unique per body.
+      - source_labels: [__address__, fixture]
+        separator: /
+        target_label: instance
+
+  # node-exporter negotiates OpenMetrics with the default scrape_protocols.
+  # Pod discovery plus the usual keep/labelmap relabeling.
+  - job_name: node-exporter
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [integration]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        regex: node-exporter
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: node_schedstat_.*
+        action: drop
+
+  # EndpointSlice discovery, service/endpoint meta labels.
+  - job_name: kube-state-metrics
+    honor_labels: true
+    kubernetes_sd_configs:
+      - role: endpointslice
+        namespaces: {names: [integration]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpointslice_port_name]
+        regex: kube-state-metrics;http-metrics
+        action: keep
+      - action: labelmap
+        regex: __meta_kubernetes_service_label_(.+)
+
+  # HTTPS with the service-account CA and bearer token, EndpointSlice role
+  # over the default namespace: the classic Prometheus apiserver job.
+  - job_name: apiserver
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: endpointslice
+        namespaces: {names: [default]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpointslice_port_name]
+        regex: kubernetes;https
+        action: keep
+    metric_relabel_configs:
+      # The apiserver exposes ~10k series, mostly per-resource/verb latency
+      # buckets; keep a manageable slice that still covers histograms.
+      - source_labels: [__name__]
+        regex: (apiserver_request_total|apiserver_request_duration_seconds_.*|apiserver_storage_.*|go_.*|process_.*|rest_client_.*)
+        action: keep
+
+  # CoreDNS from k3s itself, discovered as pods in kube-system.
+  - job_name: coredns
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [kube-system]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_k8s_app, __meta_kubernetes_pod_container_port_number]
+        regex: kube-dns;9153
+        action: keep
+
+  # Mimir's own metrics over the protobuf format, with native histograms
+  # kept as native histograms (plus their classic series).
+  - job_name: mimir
+    scrape_native_histograms: true
+    always_scrape_classic_histograms: true
+    scrape_protocols: [PrometheusProto, PrometheusText1.0.0]
+    static_configs:
+      - targets: [mimir.integration.svc:9009]
+
+  # Native histograms without the classic series, from the Prometheus agents'
+  # own /metrics (prometheus_http_request_duration_seconds and friends).
+  # The rs agents are scraped too: their /metrics is plain text.
+  - job_name: agents
+    scrape_native_histograms: true
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: {names: [integration]}
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_part_of]
+        regex: agents
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        target_label: agent
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: go_gc_.*
+        action: drop
+
+  # ClickHouse's built-in /metrics endpoint, on the same port that receives
+  # remote writes. Plain text, gauges that move every scrape.
+  - job_name: clickhouse
+    static_configs:
+      - targets: [clickhouse.integration.svc:9363]
