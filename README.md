@@ -222,8 +222,11 @@ ships for Prometheus itself.
   compressed `WriteRequest` with no intermediate metric model.
 - **Parser** (`src/parser.rs`): single-pass, byte-level, regex-free parser
   for the text exposition formats 0.0.4 and 1.0.0 (quoted UTF-8 names)
-  and OpenMetrics 1.0 (timestamps in seconds, `# EOF` required); exemplars
-  are skipped in all of them, and `le`/`quantile` values normalized.
+  and OpenMetrics 1.0 (timestamps in seconds, `# EOF` required); OpenMetrics
+  exemplars are skipped, and `le`/`quantile` values normalized. It accepts
+  and rejects what Prometheus' text parser does: in the Prometheus format the
+  comma between labels is optional, a timestamp is integer milliseconds with
+  nothing after it, and a malformed `# HELP`/`# TYPE` line fails the scrape.
 - **Protobuf parser** (`src/protobuf.rs`): decodes delimited
   `MetricFamily` messages with `prost` and converts them like Prometheus'
   protobuf parser (summaries and classic histograms expanded, native
