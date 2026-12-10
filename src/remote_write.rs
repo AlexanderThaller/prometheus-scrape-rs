@@ -341,9 +341,13 @@ const HEADER_HISTOGRAMS_WRITTEN: reqwest::header::HeaderName =
 
 impl Endpoint {
     fn new(config: &RemoteWriteConfig) -> anyhow::Result<Self> {
-        let name = config.name.clone().unwrap_or_else(|| config.url.clone());
-        let url = reqwest::Url::parse(&config.url)
-            .with_context(|| format!("remote_write {name}: invalid url {:?}", config.url))?;
+        let parsed_url = reqwest::Url::parse(&config.url);
+        // The URL may embed `user:password@`; never put that in logs.
+        let name = config.name.clone().unwrap_or_else(|| match &parsed_url {
+            Ok(url) => crate::config::redact_url(url),
+            Err(_) => "<invalid url>".to_owned(),
+        });
+        let url = parsed_url.with_context(|| format!("remote_write {name}: invalid url"))?;
         let credentials = Credentials::resolve(
             config.basic_auth.as_ref(),
             config.authorization.as_ref(),
@@ -457,7 +461,10 @@ impl Endpoint {
         while in_flight.len() < self.max_in_flight
             && self.sender.retrying.load(Ordering::Relaxed) == 0
         {
-            let ready = pending.len() >= self.max_samples_per_send
+            // A full queue is ready too: with `capacity < max_samples_per_send`
+            // it would otherwise stop receiving (dropping scrapes upstream)
+            // until the next `batch_send_deadline` tick.
+            let ready = pending.len() >= self.max_samples_per_send.min(self.capacity.max(1))
                 || (*deadline_due && !pending.is_empty());
             if !ready {
                 break;
@@ -868,7 +875,7 @@ impl HttpSender {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| parse_retry_after(s, std::time::SystemTime::now()));
-        let detail = response.text().await.unwrap_or_default();
+        let detail = read_error_body(response).await;
         let message = format!("HTTP {status}: {}", detail.trim());
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             Err(SendError::Recoverable {
@@ -879,6 +886,25 @@ impl HttpSender {
             Err(SendError::Unrecoverable(message))
         }
     }
+}
+
+/// Read at most [`MAX_ERROR_BODY_LEN`] bytes of an error response body, like
+/// Prometheus' `maxErrMsgLen`: a proxy's multi-MB HTML error page must not be
+/// buffered by every in-flight task and logged on every retry.
+const MAX_ERROR_BODY_LEN: usize = 1024;
+
+async fn read_error_body(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_LEN {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(MAX_ERROR_BODY_LEN - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// Parse an RFC 9110 §10.2.3 `Retry-After` header: either delta-seconds

@@ -44,7 +44,44 @@ pub fn parse_yaml(raw: &str) -> anyhow::Result<Config> {
 pub fn load(path: &Path) -> anyhow::Result<Config> {
     let raw = std::fs::read_to_string(path)
         .map_err(|err| anyhow::anyhow!("reading config file {}: {err}", path.display()))?;
-    parse_yaml(&raw).map_err(|err| anyhow::anyhow!("loading config file {}: {err}", path.display()))
+    let mut config = parse_yaml(&raw)
+        .map_err(|err| anyhow::anyhow!("loading config file {}: {err}", path.display()))?;
+    if let Some(dir) = path.parent() {
+        config.resolve_paths(dir);
+    }
+    Ok(config)
+}
+
+/// Join a relative config path onto the config file's directory, like
+/// Prometheus' `config.JoinDir`: empty and absolute paths are unchanged.
+fn join_dir(dir: &Path, path: &mut PathBuf) {
+    if !path.as_os_str().is_empty() && path.is_relative() {
+        *path = dir.join(&*path);
+    }
+}
+
+fn resolve_auth_paths(
+    dir: &Path,
+    basic_auth: Option<&mut BasicAuth>,
+    authorization: Option<&mut Authorization>,
+    tls_config: &mut TlsConfig,
+) {
+    if let Some(file) = basic_auth.and_then(|auth| auth.password_file.as_mut()) {
+        join_dir(dir, file);
+    }
+    if let Some(file) = authorization.and_then(|auth| auth.credentials_file.as_mut()) {
+        join_dir(dir, file);
+    }
+    for file in [
+        &mut tls_config.ca_file,
+        &mut tls_config.cert_file,
+        &mut tls_config.key_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        join_dir(dir, file);
+    }
 }
 
 /// Expand `$(VAR)` references from the process environment.
@@ -79,6 +116,63 @@ fn expand_env_vars(raw: &str) -> String {
         .into_owned()
 }
 
+/// Expand `$VAR` / `${VAR}` in an external label value like Prometheus 3,
+/// which always runs Go's `os.Expand` over them: `$$` is a literal `$`, an
+/// unset or empty variable expands to `""`, malformed `${...` is dropped and
+/// a `$` not followed by a name is kept.
+fn expand_external_label_value(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    if !value.contains('$') {
+        return value.to_owned();
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut literal_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'$' || i + 1 >= bytes.len() {
+            i += 1;
+            continue;
+        }
+        out.push_str(&value[literal_start..i]);
+        let rest = &value[i + 1..];
+        // Mirrors Go's `os.getShellName`: (name, bytes consumed after `$`).
+        let (name, consumed): (&str, usize) = match rest.as_bytes()[0] {
+            b'{' => match rest[1..].find('}') {
+                Some(0) => ("", 2),
+                Some(end) => (&rest[1..=end], end + 2),
+                None => ("", 1),
+            },
+            b'*' | b'#' | b'$' | b'@' | b'!' | b'?' | b'-' | b'0'..=b'9' => (&rest[..1], 1),
+            _ => {
+                let len = rest
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                (&rest[..len], len)
+            }
+        };
+        if name.is_empty() && consumed == 0 {
+            // Not a variable reference: keep the `$`.
+            out.push('$');
+        } else if name == "$" {
+            out.push('$');
+        } else if !name.is_empty() {
+            if let Some(v) = lookup(name).filter(|v| !v.is_empty()) {
+                out.push_str(&v);
+            } else {
+                tracing::warn!(
+                    variable = name,
+                    "external label references an empty or unset environment variable"
+                );
+            }
+        }
+        i += 1 + consumed;
+        literal_start = i;
+    }
+    out.push_str(&value[literal_start..]);
+    out
+}
+
 /// Deserialize a YAML null (a key without a value) as `T::default()`.
 pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -108,6 +202,44 @@ pub struct Config {
 }
 
 impl Config {
+    /// Resolve relative file paths (secret, TLS and `file_sd` files) against
+    /// `dir`, the config file's directory, like Prometheus' `SetDirectory`;
+    /// otherwise they would depend on the process working directory.
+    pub fn resolve_paths(&mut self, dir: &Path) {
+        for job in &mut self.scrape_configs {
+            resolve_auth_paths(
+                dir,
+                job.basic_auth.as_mut(),
+                job.authorization.as_mut(),
+                &mut job.tls_config,
+            );
+            if let Some(file) = job.bearer_token_file.as_mut() {
+                join_dir(dir, file);
+            }
+            for sd in &mut job.file_sd_configs {
+                for pattern in &mut sd.files {
+                    if !pattern.is_empty() && Path::new(pattern.as_str()).is_relative() {
+                        // The directory is literal: a `[` or `*` in it must
+                        // not turn into glob syntax.
+                        let escaped = glob::Pattern::escape(&dir.to_string_lossy());
+                        *pattern = Path::new(&escaped)
+                            .join(pattern.as_str())
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                }
+            }
+        }
+        for rw in &mut self.remote_write {
+            resolve_auth_paths(
+                dir,
+                rw.basic_auth.as_mut(),
+                rw.authorization.as_mut(),
+                &mut rw.tls_config,
+            );
+        }
+    }
+
     /// Hand every relabel rule the name validation scheme that governs it:
     /// the job's for `relabel_configs` and `metric_relabel_configs`, the
     /// global one for `write_relabel_configs`, as in Prometheus.
@@ -235,18 +367,36 @@ impl From<RawGlobalConfig> for GlobalConfig {
     fn from(raw: RawGlobalConfig) -> Self {
         let _ = (raw.evaluation_interval, raw.query_log_file);
         let default_timeout = Duration::from_secs(10);
-        let scrape_timeout = raw.scrape_timeout.unwrap_or_else(|| {
-            let interval = raw.scrape_interval.as_duration();
-            if interval.is_zero() || interval >= default_timeout {
-                PromDuration::from_secs(10)
-            } else {
-                raw.scrape_interval
-            }
-        });
+        // As in Prometheus, an explicit zero means "use the default".
+        let scrape_interval = if raw.scrape_interval.as_duration().is_zero() {
+            PromDuration::from_secs(60)
+        } else {
+            raw.scrape_interval
+        };
+        let scrape_timeout = raw
+            .scrape_timeout
+            .filter(|timeout| !timeout.as_duration().is_zero())
+            .unwrap_or_else(|| {
+                if scrape_interval.as_duration() >= default_timeout {
+                    PromDuration::from_secs(10)
+                } else {
+                    scrape_interval
+                }
+            });
         Self {
-            scrape_interval: raw.scrape_interval,
+            scrape_interval,
             scrape_timeout,
-            external_labels: raw.external_labels,
+            // Prometheus expands env vars in external label values; a label
+            // whose value ends up empty is the same as no label at all (its
+            // remote-write label builder deletes it).
+            external_labels: raw
+                .external_labels
+                .into_iter()
+                .filter_map(|(name, value)| {
+                    let value = expand_external_label_value(&value, |var| std::env::var(var).ok());
+                    (!value.is_empty()).then_some((name, value))
+                })
+                .collect(),
             scrape_protocols: raw.scrape_protocols,
             scrape_native_histograms: raw.scrape_native_histograms,
             always_scrape_classic_histograms: raw.always_scrape_classic_histograms,
@@ -349,14 +499,9 @@ impl GlobalConfig {
             );
         }
         let scheme = self.name_validation();
-        for (name, value) in &self.external_labels {
+        for name in self.external_labels.keys() {
             if !scheme.is_valid_label_name(name) || name == crate::model::METRIC_NAME_LABEL {
                 anyhow::bail!("global.external_labels: invalid label name {name:?}");
-            }
-            if value.is_empty() {
-                anyhow::bail!(
-                    "global.external_labels: label {name:?} must not have an empty value"
-                );
             }
         }
         if let Some(protocols) = &self.scrape_protocols {
@@ -481,7 +626,9 @@ impl ScrapeConfig {
     /// unset.
     #[must_use]
     pub fn interval(&self, global: &GlobalConfig) -> Duration {
+        // As in Prometheus, an explicit zero inherits the global value.
         self.scrape_interval
+            .filter(|interval| !interval.as_duration().is_zero())
             .unwrap_or(global.scrape_interval)
             .as_duration()
     }
@@ -491,7 +638,10 @@ impl ScrapeConfig {
     #[must_use]
     pub fn timeout(&self, global: &GlobalConfig) -> Duration {
         let interval = self.interval(global);
-        match self.scrape_timeout {
+        match self
+            .scrape_timeout
+            .filter(|timeout| !timeout.as_duration().is_zero())
+        {
             Some(timeout) => timeout.as_duration(),
             None => global.scrape_timeout.as_duration().min(interval),
         }
@@ -548,16 +698,12 @@ impl ScrapeConfig {
         if self.job_name.is_empty() {
             anyhow::bail!("job_name must not be empty");
         }
-        if let Some(interval) = self.scrape_interval {
-            validate_positive_duration("scrape_interval", interval.as_duration())
-                .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        }
-        if let Some(timeout) = self.scrape_timeout {
-            validate_positive_duration("scrape_timeout", timeout.as_duration())
-                .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        }
         let effective_timeout = self.timeout(global);
         let effective_interval = self.interval(global);
+        validate_positive_duration("scrape_interval", effective_interval)
+            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        validate_positive_duration("scrape_timeout", effective_timeout)
+            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
         if effective_timeout > effective_interval {
             anyhow::bail!(
                 "scrape config {:?}: scrape_timeout ({effective_timeout:?}) must not exceed \
@@ -754,6 +900,28 @@ pub struct TlsConfig {
     pub key_file: Option<PathBuf>,
 }
 
+/// `url` with any userinfo password replaced by `xxxxx`, like Go's
+/// `url.Redacted()`, for logs and error messages.
+#[must_use]
+pub fn redact_url(url: &reqwest::Url) -> String {
+    if url.password().is_none() {
+        return url.to_string();
+    }
+    let mut redacted = url.clone();
+    let _ = redacted.set_password(Some("xxxxx"));
+    redacted.to_string()
+}
+
+/// [`redact_url`] for a URL that may not parse (then it is not echoed back).
+#[must_use]
+pub fn redact_url_str(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) => redact_url(&parsed),
+        Err(_) if url.contains('@') => "<invalid url>".to_owned(),
+        Err(_) => url.to_owned(),
+    }
+}
+
 /// Headers a `remote_write.headers` entry must not set (lowercase): the
 /// protocol and transport own them. Same list as Prometheus'
 /// `reservedHeaders`; `authorization` is rejected separately because it has
@@ -833,72 +1001,61 @@ impl Default for RemoteWriteConfig {
 
 impl RemoteWriteConfig {
     fn validate(&self) -> anyhow::Result<()> {
+        // Error messages must not leak a `user:password@` from the URL.
+        let url = redact_url_str(&self.url);
         let mut seen_headers = std::collections::HashSet::with_capacity(self.headers.len());
         for name in self.headers.keys() {
             let lower = name.to_lowercase();
             if lower == "authorization" {
                 anyhow::bail!(
-                    "remote_write {:?}: the authorization header must be set via the basic_auth, \
-                     authorization or bearer_token parameter",
-                    self.url
+                    "remote_write {url:?}: the authorization header must be set via the \
+                     basic_auth, authorization or bearer_token parameter"
                 );
             }
             if RESERVED_REMOTE_WRITE_HEADERS.contains(&lower.as_str()) {
                 anyhow::bail!(
-                    "remote_write {:?}: {name} is a reserved header and must not be changed",
-                    self.url
+                    "remote_write {url:?}: {name} is a reserved header and must not be changed"
                 );
             }
             if !seen_headers.insert(lower) {
                 anyhow::bail!(
-                    "remote_write {:?}: duplicate header {name:?} (header names are \
-                     case-insensitive)",
-                    self.url
+                    "remote_write {url:?}: duplicate header {name:?} (header names are \
+                     case-insensitive)"
                 );
             }
         }
-        validate_url(&self.url)
-            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+        validate_url(&self.url).map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         validate_positive_duration("remote_timeout", self.remote_timeout.as_duration())
-            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         for (name, value) in &self.headers {
             reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
-                anyhow::anyhow!(
-                    "remote_write {:?}: invalid header name {name:?}: {err}",
-                    self.url
-                )
+                anyhow::anyhow!("remote_write {url:?}: invalid header name {name:?}: {err}")
             })?;
             reqwest::header::HeaderValue::from_str(value).map_err(|err| {
-                anyhow::anyhow!(
-                    "remote_write {:?}: invalid value for header {name:?}: {err}",
-                    self.url
-                )
+                anyhow::anyhow!("remote_write {url:?}: invalid value for header {name:?}: {err}")
             })?;
         }
         validate_basic_auth(self.basic_auth.as_ref())
-            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         validate_authorization(self.authorization.as_ref())
-            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         validate_exclusive_auth(
             self.basic_auth.as_ref(),
             self.authorization.as_ref(),
             self.bearer_token.as_ref(),
             None,
         )
-        .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+        .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         validate_tls_config(&self.tls_config)
-            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         for (i, rule) in self.write_relabel_configs.iter().enumerate() {
             rule.validate().map_err(|err| {
-                anyhow::anyhow!(
-                    "remote_write {:?}: write_relabel_configs[{i}]: {err}",
-                    self.url
-                )
+                anyhow::anyhow!("remote_write {url:?}: write_relabel_configs[{i}]: {err}")
             })?;
         }
         self.queue_config
             .validate()
-            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", self.url))?;
+            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         Ok(())
     }
 }
@@ -1273,6 +1430,11 @@ impl PromDuration {
         Self(Duration::from_secs(secs))
     }
 
+    #[must_use]
+    pub const fn from_duration(duration: Duration) -> Self {
+        Self(duration)
+    }
+
     /// Parse a Prometheus duration string.
     pub fn parse(input: &str) -> Result<Self, PromDurationError> {
         // Units in strictly descending order, with their length in
@@ -1346,6 +1508,38 @@ impl PromDuration {
             .try_into()
             .map_err(|_err| PromDurationError::NumberOverflow(input.to_owned()))?;
         Ok(Self(Duration::from_millis(total_ms)))
+    }
+}
+
+/// Formats like Prometheus' `model.Duration.String()` (`1m30s`, `500ms`,
+/// `0s`, years and weeks only when exact), which is what Prometheus puts
+/// into the `__scrape_interval__` / `__scrape_timeout__` target labels.
+impl std::fmt::Display for PromDuration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const UNITS: &[(&str, u128, bool)] = &[
+            ("y", 365 * 24 * 60 * 60 * 1000, true),
+            ("w", 7 * 24 * 60 * 60 * 1000, true),
+            ("d", 24 * 60 * 60 * 1000, false),
+            ("h", 60 * 60 * 1000, false),
+            ("m", 60 * 1000, false),
+            ("s", 1000, false),
+            ("ms", 1, false),
+        ];
+        let mut ms = self.0.as_millis();
+        if ms == 0 {
+            return f.write_str("0s");
+        }
+        for &(unit, mult, exact) in UNITS {
+            if exact && !ms.is_multiple_of(mult) {
+                continue;
+            }
+            let value = ms / mult;
+            if value > 0 {
+                write!(f, "{value}{unit}")?;
+                ms -= value * mult;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2202,8 +2396,6 @@ scrape_configs:
     #[test]
     fn rejects_zero_durations_unvalidated_relabels_and_conflicting_auth() {
         for (yaml, expected) in [
-            ("global:\n  scrape_interval: 0s\n", "greater than 0"),
-            ("global:\n  scrape_timeout: 0s\n", "greater than 0"),
             (
                 "scrape_configs:\n  - job_name: a\n    scrape_interval: 10s\n    scrape_timeout: \
                  20s\n",
@@ -2212,10 +2404,6 @@ scrape_configs:
             (
                 "global:\n  external_labels:\n    __name__: bad\n",
                 "invalid label name",
-            ),
-            (
-                "global:\n  external_labels:\n    env: \"\"\n",
-                "empty value",
             ),
             (
                 "scrape_configs:\n  - job_name: a\n    bearer_token: x\n    bearer_token_file: \
@@ -2385,5 +2573,123 @@ remote_write:
             std::env::var("HOME").unwrap_or_else(|_| "$(HOME)".to_owned())
         );
         assert_eq!(expand_env_vars("$$$(HOME)"), expected_triple);
+    }
+
+    #[test]
+    fn external_label_values_expand_like_go_os_expand() {
+        let lookup = |var: &str| (var == "TEST").then(|| "TestValue".to_owned());
+        let cases = [
+            ("foo", "foo"),
+            ("${TEST}", "TestValue"),
+            ("foo${TEST}bar", "fooTestValuebar"),
+            ("foo$${TEST}", "foo${TEST}"),
+            ("foo$$bar", "foo$bar"),
+            ("$TEST.x", "TestValue.x"),
+            ("$UNSET", ""),
+            ("a$", "a$"),
+            ("a$-b", "ab"),
+            ("a$ b", "a$ b"),
+            ("a${}b", "ab"),
+            ("a${TEST", "aTEST"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                expand_external_label_value(raw, lookup),
+                expected,
+                "expanding {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_external_labels_are_dropped_and_zero_durations_default() {
+        let config = parse_yaml(
+            "global:\n  scrape_interval: 0s\n  scrape_timeout: 0s\n  external_labels:\n    env: \
+             \"\"\n    cluster: a\nscrape_configs:\n  - job_name: j\n    scrape_interval: 0s\n    \
+             scrape_timeout: 0s\n",
+        )
+        .expect("zero durations and empty external labels load like Prometheus");
+        assert_eq!(
+            config.global.scrape_interval.as_duration(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            config.global.scrape_timeout.as_duration(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            config.global.external_labels.keys().collect::<Vec<_>>(),
+            ["cluster"]
+        );
+        let job = &config.scrape_configs[0];
+        assert_eq!(job.interval(&config.global), Duration::from_secs(60));
+        assert_eq!(job.timeout(&config.global), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_config_directory() {
+        let mut config = parse_yaml(
+            r"
+scrape_configs:
+  - job_name: j
+    bearer_token_file: secrets/token
+    tls_config:
+      ca_file: /abs/ca.pem
+    file_sd_configs:
+      - files: ['targets/*.json', '/abs/*.yml']
+remote_write:
+  - url: http://rw/
+    basic_auth:
+      username: u
+      password_file: rw-pass
+",
+        )
+        .expect("valid config");
+        let mut bracketed = config.clone();
+        bracketed.resolve_paths(Path::new("/tmp/agent[prod]"));
+        assert_eq!(
+            bracketed.scrape_configs[0].file_sd_configs[0].files[0],
+            "/tmp/agent[[]prod[]]/targets/*.json"
+        );
+        config.resolve_paths(Path::new("/etc/prometheus"));
+        let job = &config.scrape_configs[0];
+        assert_eq!(
+            job.bearer_token_file.as_deref(),
+            Some(Path::new("/etc/prometheus/secrets/token"))
+        );
+        assert_eq!(
+            job.tls_config.ca_file.as_deref(),
+            Some(Path::new("/abs/ca.pem"))
+        );
+        assert_eq!(
+            job.file_sd_configs[0].files,
+            ["/etc/prometheus/targets/*.json", "/abs/*.yml"]
+        );
+        assert_eq!(
+            config.remote_write[0]
+                .basic_auth
+                .as_ref()
+                .and_then(|auth| auth.password_file.as_deref()),
+            Some(Path::new("/etc/prometheus/rw-pass"))
+        );
+    }
+
+    #[test]
+    fn remote_write_urls_are_redacted_in_errors() {
+        assert_eq!(
+            redact_url_str("https://user:s3cret@mimir/api/v1/write"),
+            "https://user:xxxxx@mimir/api/v1/write"
+        );
+        assert_eq!(
+            redact_url_str("https://mimir/api/v1/write"),
+            "https://mimir/api/v1/write"
+        );
+        let err = parse_yaml(
+            "remote_write:\n  - url: https://user:s3cret@mimir/api/v1/write\n    remote_timeout: \
+             0s\n",
+        )
+        .expect_err("zero remote_timeout is invalid")
+        .to_string();
+        assert!(!err.contains("s3cret"), "{err}");
     }
 }

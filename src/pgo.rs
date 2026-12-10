@@ -404,7 +404,8 @@ fn encode_training_histograms(buf: &mut Vec<u8>) -> anyhow::Result<()> {
                     value: Some(format!("h{i}")),
                 }],
                 histogram: Some(dto::Histogram {
-                    sample_count: Some(120),
+                    // Buckets (46) plus the zero bucket (5).
+                    sample_count: Some(51),
                     sample_sum: Some(14.5),
                     schema: Some(3),
                     zero_threshold: Some(1e-128),

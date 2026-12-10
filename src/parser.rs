@@ -1316,11 +1316,11 @@ fn unescape_label_value_interned(
                 b'\\' => unescape_buf.push('\\'),
                 b'"' => unescape_buf.push('"'),
                 b'n' => unescape_buf.push('\n'),
-                other => {
-                    return Err(ParseError::new(
-                        line_no,
-                        format!("invalid escape sequence: \\{}", other as char),
-                    ));
+                // Like Prometheus' `lvalReplacer`, any other escape is kept
+                // as written; the escaped char is copied with the next run.
+                _ => {
+                    unescape_buf.push('\\');
+                    continue;
                 }
             }
             j += 1;
@@ -2460,11 +2460,11 @@ fn parse_label_value(
                 b'\\' => decoded.push('\\'),
                 b'"' => decoded.push('"'),
                 b'n' => decoded.push('\n'),
-                other => {
-                    return Err(ParseError::new(
-                        line_no,
-                        format!("invalid escape sequence: \\{}", other as char),
-                    ));
+                // Like Prometheus' `lvalReplacer`, any other escape is kept
+                // as written; the escaped char is copied with the next run.
+                _ => {
+                    decoded.push('\\');
+                    continue;
                 }
             }
             j += 1;
@@ -2866,9 +2866,30 @@ rpc_duration_seconds_count 2693
     }
 
     #[test]
-    fn error_bad_escape() {
-        assert!(parse(r#"m{a="b\tc"} 5"#, TS, true).is_err());
-        assert!(parse(r#"m{a="b\xc"} 5"#, TS, true).is_err());
+    fn unknown_escapes_are_kept_as_written() {
+        // Prometheus' lexer accepts any `\X` in a label value and only
+        // rewrites `\\`, `\"` and `\n`; failing the scrape would lose the
+        // whole target (e.g. Windows paths like `C:\temp`).
+        for (body, expected) in [
+            (r#"m{a="b\tc"} 5"#, r"b\tc"),
+            (r#"m{path="C:\temp"} 5"#, r"C:\temp"),
+            (r#"m{a="\é\\\n"} 5"#, "\\é\\\n"),
+        ] {
+            let owned = parse(body, TS, true).expect("unknown escape kept");
+            let value = &owned[0]
+                .labels
+                .iter()
+                .find(|l| l.name != "__name__")
+                .unwrap()
+                .value;
+            assert_eq!(value, expected, "{body}");
+            assert_eq!(
+                parse_batch(body, TS, true)
+                    .expect("batch parses")
+                    .to_timeseries(),
+                owned
+            );
+        }
     }
 
     #[test]
@@ -3027,17 +3048,32 @@ rpc_duration_seconds_count 2693
 
     #[test]
     fn prev_line_fast_path_rejects_escapes_and_duplicates() {
-        // Line 1 has an escaped backslash (decoded as `a\b`); line 2 has a raw
-        // `\b` which is an invalid escape and MUST NOT match line 1's decoded
-        // value via the unescaped-value fast path.
+        // Line 1 has an escaped backslash (decoded as `a\b`); line 2 has an
+        // unknown escape `\b`, which Prometheus keeps as written (also `a\b`).
+        // Both paths must decode both lines identically, fast path or not.
         let body = "m{k=\"a\\\\b\"} 1\nm{k=\"a\\b\"} 2\n";
-        assert!(parse(body, TS, true).is_err());
+        let owned = parse(body, TS, true).expect("unknown escapes are kept");
+        assert_eq!(owned.len(), 2);
+        for series in &owned {
+            assert!(
+                series
+                    .labels
+                    .iter()
+                    .any(|l| l.name == "k" && l.value == "a\\b"),
+                "{series:?}"
+            );
+        }
+        assert_eq!(
+            parse_batch(body, TS, true)
+                .expect("batch parses")
+                .to_timeseries(),
+            owned
+        );
 
         // Line 2 matches prefix label `a` from line 1, then duplicates `a`.
         let dup = "m{a=\"1\",b=\"2\"} 1\nm{a=\"1\",a=\"2\"} 2\n";
         assert!(parse(dup, TS, true).is_err());
         assert!(parse_batch(dup, TS, true).is_err());
-        assert!(parse_batch(body, TS, true).is_err());
     }
 
     #[test]
@@ -3577,9 +3613,15 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
         let dup_after_prefix = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"0.01\",a=\"2\"} 2\n";
         assert!(parse_batch(dup_after_prefix, TS, true).is_err());
 
-        // Prefix matches through `le="`, then invalid escape in final value.
-        let bad_escape = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"bad\\x\"} 2\n";
-        assert!(parse_batch(bad_escape, TS, true).is_err());
+        // Prefix matches through `le="`, then an unknown escape (kept as
+        // written, like Prometheus) in the final value.
+        let odd_escape = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"odd\\x\"} 2\n";
+        assert_eq!(
+            parse_batch(odd_escape, TS, true)
+                .expect("batch parses")
+                .to_timeseries(),
+            parse(odd_escape, TS, true).expect("owned parses")
+        );
 
         // Prefix matches through `le="`, then missing closing brace.
         let missing_brace = "m{a=\"1\",le=\"0.005\"} 1\nm{a=\"1\",le=\"0.01\" 2\n";
