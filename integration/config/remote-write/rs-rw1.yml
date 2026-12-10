@@ -1,0 +1,20 @@
+
+remote_write:
+  - name: mimir
+    url: http://mimir.integration.svc:9009/api/v1/push
+    protobuf_message: prometheus.WriteRequest
+    send_native_histograms: true
+    headers:
+      X-Scope-OrgID: rs-rw1
+    queue_config:
+      batch_send_deadline: 5s
+  # ClickHouse's remote-write handler: one TimeSeries table per agent.
+  # It does not store native histograms, so they are not sent.
+  - name: clickhouse
+    url: http://clickhouse.integration.svc:9363/write/rs_rw1
+    protobuf_message: prometheus.WriteRequest
+    basic_auth:
+      username: default
+      password: integration
+    queue_config:
+      batch_send_deadline: 5s

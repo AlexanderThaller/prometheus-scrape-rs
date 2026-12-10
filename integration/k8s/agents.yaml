@@ -1,0 +1,169 @@
+# The four agents under comparison. They share a ServiceAccount (Kubernetes
+# SD, apiserver /metrics) and the agent-configs ConfigMap that run.sh renders
+# from config/.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent
+  namespace: integration
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: integration-agent
+rules:
+  - apiGroups: [""]
+    resources: [pods, nodes, services, endpoints, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: integration-agent
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: integration-agent
+subjects:
+  - kind: ServiceAccount
+    name: agent
+    namespace: integration
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rs-rw1
+  namespace: integration
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: rs-rw1}
+  template:
+    metadata:
+      labels: {app: rs-rw1, app.kubernetes.io/part-of: agents}
+    spec:
+      serviceAccountName: agent
+      containers:
+        - name: agent
+          image: localhost/prometheus-scrape-rs:integration
+          imagePullPolicy: Never
+          args: [--config.file=/etc/agent/rs-rw1.yml, --log.level=info]
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+      volumes:
+        - name: config
+          configMap: {name: agent-configs}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rs-rw2
+  namespace: integration
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: rs-rw2}
+  template:
+    metadata:
+      labels: {app: rs-rw2, app.kubernetes.io/part-of: agents}
+    spec:
+      serviceAccountName: agent
+      containers:
+        - name: agent
+          image: localhost/prometheus-scrape-rs:integration
+          imagePullPolicy: Never
+          args: [--config.file=/etc/agent/rs-rw2.yml, --log.level=info]
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+      volumes:
+        - name: config
+          configMap: {name: agent-configs}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prom-rw1
+  namespace: integration
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: prom-rw1}
+  template:
+    metadata:
+      labels: {app: prom-rw1, app.kubernetes.io/part-of: agents}
+    spec:
+      serviceAccountName: agent
+      containers:
+        - name: agent
+          image: quay.io/prometheus/prometheus:v3.16.0
+          args:
+            - --agent
+            - --config.file=/etc/agent/prom-rw1.yml
+            - --storage.agent.path=/data
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: config
+          configMap: {name: agent-configs}
+        - name: data
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prom-rw2
+  namespace: integration
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: prom-rw2}
+  template:
+    metadata:
+      labels: {app: prom-rw2, app.kubernetes.io/part-of: agents}
+    spec:
+      serviceAccountName: agent
+      containers:
+        - name: agent
+          image: quay.io/prometheus/prometheus:v3.16.0
+          args:
+            - --agent
+            - --config.file=/etc/agent/prom-rw2.yml
+            - --storage.agent.path=/data
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: config
+          configMap: {name: agent-configs}
+        - name: data
+          emptyDir: {}

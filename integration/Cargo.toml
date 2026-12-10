@@ -1,0 +1,28 @@
+[package]
+name = "prometheus-scrape-rs-integration"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "Compares what prometheus-scrape-rs and Prometheus --agent store in Mimir and ClickHouse; see integration/README.md"
+
+# Not part of the main crate's build (or its Bazel dependency graph): this
+# only runs against a cluster started with integration/run.sh.
+[workspace]
+members = ["."]
+
+[dependencies]
+serde_json = "1"
+ureq = "3"
+
+[lints.rust]
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
