@@ -45,11 +45,26 @@ pub struct TargetGroup {
 /// Guard owning the background tasks spawned by [`watch`]; dropping it aborts
 /// all discovery tasks so config reloads never leak pollers or K8s watches.
 #[derive(Debug)]
-pub struct DiscoveryGuard(Vec<JoinHandle<()>>);
+pub struct DiscoveryGuard {
+    tasks: Vec<JoinHandle<()>>,
+    synced: watch::Receiver<bool>,
+}
+
+impl DiscoveryGuard {
+    /// Resolves once every discovery source has reported at least once (a
+    /// Kubernetes source then holds its shared watch), or once discovery
+    /// ended. Immediate for static-only discovery. Independent of the guard.
+    pub fn synced_signal(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut synced = self.synced.clone();
+        async move {
+            let _ = synced.wait_for(|synced| *synced).await;
+        }
+    }
+}
 
 impl Drop for DiscoveryGuard {
     fn drop(&mut self) {
-        for task in &self.0 {
+        for task in &self.tasks {
             task.abort();
         }
     }
@@ -76,7 +91,13 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
     let kubernetes_count = config.kubernetes_sd_configs.len();
     if !has_files && kubernetes_count == 0 {
         let (_tx, rx) = watch::channel(Arc::from(static_groups));
-        return (rx, DiscoveryGuard(Vec::new()));
+        return (
+            rx,
+            DiscoveryGuard {
+                tasks: Vec::new(),
+                synced: watch::channel(true).1,
+            },
+        );
     }
 
     let job = config.job_name.clone();
@@ -108,6 +129,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
 
     let single_dynamic_only = static_groups.is_empty() && slot_count == 1;
     let (tx, rx) = watch::channel(Arc::from(static_groups.clone()));
+    let (synced_tx, synced) = watch::channel(false);
     tasks.push(tokio::spawn(async move {
         if single_dynamic_only {
             // Fast path for single-source discovery (every ServiceMonitor /
@@ -119,6 +141,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
                     msg = update_rx.recv() => msg,
                 };
                 let Some((_, groups)) = next else { return };
+                synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
                 tx.send_if_modified(|current| {
                     if Arc::ptr_eq(current, &groups) || **current == *groups {
                         false
@@ -131,6 +154,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
             }
         }
         let mut slots: Vec<Arc<[TargetGroup]>> = vec![Arc::from([]); slot_count];
+        let mut reported = vec![false; slot_count];
         loop {
             let next = tokio::select! {
                 () = tx.closed() => return,
@@ -138,6 +162,10 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
             };
             let Some((index, groups)) = next else { return };
             slots[index] = groups;
+            reported[index] = true;
+            if reported.iter().all(|&reported| reported) {
+                synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
+            }
             let mut merged = static_groups.clone();
             for source in &slots {
                 merged.extend(source.iter().cloned());
@@ -154,7 +182,7 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
             });
         }
     }));
-    (rx, DiscoveryGuard(tasks))
+    (rx, DiscoveryGuard { tasks, synced })
 }
 
 /// How long to wait after a filesystem event before re-reading, so a burst of
@@ -424,6 +452,34 @@ fn parse_file_sd(contents: &str) -> anyhow::Result<Vec<TargetGroup>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_is_synced_once_every_source_reported() {
+        let dir = std::env::temp_dir().join(format!("prom-scrape-sd-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("targets.json");
+        std::fs::write(&file, r#"[{"targets": ["a:9100"]}]"#).expect("write");
+
+        let static_only: ScrapeConfig =
+            serde_saphyr::from_str("job_name: s\nstatic_configs:\n  - targets: ['a:1']\n")
+                .expect("valid config");
+        let (_groups, guard) = watch(&static_only);
+        tokio::time::timeout(Duration::from_millis(100), guard.synced_signal())
+            .await
+            .expect("static discovery is synced at once");
+
+        let files: ScrapeConfig = serde_saphyr::from_str(&format!(
+            "job_name: f\nfile_sd_configs:\n  - files: ['{}']\n",
+            file.display()
+        ))
+        .expect("valid config");
+        let (groups, guard) = watch(&files);
+        tokio::time::timeout(Duration::from_secs(5), guard.synced_signal())
+            .await
+            .expect("file discovery syncs after its first read");
+        assert_eq!(groups.borrow().len(), 1);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
 
     #[test]
     fn adjacent_stars_in_file_sd_names_glob_like_go() {

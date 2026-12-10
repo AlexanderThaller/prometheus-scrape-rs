@@ -26,7 +26,11 @@ serves Kubernetes-style probes — there is deliberately no web UI:
   `--web.enable-lifecycle`; a failed reload keeps the current config
   running and returns 500, like Prometheus. SIGHUP also reloads.
   `remote_write` endpoints whose configuration is unchanged keep running
-  through a reload, with everything they have queued.
+  through a reload, with everything they have queued. Likewise, scrape
+  jobs whose configuration (and the `global` section) is unchanged keep
+  running untouched; a changed job restarts, and each of its targets takes
+  over its predecessor's series state, so `scrape_series_added` and
+  staleness carry on as in Prometheus.
 
 For drop-in use in existing Prometheus deployments (e.g. via
 prometheus-operator), the server-only flags `--agent`,
@@ -55,7 +59,7 @@ The agent-mode subset of the Prometheus configuration format:
 - `remote_write`: `url`, `name`, `remote_timeout`, `headers`, auth as above,
   `write_relabel_configs`, `queue_config` (`capacity`, `max_shards`,
   `max_samples_per_send`, `batch_send_deadline`, `min_backoff`,
-  `max_backoff`), `protobuf_message` (`prometheus.WriteRequest` default,
+  `max_backoff`, `retry_on_http_429` (default `false`)), `protobuf_message` (`prometheus.WriteRequest` default,
   or `io.prometheus.write.v2.Request` for remote-write 2.0 with its
   symbol table — ~40-60% smaller payloads, supported by Mimir >= 2.17),
   `send_native_histograms` (default `false`)
@@ -208,6 +212,13 @@ the markers only duplicate what missing samples already imply. With the flag
 unset no body is retained and `prometheus_scrape_rs_tracked_series` stays at
 zero.
 
+When a target disappears (or its job is removed), its markers follow
+Prometheus' end-of-run staleness: they are written about two scrape
+intervals later, timestamped at the first scrape that did not happen, and
+skipped if the target came back meanwhile (a readiness blip or endpoint
+flap). On shutdown no markers are written, so a restarted agent continues
+the series.
+
 The agent also
 exposes its own self-monitoring metrics on `GET /metrics` and pushes them
 via remote-write; see [docs/metrics.md](docs/metrics.md) for the full list.
@@ -249,10 +260,13 @@ ships for Prometheus itself.
 - **Scraping** (`src/scrape.rs`): one tokio task per target with a
   deterministic per-target offset spreading scrapes over the interval. Like
   Prometheus, the offset is pinned to the wall clock, so a target restarted
-  by a reload keeps its schedule.
+  by a reload keeps its schedule. A stopped loop parks its series state for
+  a successor with the same target (see `ParkingLot`).
 - **Sending** (`src/remote_write.rs`): per-endpoint batching queues honoring
-  `queue_config`; retries forever with exponential backoff on 429/5xx and
-  transport errors, drops the batch on other 4xx (per spec). Backpressure is
+  `queue_config`; retries forever with exponential backoff on 5xx and
+  transport errors, drops the batch on 4xx. Like Prometheus, a 429 is
+  retried (honouring `Retry-After`) only with
+  `queue_config.retry_on_http_429: true`; by default it drops the batch. Backpressure is
   a bounded queue; when an endpoint is down long enough that the queue
   fills, new samples for it are dropped and counted.
 - **YAML** via [`serde_saphyr`](https://docs.rs/serde_saphyr) (`serde_yaml`

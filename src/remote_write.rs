@@ -15,9 +15,10 @@
 //! that drops the whole request). Requests carrying chunks of one and the
 //! same batch may run concurrently: a scrape holds each series once.
 //!
-//! Retry semantics follow the remote-write 1.0 spec: retry forever with
-//! exponential backoff on 429/5xx and transport errors, never retry other
-//! 4xx (the batch is dropped and logged).
+//! Retry semantics follow Prometheus: retry forever with exponential backoff
+//! on 5xx and transport errors, never retry 4xx (the batch is dropped and
+//! logged). A 429 is retried (honouring `Retry-After`) only with
+//! `queue_config.retry_on_http_429`, which is off by default.
 
 use std::{
     collections::VecDeque,
@@ -102,12 +103,45 @@ impl EndpointQueue {
 }
 
 /// Cheap-to-clone handle used by scrape loops to fan samples out to all
-/// configured remote-write endpoints.
-#[derive(Debug, Clone)]
+/// configured remote-write endpoints. The default handle has no endpoints.
+#[derive(Debug, Clone, Default)]
 pub struct RemoteWriteHandle {
     queues: Vec<EndpointQueue>,
     /// Total series dropped because an endpoint queue was full.
     dropped: Arc<AtomicU64>,
+}
+
+/// Batches sent through a [`capture_handle`], for tests.
+#[cfg(test)]
+pub(crate) struct CapturedBatches(mpsc::UnboundedReceiver<QueuedBatch>);
+
+#[cfg(test)]
+impl CapturedBatches {
+    /// Every batch sent so far.
+    pub(crate) fn drain(&mut self) -> Vec<Arc<SeriesBatch>> {
+        std::iter::from_fn(|| self.0.try_recv().ok())
+            .map(|queued| queued.batch)
+            .collect()
+    }
+}
+
+/// A handle with one unbounded queue that the caller reads directly.
+#[cfg(test)]
+pub(crate) fn capture_handle() -> (RemoteWriteHandle, CapturedBatches) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let queue = EndpointQueue {
+        name: Arc::from("capture"),
+        tx,
+        queued: Arc::new(AtomicUsize::new(0)),
+        limit: usize::MAX,
+    };
+    (
+        RemoteWriteHandle {
+            queues: vec![queue],
+            dropped: Arc::new(AtomicU64::new(0)),
+        },
+        CapturedBatches(rx),
+    )
 }
 
 impl RemoteWriteHandle {
@@ -308,9 +342,9 @@ impl RemoteWriteManager {
     /// Switch to `prepared`, reusing running senders with an identical
     /// configuration, and return a handle to the new set.
     ///
-    /// Every handle from a previous `apply` must be dropped before calling
-    /// this: a removed endpoint only finishes draining once no handle can
-    /// enqueue to it anymore.
+    /// Drop every handle from the previous `apply` promptly afterwards: a
+    /// removed or changed endpoint only finishes draining (and its
+    /// successor only starts) once no handle can enqueue to it anymore.
     pub fn apply(&mut self, prepared: PreparedEndpoints) -> RemoteWriteHandle {
         let mut previous = std::mem::take(&mut self.running);
         let slots: Vec<_> = prepared
@@ -608,10 +642,12 @@ struct HttpSender {
     credentials: Credentials,
     min_backoff: Duration,
     max_backoff: Duration,
+    /// `queue_config.retry_on_http_429`: whether a 429 is recoverable.
+    retry_on_rate_limit: bool,
     /// Number of in-flight delivery tasks currently backing off after a
-    /// recoverable error (429/5xx/transport). While > 0, the endpoint pauses
-    /// dispatching new batches to avoid hammering a struggling receiver or
-    /// letting newer scrapes overtake a retrying batch.
+    /// recoverable error (5xx/transport, 429 if configured). While > 0, the
+    /// endpoint pauses dispatching new batches to avoid hammering a struggling
+    /// receiver or letting newer scrapes overtake a retrying batch.
     retrying: AtomicUsize,
 }
 
@@ -738,6 +774,7 @@ impl Endpoint {
             credentials,
             min_backoff: config.queue_config.min_backoff.as_duration(),
             max_backoff: config.queue_config.max_backoff.as_duration(),
+            retry_on_rate_limit: config.queue_config.retry_on_http_429,
             retrying: AtomicUsize::new(0),
         });
 
@@ -1208,7 +1245,9 @@ impl HttpSender {
             .and_then(|s| parse_retry_after(s, std::time::SystemTime::now()));
         let detail = read_error_body(response).await;
         let message = format!("HTTP {status}: {}", detail.trim());
-        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        if status.is_server_error()
+            || (self.retry_on_rate_limit && status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        {
             Err(SendError::Recoverable {
                 message,
                 retry_after,
@@ -2898,6 +2937,128 @@ queue_config:
             "expected concurrent HTTP deliveries, max_concurrent={}",
             max_concurrent.load(Ordering::SeqCst)
         );
+        Ok(())
+    }
+
+    /// A receiver answering the n-th request with `responses[n]` (the last
+    /// one repeating), counting the requests it got.
+    async fn scripted_receiver(
+        responses: &'static [&'static [u8]],
+    ) -> anyhow::Result<(
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        use tokio::io::{
+            AsyncReadExt as _,
+            AsyncWriteExt as _,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let srv_requests = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = Arc::clone(&srv_requests);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&raw[..end]).to_lowercase();
+                            let len: usize = headers
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let n = requests.fetch_add(1, Ordering::SeqCst);
+                    let response = responses[n.min(responses.len() - 1)];
+                    let _ = stream.write_all(response).await;
+                });
+            }
+        });
+        Ok((addr, requests, server))
+    }
+
+    const TOO_MANY_REQUESTS: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: 4\r\nconnection: close\r\n\r\nslow";
+    const NO_CONTENT: &[u8] =
+        b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    fn rate_limit_config(
+        addr: std::net::SocketAddr,
+        retry_on_http_429: bool,
+    ) -> anyhow::Result<RemoteWriteConfig> {
+        Ok(serde_saphyr::from_str(&format!(
+            "
+url: http://{addr}/api/v1/write
+queue_config:
+  batch_send_deadline: 1ms
+  min_backoff: 1ms
+  max_backoff: 5ms
+  retry_on_http_429: {retry_on_http_429}
+"
+        ))?)
+    }
+
+    /// Like Prometheus without `retry_on_http_429`, a 429 is a
+    /// non-recoverable error: one attempt, the batch is dropped and counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_429_drops_the_batch_by_default() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, requests, server) = scripted_receiver(&[TOO_MANY_REQUESTS, NO_CONTENT]).await?;
+        // The metrics are process-wide: under plain `cargo test` other tests
+        // may move them too, so only a lower bound is checked; the receiver's
+        // request count is this test's own.
+        let failed = || {
+            crate::telemetry::METRICS
+                .remote_write_failed_batches_total
+                .get()
+        };
+        let failed_before = failed();
+        let (handle, tasks) = spawn(&[rate_limit_config(addr, false)?])?;
+        handle.send_batch(1, SeriesBatch::from_timeseries(&[series("up", 1)]));
+        drop(handle);
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(10), task).await??;
+        }
+        server.abort();
+        // One attempt, no retry.
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(failed() - failed_before >= 1);
+        Ok(())
+    }
+
+    /// With `retry_on_http_429: true` a 429 is retried until it succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_429_is_retried_when_enabled() -> anyhow::Result<()> {
+        crate::auth::ensure_crypto_provider();
+        let (addr, requests, server) =
+            scripted_receiver(&[TOO_MANY_REQUESTS, TOO_MANY_REQUESTS, NO_CONTENT]).await?;
+        // Process-wide metric: only a lower bound (see the test above).
+        let batches = || crate::telemetry::METRICS.remote_write_batches_total.get();
+        let batches_before = batches();
+        let (handle, tasks) = spawn(&[rate_limit_config(addr, true)?])?;
+        handle.send_batch(1, SeriesBatch::from_timeseries(&[series("up", 1)]));
+        drop(handle);
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(10), task).await??;
+        }
+        server.abort();
+        // 429, 429, then accepted: the third attempt delivered the batch.
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(batches() - batches_before >= 1);
         Ok(())
     }
 
