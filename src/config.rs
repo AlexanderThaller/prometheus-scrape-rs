@@ -1137,6 +1137,10 @@ pub struct QueueConfig {
     pub batch_send_deadline: PromDuration,
     pub min_backoff: PromDuration,
     pub max_backoff: PromDuration,
+    /// Retry a request answered with HTTP 429 like a 5xx (honouring
+    /// `Retry-After`). Off by default like Prometheus: a 429 then drops the
+    /// batch like any other 4xx.
+    pub retry_on_http_429: bool,
 }
 
 impl Default for QueueConfig {
@@ -1149,6 +1153,7 @@ impl Default for QueueConfig {
             batch_send_deadline: PromDuration::from_secs(5),
             min_backoff: PromDuration(Duration::from_millis(30)),
             max_backoff: PromDuration::from_secs(5),
+            retry_on_http_429: false,
         }
     }
 }
@@ -2282,6 +2287,20 @@ scrape_configs:
             Duration::from_millis(30)
         );
         assert_eq!(queue_config.max_backoff, PromDuration::from_secs(5));
+        assert!(!queue_config.retry_on_http_429);
+    }
+
+    #[test]
+    fn queue_config_parses_retry_on_http_429() {
+        let config: RemoteWriteConfig = serde_saphyr::from_str(
+            "url: http://localhost/write\nqueue_config:\n  retry_on_http_429: true\n",
+        )
+        .unwrap();
+        assert!(config.queue_config.retry_on_http_429);
+        let config: RemoteWriteConfig =
+            serde_saphyr::from_str("url: http://localhost/write\nqueue_config:\n  capacity: 5\n")
+                .unwrap();
+        assert!(!config.queue_config.retry_on_http_429);
     }
 
     #[test]

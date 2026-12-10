@@ -59,7 +59,7 @@ The agent-mode subset of the Prometheus configuration format:
 - `remote_write`: `url`, `name`, `remote_timeout`, `headers`, auth as above,
   `write_relabel_configs`, `queue_config` (`capacity`, `max_shards`,
   `max_samples_per_send`, `batch_send_deadline`, `min_backoff`,
-  `max_backoff`), `protobuf_message` (`prometheus.WriteRequest` default,
+  `max_backoff`, `retry_on_http_429` (default `false`)), `protobuf_message` (`prometheus.WriteRequest` default,
   or `io.prometheus.write.v2.Request` for remote-write 2.0 with its
   symbol table — ~40-60% smaller payloads, supported by Mimir >= 2.17),
   `send_native_histograms` (default `false`)
@@ -263,8 +263,10 @@ ships for Prometheus itself.
   by a reload keeps its schedule. A stopped loop parks its series state for
   a successor with the same target (see `ParkingLot`).
 - **Sending** (`src/remote_write.rs`): per-endpoint batching queues honoring
-  `queue_config`; retries forever with exponential backoff on 429/5xx and
-  transport errors, drops the batch on other 4xx (per spec). Backpressure is
+  `queue_config`; retries forever with exponential backoff on 5xx and
+  transport errors, drops the batch on 4xx. Like Prometheus, a 429 is
+  retried (honouring `Retry-After`) only with
+  `queue_config.retry_on_http_429: true`; by default it drops the batch. Backpressure is
   a bounded queue; when an endpoint is down long enough that the queue
   fills, new samples for it are dropped and counted.
 - **YAML** via [`serde_saphyr`](https://docs.rs/serde_saphyr) (`serde_yaml`
