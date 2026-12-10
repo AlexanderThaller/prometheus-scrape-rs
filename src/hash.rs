@@ -189,11 +189,16 @@ impl LabelSetHasher {
 #[derive(Debug, Default)]
 pub(crate) struct SymHashCache {
     entries: Vec<(u64, u32)>,
+    /// [`Self::sym_hash`]'s cache: hash only, `0` for not yet computed (a
+    /// real hash of `0` is merely recomputed). Half the footprint of
+    /// `entries`, which the identity of every series walks.
+    hashes: Vec<u64>,
 }
 
 impl SymHashCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.hashes.clear();
     }
 
     #[inline]
@@ -218,8 +223,8 @@ impl SymHashCache {
     #[inline]
     pub(crate) fn sym_hash(&mut self, arena: &crate::batch::StringArena, sym: u32) -> u64 {
         let idx = sym as usize;
-        if let Some(&(h, len)) = self.entries.get(idx)
-            && len != u32::MAX
+        if let Some(&h) = self.hashes.get(idx)
+            && h != 0
         {
             return h;
         }
@@ -228,13 +233,11 @@ impl SymHashCache {
 
     #[cold]
     fn sym_hash_miss(&mut self, arena: &crate::batch::StringArena, sym: u32, idx: usize) -> u64 {
-        if idx >= self.entries.len() {
-            self.entries.resize(arena.len().max(idx + 1), (0, u32::MAX));
+        if idx >= self.hashes.len() {
+            self.hashes.resize(arena.len().max(idx + 1), 0);
         }
-        let bytes = arena.get_bytes(sym);
-        let h = hash_bytes(bytes);
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX - 1);
-        self.entries[idx] = (h, len);
+        let h = hash_bytes(arena.get_bytes(sym));
+        self.hashes[idx] = h;
         h
     }
 

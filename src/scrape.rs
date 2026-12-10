@@ -1835,6 +1835,77 @@ impl SeriesTracker {
     }
 }
 
+/// Benchmark harness for the per-scrape hot path of a text target: parse
+/// into a batch and finalize it (target labels, sorting, series identity),
+/// reusing one target's scratch like the scrape loop does.
+#[doc(hidden)]
+pub struct BenchFinalize {
+    target: Target,
+    scratch: ScrapeScratch,
+}
+
+impl std::fmt::Debug for BenchFinalize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BenchFinalize").finish_non_exhaustive()
+    }
+}
+
+impl Default for BenchFinalize {
+    fn default() -> Self {
+        let labels = vec![
+            Label::new("instance", "127.0.0.1:9100"),
+            Label::new("job", "node"),
+        ];
+        let external_labels: Arc<[Label]> = Arc::from([Label::new("cluster", "bench")]);
+        let (report_labels, report_name_pos) = build_report_labels(&labels, &external_labels);
+        Self {
+            target: Target {
+                url: "http://127.0.0.1:9100/metrics".to_owned(),
+                params: Vec::new(),
+                request_url: None,
+                labels,
+                report_labels,
+                report_name_pos,
+                interval: Duration::from_secs(15),
+                timeout: Duration::from_secs(10),
+                timeout_header: reqwest::header::HeaderValue::from_static("10"),
+                honor_labels: false,
+                honor_timestamps: true,
+                sample_limit: 0,
+                body_size_limit: 0,
+                protobuf: crate::protobuf::Options::default(),
+                track_staleness: false,
+                metric_relabel_configs: Vec::new(),
+                external_labels,
+                name_validation: NameValidationScheme::default(),
+            },
+            scratch: ScrapeScratch::default(),
+        }
+    }
+}
+
+impl BenchFinalize {
+    /// Parse and finalize `body` as one scrape; returns the series count.
+    ///
+    /// # Panics
+    ///
+    /// If `body` does not parse.
+    pub fn scrape(&mut self, body: &str, start_ms: i64) -> usize {
+        let raw_labels = std::mem::take(&mut self.scratch.raw_labels);
+        let mut batch = parse_body(
+            &self.target,
+            body.as_bytes(),
+            BodyFormat::Text,
+            start_ms,
+            &mut self.scratch.interner,
+            raw_labels,
+        )
+        .expect("benchmark body parses");
+        finalize_batch(&mut batch, &self.target, &mut self.scratch);
+        batch.len()
+    }
+}
+
 /// Benchmark harness exposing [`SeriesTracker::advance`] on a steady-state
 /// batch without opening up internal target types.
 #[doc(hidden)]
