@@ -944,6 +944,13 @@ fn bench_staleness(c: &mut Criterion) {
             b.iter(|| black_box(tracker.advance_steady(black_box(&batch), ts)));
         });
 
+        // The per-scrape hot path that computes the series identities the
+        // cache below consumes: parse + finalize.
+        group.bench_function(format!("parse_finalize_{series}"), |b| {
+            let mut scrape = prometheus_scrape_rs::scrape::BenchFinalize::default();
+            b.iter(|| black_box(scrape.scrape(black_box(&body), ts)));
+        });
+
         // `scrape_series_added` cache alone (staleness tracking off).
         group.bench_function(format!("series_added_steady_{series}"), |b| {
             let mut tracker =
