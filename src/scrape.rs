@@ -196,10 +196,12 @@ impl RunningJob {
 }
 
 /// How long a restarted job's old discovery stays alive after the job
-/// stopped, at most: until the new discovery has published its first
-/// snapshot, so a shared Kubernetes watch keeps a subscriber throughout and
-/// the successor does not wait for a fresh initial sync.
-const DISCOVERY_HANDOVER_TIMEOUT: Duration = Duration::from_secs(5);
+/// stopped, at most: until every source of the new discovery has reported
+/// (see [`crate::sd::DiscoveryGuard::synced_signal`]), so a shared Kubernetes
+/// watch keeps a subscriber throughout and the successor does not wait for a
+/// fresh initial sync. The bound only matters for a source that never
+/// reports (e.g. no Kubernetes client); idle discovery costs nothing.
+const DISCOVERY_HANDOVER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Owns the running scrape jobs across config reloads, like Prometheus'
 /// scrape manager.
@@ -263,7 +265,8 @@ impl ScrapeManager {
                 Some(running) => {
                     info!(job = name, "scrape configuration changed; restarting job");
                     let discovery = crate::sd::watch(&job.job);
-                    stopping.push((running, Some(discovery.0.clone())));
+                    let synced = discovery.1.synced_signal();
+                    stopping.push((running, Some(synced)));
                     starting.push((job, Some(discovery)));
                 }
                 None => starting.push((job, None)),
@@ -281,11 +284,10 @@ impl ScrapeManager {
         }))
         .await;
         for (old, successor) in stopped {
-            if let (Some(old), Some(mut successor)) = (old, successor) {
+            if let (Some(old), Some(successor)) = (old, successor) {
                 tokio::spawn(async move {
                     let _old = old;
-                    let _ =
-                        tokio::time::timeout(DISCOVERY_HANDOVER_TIMEOUT, successor.changed()).await;
+                    let _ = tokio::time::timeout(DISCOVERY_HANDOVER_TIMEOUT, successor).await;
                 });
             }
         }
