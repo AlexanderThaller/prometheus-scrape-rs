@@ -144,6 +144,9 @@ impl Credentials {
         bearer_token_file: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let raw = if let Some(basic) = basic_auth {
+            if basic.username.contains(':') {
+                anyhow::bail!("basic_auth: username must not contain ':'");
+            }
             let password = match (&basic.password, &basic.password_file) {
                 (Some(password), None) => password.clone(),
                 (None, Some(file)) => read_secret_file(file)?,
@@ -155,9 +158,18 @@ impl Credentials {
             Some(basic_auth_header(&basic.username, &password))
         } else if let Some(authorization) = authorization {
             let credentials = match (&authorization.credentials, &authorization.credentials_file) {
-                (Some(credentials), None) => credentials.clone(),
-                (None, Some(file)) => read_secret_file(file)?,
-                (None, None) => String::new(),
+                (Some(credentials), None) if !credentials.is_empty() => Some(credentials.clone()),
+                (Some(_) | None, None) => None,
+                (None, Some(file)) => {
+                    let secret = read_secret_file(file)?;
+                    if secret.is_empty() {
+                        anyhow::bail!(
+                            "authorization: credentials_file {} is empty",
+                            file.display()
+                        );
+                    }
+                    Some(secret)
+                }
                 (Some(_), Some(_)) => anyhow::bail!(
                     "authorization: credentials and credentials_file are mutually exclusive"
                 ),
@@ -167,11 +179,15 @@ impl Credentials {
             } else {
                 authorization.r#type.as_str()
             };
-            Some(format!("{scheme} {credentials}"))
+            credentials.map(|credentials| format!("{scheme} {credentials}"))
         } else if let Some(token) = bearer_token {
-            Some(format!("Bearer {token}"))
+            (!token.is_empty()).then(|| format!("Bearer {token}"))
         } else if let Some(file) = bearer_token_file {
-            Some(format!("Bearer {}", read_secret_file(file)?))
+            let secret = read_secret_file(file)?;
+            if secret.is_empty() {
+                anyhow::bail!("bearer_token_file {} is empty", file.display());
+            }
+            Some(format!("Bearer {secret}"))
         } else {
             None
         };
@@ -350,6 +366,35 @@ mod tests {
             creds.header_value().expect("header present"),
             "Bearer secret-token"
         );
+
+        // Empty / whitespace-only secret files fail loudly instead of sending
+        // a malformed `Authorization: Bearer ` header.
+        let empty_token = dir.join("empty-token");
+        std::fs::write(&empty_token, "   \r\n").expect("write empty token");
+        assert!(Credentials::resolve(None, None, None, Some(&empty_token)).is_err());
+
+        // Empty inline bearer_token / empty authorization produce no header.
+        assert!(
+            Credentials::resolve(None, None, Some(""), None)
+                .expect("empty bearer resolves to none")
+                .header_value()
+                .is_none()
+        );
+        let empty_auth = Authorization::default();
+        assert!(
+            Credentials::resolve(None, Some(&empty_auth), None, None)
+                .expect("empty authorization resolves to none")
+                .header_value()
+                .is_none()
+        );
+
+        // Colon in basic_auth username violates RFC 7617.
+        let bad_basic = BasicAuth {
+            username: "alice:bob".to_owned(),
+            password: Some("secret".to_owned()),
+            password_file: None,
+        };
+        assert!(Credentials::resolve(Some(&bad_basic), None, None, None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

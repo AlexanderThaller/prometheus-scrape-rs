@@ -230,6 +230,10 @@ fn classify(pattern: &str) -> PatternKind {
 
 impl AnchoredRegex {
     pub fn new(pattern: &str) -> Result<Self, regex::Error> {
+        // Validate `pattern` independently first so unbalanced parentheses
+        // (e.g. `foo)|(bar`) cannot prematurely close the `^(?s:...)$` group
+        // and break anchoring.
+        let _ = regex::Regex::new(pattern)?;
         Ok(Self {
             source: pattern.to_owned(),
             regex: regex::Regex::new(&format!("^(?s:{pattern})$"))?,
@@ -3085,6 +3089,16 @@ mod tests {
                     .find(|l| l.name == "env")
                     .map(|l| l.value.as_str()),
                 Some("from_b")
+            );
+        }
+    }
+
+    #[test]
+    fn anchored_regex_rejects_unbalanced_parentheses() {
+        for bad in ["foo)|(bar", "foo)|(", "a)(b", ")foo("] {
+            assert!(
+                AnchoredRegex::new(bad).is_err(),
+                "unbalanced pattern {bad:?} must be rejected"
             );
         }
     }

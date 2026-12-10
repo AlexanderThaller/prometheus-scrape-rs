@@ -152,29 +152,39 @@ fn main() -> anyhow::Result<()> {
         .block_on(run(&args))
 }
 
-fn load_config(path: &std::path::Path) -> anyhow::Result<Arc<config::Config>> {
+struct PreparedPipeline {
+    config: Arc<config::Config>,
+    endpoints: remote_write::PreparedEndpoints,
+    jobs: scrape::PreparedJobs,
+}
+
+fn load_config(path: &std::path::Path) -> anyhow::Result<PreparedPipeline> {
     let config =
         config::load(path).with_context(|| format!("loading config {}", path.display()))?;
     if config.remote_write.is_empty() {
         anyhow::bail!("no remote_write endpoints configured; scraped data would be discarded");
     }
-    // Validate TLS/CA/credential files and client construction before
-    // accepting a reload (or returning 200 OK on /-/reload).
-    remote_write::validate_endpoints(&config.remote_write)
-        .context("validating remote-write endpoints")?;
-    scrape::validate_jobs(&config).context("validating scrape jobs")?;
+    // Build and validate all TLS/CA/credential clients up front so reload
+    // startup after draining cannot fail on filesystem TOCTOU.
+    let endpoints =
+        remote_write::prepare(&config.remote_write).context("validating remote-write endpoints")?;
+    let jobs = scrape::prepare_jobs(&config).context("validating scrape jobs")?;
     info!(
         config = %path.display(),
         jobs = config.scrape_configs.len(),
         remote_writes = config.remote_write.len(),
         "configuration loaded"
     );
-    Ok(Arc::new(config))
+    Ok(PreparedPipeline {
+        config: Arc::new(config),
+        endpoints,
+        jobs,
+    })
 }
 
 enum StopReason {
     Shutdown,
-    Reload,
+    Reload(Box<PreparedPipeline>),
 }
 
 async fn run(args: &Args) -> anyhow::Result<()> {
@@ -191,19 +201,18 @@ async fn run(args: &Args) -> anyhow::Result<()> {
     let mut sigterm = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
     let mut sighup = signal(SignalKind::hangup()).context("installing SIGHUP handler")?;
 
-    let mut config = load_config(&args.config_file)?;
+    let mut pipeline = load_config(&args.config_file)?;
     loop {
-        let (remote_handle, sender_tasks) =
-            remote_write::spawn(&config.remote_write).context("starting remote-write senders")?;
+        let (remote_handle, sender_tasks) = remote_write::spawn_prepared(pipeline.endpoints);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let scrape_tasks = scrape::spawn_jobs(
-            &config,
+        let scrape_tasks = scrape::spawn_prepared_jobs(
+            pipeline.jobs,
             &remote_handle,
             &shutdown_rx,
             args.staleness_enable_tracking,
         );
         let self_monitor = tokio::spawn(self_monitor_loop(
-            Arc::clone(&config),
+            Arc::clone(&pipeline.config),
             remote_handle.clone(),
             shutdown_rx,
         ));
@@ -211,7 +220,6 @@ async fn run(args: &Args) -> anyhow::Result<()> {
 
         let reason = wait_for_stop(
             args,
-            &mut config,
             &mut lifecycle_rx,
             &mut sigint,
             &mut sigterm,
@@ -246,34 +254,63 @@ async fn run(args: &Args) -> anyhow::Result<()> {
                 state.wait_idle(std::time::Duration::from_secs(1)).await;
                 break;
             }
-            StopReason::Reload => {
-                // If SIGINT/SIGTERM arrived while draining the old pipeline,
-                // exit now instead of spawning a new pipeline only to tear it
-                // right back down.
-                let shutdown_pending = tokio::select! {
-                    biased;
-                    _ = sigint.recv() => {
-                        info!("SIGINT received during reload drain; shutting down");
-                        true
-                    }
-                    _ = sigterm.recv() => {
-                        info!("SIGTERM received during reload drain; shutting down");
-                        true
-                    }
-                    () = std::future::ready(()) => false,
-                };
-                if shutdown_pending {
+            StopReason::Reload(next_pipeline) => {
+                // If SIGINT, SIGTERM, or `POST /-/quit` arrived while draining
+                // the old pipeline, exit now instead of spawning a new pipeline
+                // only to tear it right back down.
+                if drain_shutdown_pending(&mut sigint, &mut sigterm, &mut lifecycle_rx).await {
                     state.ready.store(false, Ordering::Relaxed);
                     web_task.abort();
                     state.wait_idle(std::time::Duration::from_secs(1)).await;
                     break;
                 }
+                pipeline = *next_pipeline;
                 info!("restarting scrape pipeline with reloaded configuration");
             }
         }
     }
     info!("shutdown complete");
     Ok(())
+}
+
+/// Non-blockingly check whether a shutdown signal or queued `POST /-/quit`
+/// arrived while draining a previous pipeline during reload.
+async fn drain_shutdown_pending(
+    sigint: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+    lifecycle_rx: &mut mpsc::Receiver<LifecycleRequest>,
+) -> bool {
+    let signal_pending = tokio::select! {
+        biased;
+        _ = sigint.recv() => {
+            info!("SIGINT received during reload drain; shutting down");
+            true
+        }
+        _ = sigterm.recv() => {
+            info!("SIGTERM received during reload drain; shutting down");
+            true
+        }
+        () = std::future::ready(()) => false,
+    };
+    if signal_pending {
+        return true;
+    }
+    while let Ok(request) = lifecycle_rx.try_recv() {
+        if matches!(request.command, LifecycleCommand::Quit) {
+            // Honor termination even if the HTTP caller timed out waiting while
+            // the previous pipeline drained.
+            info!("termination requested via /-/quit during reload drain");
+            let _ = request.respond.send(Ok(()));
+            return true;
+        }
+        if request.respond.is_closed() {
+            continue;
+        }
+        let _ = request
+            .respond
+            .send(Err("reload already in progress".to_owned()));
+    }
+    false
 }
 
 /// Push the agent's own metrics through the remote-write pipeline every
@@ -319,7 +356,6 @@ async fn self_monitor_loop(
 /// matching Prometheus.
 async fn wait_for_stop(
     args: &Args,
-    config: &mut Arc<config::Config>,
     lifecycle_rx: &mut mpsc::Receiver<LifecycleRequest>,
     sigint: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
@@ -342,9 +378,8 @@ async fn wait_for_stop(
             _ = sighup.recv() => {
                 info!("SIGHUP received; reloading configuration");
                 match load_config(&args.config_file) {
-                    Ok(new_config) => {
-                        *config = new_config;
-                        return StopReason::Reload;
+                    Ok(new_pipeline) => {
+                        return StopReason::Reload(Box::new(new_pipeline));
                     }
                     Err(err) => error!(%err, "config reload failed; keeping current configuration"),
                 }
@@ -364,11 +399,10 @@ async fn wait_for_stop(
                         return StopReason::Shutdown;
                     }
                     LifecycleCommand::Reload => match load_config(&args.config_file) {
-                        Ok(new_config) => {
+                        Ok(new_pipeline) => {
                             info!("configuration reloaded via /-/reload");
-                            *config = new_config;
                             let _ = request.respond.send(Ok(()));
-                            return StopReason::Reload;
+                            return StopReason::Reload(Box::new(new_pipeline));
                         }
                         Err(err) => {
                             error!(%err, "config reload failed; keeping current configuration");

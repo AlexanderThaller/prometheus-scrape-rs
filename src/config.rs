@@ -56,21 +56,25 @@ pub fn load(path: &Path) -> anyhow::Result<Config> {
 /// a warning) so a stray `$(...)` in a regex cannot silently vanish.
 fn expand_env_vars(raw: &str) -> String {
     #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-    let pattern = regex::Regex::new(r"(\$\$|\$)\(([A-Za-z_][A-Za-z0-9_]*)\)").unwrap();
+    let pattern = regex::Regex::new(r"(\$+)\(([A-Za-z_][A-Za-z0-9_]*)\)").unwrap();
     pattern
         .replace_all(raw, |caps: &regex::Captures<'_>| {
+            let dollars = caps[1].len();
             let name = &caps[2];
-            if &caps[1] == "$$" {
-                return format!("$({name})");
+            let literal_prefix = "$".repeat(dollars / 2);
+            if dollars.is_multiple_of(2) {
+                return format!("{literal_prefix}({name})");
             }
-            std::env::var(name).unwrap_or_else(|_| {
+            if let Ok(val) = std::env::var(name) {
+                format!("{literal_prefix}{val}")
+            } else {
                 tracing::warn!(
                     variable = name,
                     "config references $({name}) but the environment variable is not set; leaving \
                      it as-is"
                 );
-                caps[0].to_owned()
-            })
+                format!("{literal_prefix}$({name})")
+            }
         })
         .into_owned()
 }
@@ -829,6 +833,7 @@ impl Default for RemoteWriteConfig {
 
 impl RemoteWriteConfig {
     fn validate(&self) -> anyhow::Result<()> {
+        let mut seen_headers = std::collections::HashSet::with_capacity(self.headers.len());
         for name in self.headers.keys() {
             let lower = name.to_lowercase();
             if lower == "authorization" {
@@ -841,6 +846,13 @@ impl RemoteWriteConfig {
             if RESERVED_REMOTE_WRITE_HEADERS.contains(&lower.as_str()) {
                 anyhow::bail!(
                     "remote_write {:?}: {name} is a reserved header and must not be changed",
+                    self.url
+                );
+            }
+            if !seen_headers.insert(lower) {
+                anyhow::bail!(
+                    "remote_write {:?}: duplicate header {name:?} (header names are \
+                     case-insensitive)",
                     self.url
                 );
             }
@@ -965,11 +977,13 @@ fn validate_positive_duration(field: &str, dur: Duration) -> anyhow::Result<()> 
 }
 
 fn validate_basic_auth(basic_auth: Option<&BasicAuth>) -> anyhow::Result<()> {
-    if let Some(basic_auth) = basic_auth
-        && basic_auth.password.is_some()
-        && basic_auth.password_file.is_some()
-    {
-        anyhow::bail!("basic_auth: password and password_file are mutually exclusive");
+    if let Some(basic_auth) = basic_auth {
+        if basic_auth.username.contains(':') {
+            anyhow::bail!("basic_auth: username must not contain ':'");
+        }
+        if basic_auth.password.is_some() && basic_auth.password_file.is_some() {
+            anyhow::bail!("basic_auth: password and password_file are mutually exclusive");
+        }
     }
     Ok(())
 }
@@ -2317,6 +2331,16 @@ scrape_configs:
                  [\"localhost:9100\"]\n        labels:\n          \"\": broken\n",
                 "invalid label name",
             ),
+            (
+                "scrape_configs:\n  - job_name: a\n    basic_auth:\n      username: \"a:b\"\n      \
+                 password: p\n",
+                "must not contain ':'",
+            ),
+            (
+                "remote_write:\n  - url: http://localhost:9090/write\n    headers:\n      \
+                 X-Scope-OrgID: a\n      x-scope-orgid: b\n",
+                "duplicate header",
+            ),
         ] {
             let config: Config = serde_saphyr::from_str(yaml).expect("must parse");
             let err = config.validate().expect_err(expected).to_string();
@@ -2352,5 +2376,14 @@ remote_write:
             expand_env_vars("literal $$(HOME) stay"),
             "literal $(HOME) stay"
         );
+        assert_eq!(
+            expand_env_vars("literal $$$$(HOME) stay"),
+            "literal $$(HOME) stay"
+        );
+        let expected_triple = format!(
+            "${}",
+            std::env::var("HOME").unwrap_or_else(|_| "$(HOME)".to_owned())
+        );
+        assert_eq!(expand_env_vars("$$$(HOME)"), expected_triple);
     }
 }

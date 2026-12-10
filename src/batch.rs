@@ -19,7 +19,13 @@
 //!   remote-write 2.0 encoding maps `SymId` → wire symbol via a direct array
 //!   lookup (`remap[sym]`) with zero hashing or string comparisons.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::atomic::{
+        AtomicU64,
+        Ordering,
+    },
+};
 
 use crate::model::{
     Histogram,
@@ -42,21 +48,47 @@ const TAG2_VARINT: u8 = 0x10;
 /// Wire tag of `prompb.TimeSeries.histograms` (field 4, length-delimited).
 const TAG4_LEN: u8 = 0x22;
 
+static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_arena_id() -> u64 {
+    NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Contiguous UTF-8 string arena indexed by `u32` symbol IDs.
 ///
 /// Symbol `0` is always the empty string `""` (matching remote-write 2.0).
 /// Stores dense 4-byte start `offsets` (plus one trailing sentinel equal to
 /// `bytes.len()`) so symbol `i` occupies `offsets[i]..offsets[i + 1]` — half
 /// the index footprint of `(offset, len)` pairs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct StringArena {
+    id: u64,
     bytes: String,
     offsets: Vec<u32>,
 }
 
+impl Clone for StringArena {
+    fn clone(&self) -> Self {
+        Self {
+            id: next_arena_id(),
+            bytes: self.bytes.clone(),
+            offsets: self.offsets.clone(),
+        }
+    }
+}
+
+impl PartialEq for StringArena {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.offsets == other.offsets
+    }
+}
+
+impl Eq for StringArena {}
+
 impl Default for StringArena {
     fn default() -> Self {
         Self {
+            id: next_arena_id(),
             bytes: String::new(),
             offsets: vec![0, 0],
         }
@@ -71,6 +103,7 @@ impl StringArena {
         offsets.push(0);
         offsets.push(0);
         Self {
+            id: next_arena_id(),
             bytes: String::with_capacity(bytes_cap),
             offsets,
         }
@@ -78,6 +111,7 @@ impl StringArena {
 
     /// Reset to only symbol `0` (`""`), keeping allocated capacity.
     pub fn clear(&mut self) {
+        self.id = next_arena_id();
         self.bytes.clear();
         self.offsets.clear();
         self.offsets.push(0);
@@ -175,6 +209,7 @@ pub struct StringInterner {
     slots: Vec<InternSlot>,
     generation: u16,
     len: usize,
+    arena_id: u64,
 }
 
 impl StringInterner {
@@ -184,6 +219,7 @@ impl StringInterner {
     /// 16-bit wraparound).
     pub fn clear(&mut self) {
         self.len = 0;
+        self.arena_id = 0;
         if self.slots.is_empty() {
             self.slots = vec![InternSlot::default(); Self::INITIAL_CAPACITY];
             self.generation = 1;
@@ -201,13 +237,19 @@ impl StringInterner {
         self.clear();
     }
 
-    /// Ensure every symbol already present in `arena` is indexed in this
-    /// interner. In the steady-state synced path this is a single integer
-    /// comparison.
+    /// Ensure every symbol already present in `arena` (and no stale symbols
+    /// from another or cleared arena) is indexed in this interner. In the
+    /// steady-state synced path this is two integer comparisons.
     #[inline]
     pub fn sync_with(&mut self, arena: &StringArena) {
-        if self.len < arena.len().saturating_sub(1) {
-            self.grow(arena);
+        let arena_syms = arena.len().saturating_sub(1);
+        if self.arena_id != arena.id || self.len != arena_syms {
+            if arena_syms == 0 {
+                self.clear();
+                self.arena_id = arena.id;
+            } else {
+                self.reindex(arena, false);
+            }
         }
     }
 
@@ -220,6 +262,9 @@ impl StringInterner {
         }
         if self.slots.is_empty() {
             self.init_cold();
+        }
+        if self.arena_id == 0 {
+            self.arena_id = arena.id;
         }
         let text_bytes = text.as_bytes();
         let hash = crate::hash::hash_bytes(text_bytes);
@@ -288,14 +333,31 @@ impl StringInterner {
 
     #[cold]
     fn grow(&mut self, arena: &StringArena) {
+        self.reindex(arena, true);
+    }
+
+    #[cold]
+    fn reindex(&mut self, arena: &StringArena, grow_cap: bool) {
         let min_for_arena = arena.len().saturating_mul(2).next_power_of_two();
-        let new_cap = (self.slots.len() * 2)
-            .max(min_for_arena)
-            .max(Self::INITIAL_CAPACITY);
-        self.slots = vec![InternSlot::default(); new_cap];
-        self.generation = 1;
+        let target_cap = if grow_cap {
+            (self.slots.len() * 2)
+                .max(min_for_arena)
+                .max(Self::INITIAL_CAPACITY)
+        } else {
+            min_for_arena.max(Self::INITIAL_CAPACITY)
+        };
+        if !grow_cap && self.slots.len() >= target_cap {
+            // Current table already fits `arena`; reset via O(1) generation
+            // bump without reallocating or doubling capacity.
+            self.clear();
+        } else {
+            self.slots = vec![InternSlot::default(); target_cap];
+            self.generation = 1;
+        }
+        let generation = self.generation;
         self.len = arena.len().saturating_sub(1);
-        let mask = new_cap - 1;
+        self.arena_id = arena.id;
+        let mask = self.slots.len() - 1;
         for sym_idx in 1..arena.len() {
             let sym = u32::try_from(sym_idx).unwrap_or(0);
             let hash = crate::hash::hash_bytes(arena.get_bytes(sym));
@@ -305,11 +367,11 @@ impl StringInterner {
                 reason = "masked to power-of-two table size"
             )]
             let mut idx = (hash as usize) & mask;
-            while self.slots[idx].generation == 1 {
+            while self.slots[idx].generation == generation {
                 idx = (idx + 1) & mask;
             }
             self.slots[idx] = InternSlot {
-                generation: 1,
+                generation,
                 tag,
                 sym,
             };
@@ -2357,5 +2419,65 @@ mod tests {
             &mut BatchV2Scratch::default(),
         );
         assert_eq!(combined_v2, direct_v2);
+    }
+
+    #[test]
+    fn sync_with_handles_cleared_and_swapped_arenas_without_panic_or_duplicates() {
+        let mut interner = StringInterner::default();
+        let mut remap = Vec::new();
+
+        // Populate interner with a larger batch `b1` (7 non-empty strings).
+        let mut b1 = SeriesBatch::default();
+        let src_large = SeriesBatch::from_timeseries(&[TimeSeries {
+            labels: vec![
+                Label::new("__name__", "m1"),
+                Label::new("a", "1"),
+                Label::new("b", "2"),
+                Label::new("c", "3"),
+            ],
+            sample: Sample {
+                value: 1.0,
+                timestamp: 1_000,
+            },
+            identity_hash: 0,
+            histogram: None,
+        }]);
+        b1.append_batch(&src_large, &mut interner, &mut remap);
+
+        // Reuse the SAME interner on a smaller distinct batch `b2` (must not
+        // OOB-index `b2.arena` or duplicate `"__name__"` / `"m1"`).
+        let mut b2 = SeriesBatch::from_timeseries(&[TimeSeries {
+            labels: vec![Label::new("__name__", "m1")],
+            sample: Sample {
+                value: 2.0,
+                timestamp: 1_000,
+            },
+            identity_hash: 0,
+            histogram: None,
+        }]);
+        b2.append_batch(&src_large, &mut interner, &mut remap);
+        assert_eq!(b2.arena.len(), src_large.arena.len());
+
+        // Clear `b2` without clearing `interner`, then append again.
+        b2.clear();
+        b2.append_batch(&src_large, &mut interner, &mut remap);
+        assert_eq!(b2.arena.len(), src_large.arena.len());
+
+        // Repeatedly syncing across distinct small arenas must reuse the
+        // existing table capacity instead of doubling on every swap.
+        let cap_before = interner.slots.len();
+        for _ in 0..8 {
+            let mut b = SeriesBatch::from_timeseries(&[TimeSeries {
+                labels: vec![Label::new("__name__", "m1")],
+                sample: Sample {
+                    value: 1.0,
+                    timestamp: 1_000,
+                },
+                identity_hash: 0,
+                histogram: None,
+            }]);
+            b.append_batch(&src_large, &mut interner, &mut remap);
+        }
+        assert_eq!(interner.slots.len(), cap_before);
     }
 }

@@ -86,24 +86,55 @@ struct JobHttpConfig {
 /// `track_staleness` enables staleness markers for series that stop being
 /// exposed (`--staleness.enable-tracking`); with it off no scrape body is
 /// retained and no per-series state is kept.
-/// Validate that every configured scrape job can build its HTTP client (TLS/CA
-/// files), resolve its credentials (including secret files), and construct its
-/// static request headers. Used on config reload before accepting the new
-/// configuration.
-pub fn validate_jobs(config: &Config) -> anyhow::Result<()> {
+struct PreparedJob {
+    job: Arc<ScrapeConfig>,
+    client: reqwest::Client,
+    http: Arc<JobHttpConfig>,
+}
+
+/// Pre-built scrape jobs ready to spawn without re-reading TLS CA or secret
+/// files from disk.
+pub struct PreparedJobs {
+    global: GlobalConfig,
+    external_labels: Arc<[Label]>,
+    jobs: Vec<PreparedJob>,
+    http_clients: usize,
+}
+
+impl std::fmt::Debug for PreparedJobs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedJobs")
+            .field("jobs", &self.jobs.len())
+            .field("http_clients", &self.http_clients)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Build and validate every scrape job's HTTP client (TLS/CA files),
+/// credentials (including secret files), and static request headers without
+/// spawning background tasks.
+pub fn prepare_jobs(config: &Config) -> anyhow::Result<PreparedJobs> {
+    let external_labels: Arc<[Label]> = config
+        .global
+        .external_labels
+        .iter()
+        .map(|(name, value)| Label::new(name.clone(), value.clone()))
+        .collect();
     let mut client_pool = crate::auth::ClientPool::default();
+    let mut jobs = Vec::with_capacity(config.scrape_configs.len());
     for job in &config.scrape_configs {
-        let _ = client_pool
+        let client = client_pool
             .get_or_build(&job.tls_config)
             .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err:#}", job.job_name))?;
-        let _ = Credentials::resolve(
+        let credentials = Credentials::resolve(
             job.basic_auth.as_ref(),
             job.authorization.as_ref(),
             job.bearer_token.as_deref(),
             job.bearer_token_file.as_deref(),
         )
         .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err:#}", job.job_name))?;
-        let _ = reqwest::header::HeaderValue::from_str(&accept_header(
+        let timeout = job.timeout(&config.global);
+        let accept = reqwest::header::HeaderValue::from_str(&accept_header(
             &job.protocols(&config.global),
             job.name_escaping(&config.global),
         ))
@@ -113,18 +144,77 @@ pub fn validate_jobs(config: &Config) -> anyhow::Result<()> {
                 job.job_name
             )
         })?;
-        let _ = reqwest::header::HeaderValue::from_str(&format!(
-            "{}",
-            job.timeout(&config.global).as_secs_f64()
-        ))
-        .map_err(|err| {
-            anyhow::anyhow!(
-                "scrape config {:?}: invalid timeout header: {err}",
-                job.job_name
-            )
-        })?;
+        let timeout_header =
+            reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())).map_err(
+                |err| {
+                    anyhow::anyhow!(
+                        "scrape config {:?}: invalid timeout header: {err}",
+                        job.job_name
+                    )
+                },
+            )?;
+        let http = Arc::new(JobHttpConfig {
+            timeout,
+            accept,
+            timeout_header,
+            authorization: credentials.header_value().cloned(),
+        });
+        jobs.push(PreparedJob {
+            job: Arc::new(job.clone()),
+            client,
+            http,
+        });
     }
+    Ok(PreparedJobs {
+        global: config.global.clone(),
+        external_labels,
+        jobs,
+        http_clients: client_pool.len(),
+    })
+}
+
+/// Validate that every configured scrape job can build its HTTP client (TLS/CA
+/// files), resolve its credentials (including secret files), and construct its
+/// static request headers. Used on config reload before accepting the new
+/// configuration.
+pub fn validate_jobs(config: &Config) -> anyhow::Result<()> {
+    let _ = prepare_jobs(config)?;
     Ok(())
+}
+
+/// Spawn scrape job tasks from a previously prepared [`PreparedJobs`].
+///
+/// Infallible once [`prepare_jobs`] succeeded and touches no secret/CA files.
+#[must_use]
+pub fn spawn_prepared_jobs(
+    prepared: PreparedJobs,
+    remote_write: &RemoteWriteHandle,
+    shutdown: &watch::Receiver<bool>,
+    track_staleness: bool,
+) -> Vec<JoinHandle<()>> {
+    let body_pool = Arc::new(BodyBufferPool::default());
+    let mut handles = Vec::with_capacity(prepared.jobs.len());
+    for job in prepared.jobs {
+        handles.push(tokio::spawn(run_job(
+            job.job,
+            prepared.global.clone(),
+            job.client,
+            job.http,
+            Arc::clone(&body_pool),
+            Arc::clone(&prepared.external_labels),
+            remote_write.clone(),
+            shutdown.clone(),
+            track_staleness,
+        )));
+    }
+    if prepared.http_clients > 0 {
+        debug!(
+            jobs = handles.len(),
+            http_clients = prepared.http_clients,
+            "scrape jobs initialized with shared HTTP clients"
+        );
+    }
+    handles
 }
 
 #[must_use]
@@ -152,20 +242,54 @@ pub fn spawn_jobs(
                 continue;
             }
         };
-        let job = Arc::new(job.clone());
-        let global = config.global.clone();
-        let remote_write = remote_write.clone();
-        let shutdown = shutdown.clone();
-        let external_labels = Arc::clone(&external_labels);
-        let body_pool = Arc::clone(&body_pool);
+        let credentials = match Credentials::resolve(
+            job.basic_auth.as_ref(),
+            job.authorization.as_ref(),
+            job.bearer_token.as_deref(),
+            job.bearer_token_file.as_deref(),
+        ) {
+            Ok(credentials) => credentials,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot resolve credentials; job disabled");
+                continue;
+            }
+        };
+        let timeout = job.timeout(&config.global);
+        let accept = match reqwest::header::HeaderValue::from_str(&accept_header(
+            &job.protocols(&config.global),
+            job.name_escaping(&config.global),
+        )) {
+            Ok(accept) => accept,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
+                continue;
+            }
+        };
+        let timeout_header = match reqwest::header::HeaderValue::from_str(&format!(
+            "{}",
+            timeout.as_secs_f64()
+        )) {
+            Ok(timeout_header) => timeout_header,
+            Err(err) => {
+                warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
+                continue;
+            }
+        };
+        let http = Arc::new(JobHttpConfig {
+            timeout,
+            accept,
+            timeout_header,
+            authorization: credentials.header_value().cloned(),
+        });
         handles.push(tokio::spawn(run_job(
-            job,
-            global,
+            Arc::new(job.clone()),
+            config.global.clone(),
             client,
-            body_pool,
-            external_labels,
-            remote_write,
-            shutdown,
+            http,
+            Arc::clone(&body_pool),
+            Arc::clone(&external_labels),
+            remote_write.clone(),
+            shutdown.clone(),
             track_staleness,
         )));
     }
@@ -190,50 +314,13 @@ async fn run_job(
     job: Arc<ScrapeConfig>,
     global: GlobalConfig,
     client: reqwest::Client,
+    http: Arc<JobHttpConfig>,
     body_pool: Arc<BodyBufferPool>,
     external_labels: Arc<[Label]>,
     remote_write: RemoteWriteHandle,
     mut shutdown: watch::Receiver<bool>,
     track_staleness: bool,
 ) {
-    let credentials = match Credentials::resolve(
-        job.basic_auth.as_ref(),
-        job.authorization.as_ref(),
-        job.bearer_token.as_deref(),
-        job.bearer_token_file.as_deref(),
-    ) {
-        Ok(credentials) => credentials,
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot resolve credentials; job disabled");
-            return;
-        }
-    };
-    let timeout = job.timeout(&global);
-    let accept = match reqwest::header::HeaderValue::from_str(&accept_header(
-        &job.protocols(&global),
-        job.name_escaping(&global),
-    )) {
-        Ok(accept) => accept,
-        Err(err) => {
-            warn!(job = job.job_name, %err, "cannot build Accept header; job disabled");
-            return;
-        }
-    };
-    let timeout_header =
-        match reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())) {
-            Ok(timeout_header) => timeout_header,
-            Err(err) => {
-                warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
-                return;
-            }
-        };
-    let http = Arc::new(JobHttpConfig {
-        timeout,
-        accept,
-        timeout_header,
-        authorization: credentials.header_value().cloned(),
-    });
-
     let (mut groups_rx, _sd_tasks) = crate::sd::watch(&job);
     // Running scrape loops keyed by target identity. On discovery change,
     // only removed targets are stopped (emitting staleness markers when
@@ -680,24 +767,22 @@ fn build_single_target(
     if !path.is_empty() && !path.starts_with('/') {
         path.insert(0, '/');
     }
-    let mut params: Vec<(String, String)> = Vec::new();
-    for label in &labels {
-        if let Some(param) = label.name.strip_prefix("__param_") {
-            params.push((param.to_owned(), label.value.to_string()));
-            // Preserve additional values from multi-valued `job.params` (index
-            // 1..), matching Prometheus where `__param_<k>` overrides only the
-            // first value.
-            if let Some(extra) = job.params.get(param) {
-                for v in extra.iter().skip(1) {
-                    params.push((param.to_owned(), v.clone()));
-                }
-            }
-        }
-    }
-    params.sort_by(|a, b| a.0.cmp(&b.0));
+    let params = build_target_params(&job.params, &labels);
     add_if_absent(&mut labels, "instance", &address);
 
     labels.retain(|label| !label.name.is_empty() && !label.name.starts_with("__"));
+    let name_validation = job.name_validation(global);
+    if let Some(invalid) = labels
+        .iter()
+        .find(|label| !name_validation.is_valid_label_name(&label.name))
+    {
+        warn!(
+            job = job.job_name,
+            label = %invalid.name,
+            "target has invalid label name for metric_name_validation_scheme; skipped"
+        );
+        return None;
+    }
     sort_labels(&mut labels);
 
     let (report_labels, report_name_pos) = build_report_labels(&labels, external_labels.as_ref());
@@ -737,6 +822,37 @@ fn build_single_target(
         external_labels: Arc::clone(external_labels),
         name_validation: job.name_validation(global),
     })
+}
+
+/// Build the sorted query-parameter list for a target, matching Prometheus's
+/// `Target.URL()`: start from `job_params` (preserving empty first values and
+/// multi-valued entries), then overlay any surviving post-relabel `__param_*`
+/// label onto index 0 (or insert a new entry).
+fn build_target_params(
+    job_params: &std::collections::HashMap<String, Vec<String>>,
+    labels: &[Label],
+) -> Vec<(String, String)> {
+    let mut params_map: std::collections::BTreeMap<String, Vec<String>> = job_params
+        .iter()
+        .filter(|(_, values)| !values.is_empty())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for label in labels {
+        if let Some(param) = label.name.strip_prefix("__param_") {
+            if let Some(existing) = params_map.get_mut(param) {
+                existing[0] = label.value.to_string();
+            } else {
+                params_map.insert(param.to_owned(), vec![label.value.to_string()]);
+            }
+        }
+    }
+    let mut params = Vec::new();
+    for (param, values) in params_map {
+        for value in values {
+            params.push((param.clone(), value));
+        }
+    }
+    params
 }
 
 /// Benchmark helper exposing [`build_targets`] without opening internal target
@@ -1946,7 +2062,6 @@ fn finalize_batch(batch: &mut SeriesBatch, target: &Target, scratch: &mut Scrape
                     .sym_hashes
                     .write_sym(&batch.arena, label.value, &mut hasher);
             }
-            hasher.write_u8(u8::from(histogram_idx != 0));
             hasher.finish()
         } else {
             0
@@ -3586,5 +3701,81 @@ relabel_configs:
             ..Default::default()
         });
         assert!(validate_jobs(&bad_cfg).is_err());
+    }
+
+    #[test]
+    fn build_targets_preserves_empty_first_param_and_skips_invalid_legacy_target_labels() {
+        let mut params = std::collections::HashMap::new();
+        params.insert("debug".to_owned(), vec![String::new()]);
+        params.insert(
+            "collect[]".to_owned(),
+            vec![String::new(), "cpu".to_owned(), "meminfo".to_owned()],
+        );
+        let job = ScrapeConfig {
+            job_name: "params-job".to_owned(),
+            params,
+            ..Default::default()
+        };
+        let global = GlobalConfig::default();
+        let groups = vec![TargetGroup {
+            targets: vec!["127.0.0.1:9100".to_owned()],
+            labels: std::collections::BTreeMap::new(),
+        }];
+        let targets = build_targets(&job, &global, &groups, &Arc::from([]), false);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].params,
+            vec![
+                ("collect[]".to_owned(), String::new()),
+                ("collect[]".to_owned(), "cpu".to_owned()),
+                ("collect[]".to_owned(), "meminfo".to_owned()),
+                ("debug".to_owned(), String::new()),
+            ]
+        );
+
+        // Under legacy validation, targets carrying non-legacy labels (e.g.
+        // from file_sd) must be skipped so invalid labels are not emitted on
+        // synthetic report series (`up`, etc.).
+        let legacy_job = ScrapeConfig {
+            job_name: "legacy-job".to_owned(),
+            metric_name_validation_scheme: Some(NameValidationScheme::Legacy),
+            ..Default::default()
+        };
+        let mut bad_labels = std::collections::BTreeMap::new();
+        bad_labels.insert("site.zone".to_owned(), "west".to_owned());
+        let bad_groups = vec![TargetGroup {
+            targets: vec!["127.0.0.1:9100".to_owned()],
+            labels: bad_labels,
+        }];
+        let targets = build_targets(&legacy_job, &global, &bad_groups, &Arc::from([]), false);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn staleness_histogram_to_float_transition_does_not_emit_colliding_stale_nan() {
+        let mut target = test_target();
+        target.protobuf.native_histograms = true;
+        let mut tracker = SeriesTracker::default();
+
+        // Scrape 1: protobuf native histogram `http_dur`.
+        let body1 = protobuf_body(&["http_dur"]);
+        let batch1 = simulate_body(&target, &body1, 1_000);
+        assert!(
+            tracker
+                .advance(&target, &batch1, Some(body1), 1_000)
+                .is_empty()
+        );
+
+        // Scrape 2: same sorted label set exposed as plain float series.
+        // Must NOT emit a conflicting StaleNaN marker for `http_dur` at 2_000.
+        let body2_text = "requests_total 2\nhttp_dur 42\n";
+        let batch2 = simulate_scrape(&target, body2_text, 2_000);
+        let markers = tracker
+            .advance(&target, &batch2, Some(retained(body2_text)), 2_000)
+            .to_timeseries();
+        assert!(
+            markers.is_empty(),
+            "float/histogram transition for identical labels must not emit StaleNaN: {markers:?}"
+        );
     }
 }

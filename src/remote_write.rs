@@ -133,15 +133,62 @@ impl RemoteWriteHandle {
     }
 }
 
+/// Pre-built remote-write endpoints ready to spawn without touching the
+/// filesystem again.
+///
+/// Building endpoints during config load / reload eliminates TOCTOU crashes
+/// when TLS CA or secret files change while the previous pipeline is draining.
+pub struct PreparedEndpoints(Vec<(Endpoint, usize)>);
+
+impl std::fmt::Debug for PreparedEndpoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedEndpoints")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+/// Construct and validate every configured remote-write endpoint (HTTP client,
+/// TLS/CA files, credentials, headers) without spawning background tasks.
+pub fn prepare(configs: &[RemoteWriteConfig]) -> anyhow::Result<PreparedEndpoints> {
+    let mut prepared = Vec::with_capacity(configs.len());
+    for config in configs {
+        prepared.push((Endpoint::new(config)?, queue_slots(config)));
+    }
+    Ok(PreparedEndpoints(prepared))
+}
+
 /// Validate that every configured remote-write endpoint can construct its HTTP
 /// client, TLS configuration (including CA files), and credentials without
-/// spawning background tasks. Used on config reload before accepting the new
-/// configuration.
+/// spawning background tasks.
 pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
-    for config in configs {
-        let _ = Endpoint::new(config)?;
-    }
+    let _ = prepare(configs)?;
     Ok(())
+}
+
+/// Spawn one sender task per previously prepared remote-write endpoint.
+///
+/// Infallible once [`prepare`] succeeded. Dropping all clones of the returned
+/// handle closes the queues; the tasks flush what they hold and exit — await
+/// the join handles for a clean shutdown.
+#[must_use]
+pub fn spawn_prepared(prepared: PreparedEndpoints) -> (RemoteWriteHandle, Vec<JoinHandle<()>>) {
+    let mut senders = Vec::with_capacity(prepared.0.len());
+    let mut tasks = Vec::with_capacity(prepared.0.len());
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
+    for (endpoint, slots) in prepared.0 {
+        let (tx, rx) = mpsc::channel(slots);
+        senders.push(tx);
+        tasks.push(tokio::spawn(endpoint.run(rx, close_rx.clone())));
+    }
+    (
+        RemoteWriteHandle {
+            senders,
+            dropped: Arc::new(AtomicU64::new(0)),
+            _close: Arc::new(close_tx),
+        },
+        tasks,
+    )
 }
 
 /// Spawn one sender task per remote-write endpoint.
@@ -152,23 +199,7 @@ pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
 pub fn spawn(
     configs: &[RemoteWriteConfig],
 ) -> anyhow::Result<(RemoteWriteHandle, Vec<JoinHandle<()>>)> {
-    let mut senders = Vec::with_capacity(configs.len());
-    let mut tasks = Vec::with_capacity(configs.len());
-    let (close_tx, close_rx) = tokio::sync::watch::channel(());
-    for config in configs {
-        let endpoint = Endpoint::new(config)?;
-        let (tx, rx) = mpsc::channel(queue_slots(config));
-        senders.push(tx);
-        tasks.push(tokio::spawn(endpoint.run(rx, close_rx.clone())));
-    }
-    Ok((
-        RemoteWriteHandle {
-            senders,
-            dropped: Arc::new(AtomicU64::new(0)),
-            _close: Arc::new(close_tx),
-        },
-        tasks,
-    ))
+    Ok(spawn_prepared(prepare(configs)?))
 }
 
 /// The queue is bounded in batches, but `queue_config.capacity` is in
@@ -800,21 +831,26 @@ impl HttpSender {
             // Remote-write 2.0 receivers report what they actually wrote;
             // a 2xx with fewer samples written than sent is a partial write
             // that would otherwise be silent (the failure mode of
-            // grafana/mimir#12622/#13576). Float samples and histograms are
-            // reported separately.
-            if self.protocol == ProtobufMessage::WriteRequestV2 {
+            // grafana/mimir#12622/#13576). On 2xx other than 202 Accepted,
+            // omitted written-count headers mean 0 written (also catching a
+            // legacy v1.0 receiver silently ignoring a v2.0 payload).
+            if self.protocol == ProtobufMessage::WriteRequestV2
+                && status != reqwest::StatusCode::ACCEPTED
+            {
                 for (header, sent, kind) in [
                     (&HEADER_SAMPLES_WRITTEN, sent.samples, "samples"),
                     (&HEADER_HISTOGRAMS_WRITTEN, sent.histograms, "histograms"),
                 ] {
+                    if sent == 0 {
+                        continue;
+                    }
                     let written = response
                         .headers()
                         .get(header)
                         .and_then(|value| value.to_str().ok())
-                        .and_then(|value| value.parse::<u64>().ok());
-                    if let Some(written) = written
-                        && written < sent
-                    {
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if written < sent {
                         warn!(
                             endpoint = self.name,
                             kind,
@@ -884,7 +920,11 @@ fn parse_imf_fixdate(text: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year: i64 = parts.next()?.parse().ok()?;
+    let year_str = parts.next()?;
+    if year_str.len() != 4 || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = year_str.parse().ok()?;
     let time = parts.next()?;
     if parts.next()? != "GMT" || parts.next().is_some() {
         return None;
@@ -893,7 +933,13 @@ fn parse_imf_fixdate(text: &str) -> Option<u64> {
     let hour: u64 = hms.next()?.parse().ok()?;
     let minute: u64 = hms.next()?.parse().ok()?;
     let second: u64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if hms.next().is_some()
+        || !(1970..=9999).contains(&year)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
     // Howard Hinnant's `days_from_civil` algorithm (UTC proleptic Gregorian).
@@ -904,7 +950,10 @@ fn parse_imf_fixdate(text: &str) -> Option<u64> {
     let d = u64::from(day);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + i64::try_from(doe).ok()? - 719_468;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(i64::try_from(doe).ok()?)?
+        .checked_sub(719_468)?;
     let secs = u64::try_from(days).ok()?.checked_mul(86_400)?;
     secs.checked_add(hour * 3600 + minute * 60 + second)
 }
@@ -2293,6 +2342,20 @@ queue_config:
             Some(Duration::ZERO)
         );
         assert_eq!(parse_retry_after("not-a-date", now), None);
+        // Out-of-range / overflowing years must return None instead of
+        // panicking.
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 100000000000000000 07:28:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 21 Jan -9223372036854775808 07:28:00 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 1969 07:28:00 GMT", now),
+            None
+        );
     }
 
     #[test]

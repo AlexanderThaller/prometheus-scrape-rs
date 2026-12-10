@@ -192,7 +192,7 @@ async fn handle_connection(
         } else {
             ("400 Bad Request", "Incomplete HTTP request.\n")
         };
-        return write_response(&mut stream, status, body, false).await;
+        return write_response(&mut stream, status, CONTENT_TYPE_TEXT, None, body, false).await;
     }
 
     let line_end = request
@@ -200,38 +200,86 @@ async fn handle_connection(
         .position(|&b| b == b'\r' || b == b'\n')
         .unwrap_or(request.len());
     let Ok(request_line) = std::str::from_utf8(&request[..line_end]) else {
-        return write_response(&mut stream, "400 Bad Request", "Bad request line.\n", false).await;
+        return write_response(
+            &mut stream,
+            "400 Bad Request",
+            CONTENT_TYPE_TEXT,
+            None,
+            "Bad request line.\n",
+            false,
+        )
+        .await;
     };
     let mut parts = request_line.split_whitespace();
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return write_response(&mut stream, "400 Bad Request", "Bad request line.\n", false).await;
+        return write_response(
+            &mut stream,
+            "400 Bad Request",
+            CONTENT_TYPE_TEXT,
+            None,
+            "Bad request line.\n",
+            false,
+        )
+        .await;
     };
     if !version.starts_with("HTTP/1.") {
         return write_response(
             &mut stream,
             "400 Bad Request",
+            CONTENT_TYPE_TEXT,
+            None,
             "Unsupported HTTP version.\n",
             false,
         )
         .await;
     }
-    let path = target.split('?').next().unwrap_or("");
+    let path = extract_request_path(target);
 
-    let (status, body) = route(method, path, state, lifecycle).await;
-    write_response(&mut stream, status, &body, method == "HEAD").await
+    let (status, content_type, allow, body) = route(method, path, state, lifecycle).await;
+    write_response(
+        &mut stream,
+        status,
+        content_type,
+        allow,
+        &body,
+        method == "HEAD",
+    )
+    .await
+}
+
+const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
+const CONTENT_TYPE_OPENMETRICS_OR_TEXT: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Extract the path component from either origin-form (`/-/healthy?x=1`) or
+/// RFC 9112 §3.2.2 absolute-form (`http://host:9090/-/healthy?x=1`) targets,
+/// matching the scheme case-insensitively while preserving the path's case.
+fn extract_request_path(target: &str) -> &str {
+    let without_query = target.split('?').next().unwrap_or("");
+    if let Some((scheme, after_scheme)) = without_query.split_once("://") {
+        let lower_scheme = scheme.to_lowercase();
+        if lower_scheme == "http" || lower_scheme == "https" {
+            return after_scheme
+                .find('/')
+                .map_or("/", |idx| &after_scheme[idx..]);
+        }
+    }
+    without_query
 }
 
 async fn write_response(
     stream: &mut TcpStream,
     status: &str,
+    content_type: &str,
+    allow: Option<&str>,
     body: &str,
     head_only: bool,
 ) -> std::io::Result<()> {
     let body_out = if head_only { "" } else { body };
+    let allow_header = allow.map_or_else(String::new, |methods| format!("allow: {methods}\r\n"));
     let response = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: \
+        "HTTP/1.1 {status}\r\n{allow_header}content-type: {content_type}\r\ncontent-length: \
          {}\r\nconnection: close\r\n\r\n{body_out}",
         body.len()
     );
@@ -244,39 +292,63 @@ async fn route(
     path: &str,
     state: &WebState,
     lifecycle: Option<&mpsc::Sender<LifecycleRequest>>,
-) -> (&'static str, String) {
+) -> (&'static str, &'static str, Option<&'static str>, String) {
     match (method, path) {
-        ("GET" | "HEAD", "/metrics") => ("200 OK", crate::telemetry::METRICS.render()),
-        ("GET" | "HEAD", "/-/healthy") => ("200 OK", "Healthy.\n".to_owned()),
+        ("GET" | "HEAD", "/metrics") => (
+            "200 OK",
+            CONTENT_TYPE_OPENMETRICS_OR_TEXT,
+            None,
+            crate::telemetry::METRICS.render(),
+        ),
+        ("GET" | "HEAD", "/-/healthy") => {
+            ("200 OK", CONTENT_TYPE_TEXT, None, "Healthy.\n".to_owned())
+        }
         ("GET" | "HEAD", "/-/ready") => {
             if state.ready.load(Ordering::Relaxed) {
-                ("200 OK", "Ready.\n".to_owned())
+                ("200 OK", CONTENT_TYPE_TEXT, None, "Ready.\n".to_owned())
             } else {
-                ("503 Service Unavailable", "Not ready.\n".to_owned())
+                (
+                    "503 Service Unavailable",
+                    CONTENT_TYPE_TEXT,
+                    None,
+                    "Not ready.\n".to_owned(),
+                )
             }
         }
         ("POST" | "PUT", "/-/reload") => {
-            lifecycle_request(
+            let (status, body) = lifecycle_request(
                 lifecycle,
                 LifecycleCommand::Reload,
                 "Configuration reloaded.\n",
             )
-            .await
+            .await;
+            (status, CONTENT_TYPE_TEXT, None, body)
         }
         ("POST" | "PUT", "/-/quit") => {
-            lifecycle_request(
+            let (status, body) = lifecycle_request(
                 lifecycle,
                 LifecycleCommand::Quit,
                 "Requesting termination.\n",
             )
-            .await
+            .await;
+            (status, CONTENT_TYPE_TEXT, None, body)
         }
-        ("GET" | "HEAD", "/-/reload" | "/-/quit") => (
+        (_, "/-/reload" | "/-/quit") => (
             "405 Method Not Allowed",
+            CONTENT_TYPE_TEXT,
+            Some("POST, PUT"),
             "Only POST or PUT requests allowed.\n".to_owned(),
+        ),
+        (_, "/metrics" | "/-/healthy" | "/-/ready") => (
+            "405 Method Not Allowed",
+            CONTENT_TYPE_TEXT,
+            Some("GET, HEAD"),
+            "Only GET or HEAD requests allowed.\n".to_owned(),
         ),
         _ => (
             "404 Not Found",
+            CONTENT_TYPE_TEXT,
+            None,
             "404 - this agent serves no web UI; probe endpoints are /-/healthy and /-/ready\n"
                 .to_owned(),
         ),
@@ -454,6 +526,70 @@ mod tests {
             "{text:?}"
         );
         assert!(rx.try_recv().is_err(), "oversized request must not reload");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metrics_content_type_absolute_form_and_method_not_allowed() -> anyhow::Result<()> {
+        let (addr, _server) = serve("127.0.0.1:0", Arc::new(WebState::default()), None).await?;
+
+        // `/metrics` must advertise Prometheus text format version 0.0.4.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(
+            text.contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+            "{text}"
+        );
+
+        // RFC 9112 §3.2.2 absolute-form target with mixed-case scheme.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(
+                b"GET HtTp://localhost:9090/-/healthy?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+
+        // Disallowed methods on known paths must return 405 with route-specific
+        // Allow header.
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"POST /-/healthy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(
+            text.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "{text}"
+        );
+        assert!(text.contains("allow: GET, HEAD\r\n"), "{text}");
+
+        let mut stream = TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"HEAD /-/reload HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        let (headers, body) = text.split_once("\r\n\r\n").expect("http headers");
+        assert!(
+            headers.starts_with("HTTP/1.1 405 Method Not Allowed"),
+            "{headers}"
+        );
+        assert!(headers.contains("allow: POST, PUT\r\n"), "{headers}");
+        assert!(body.is_empty(), "HEAD 405 must omit body, got {body:?}");
+
+        assert_eq!(request(addr, "POST", "/metrics").await.0, 405);
         Ok(())
     }
 }
