@@ -1080,7 +1080,11 @@ proptest! {
     ) {
         let anchored = AnchoredRegex::new(&pattern).expect("generated pattern is valid");
         // Prometheus compiles relabel regexes as `^(?s:...)$`: `.` matches `\n`.
-        let reference = regex::Regex::new(&format!("^(?s:{pattern})$")).expect("reference compiles");
+        let reference = regex::Regex::new(&format!(
+            "^(?s:{})$",
+            crate::relabel::go_regex_to_rust(&pattern)
+        ))
+        .expect("reference compiles");
         prop_assert_eq!(
             anchored.matches(&input),
             reference.is_match(&input),

@@ -228,15 +228,131 @@ fn classify(pattern: &str) -> PatternKind {
     PatternKind::General
 }
 
+/// Compiled-program size limit for relabel regexes. The `regex` crate's
+/// default (10 MiB) rejects realistic generated allowlists (a few thousand
+/// alternated metric names) that Go's RE2 port, which has no such limit,
+/// accepts.
+const RELABEL_REGEX_SIZE_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Translate a Go RE2 pattern (what Prometheus compiles) into an equivalent
+/// pattern for the `regex` crate.
+///
+/// The syntaxes mostly agree; the differences that matter for relabeling:
+/// - Go's `\d`, `\w`, `\s` and `\b` are ASCII-only, Rust's are Unicode-aware
+///   (`\d` would match `١`, `\w` would match `é`).
+/// - Go supports `\Q...\E` literal quoting; Rust rejects it.
+/// - Inside a bracket class, Go treats `[` (other than `[:name:]`), `&&` and
+///   `~~` literally; Rust reads them as nested classes / set operations.
+#[must_use]
+pub fn go_regex_to_rust(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains(['\\', '[']) {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars().peekable();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        if in_class {
+            match c {
+                '\\' => match chars.next() {
+                    Some('d') => out.push_str("0-9"),
+                    Some('w') => out.push_str("0-9A-Za-z_"),
+                    Some('s') => out.push_str(r"\t\n\f\r "),
+                    Some('D') => out.push_str("[^0-9]"),
+                    Some('W') => out.push_str("[^0-9A-Za-z_]"),
+                    Some('S') => out.push_str(r"[^\t\n\f\r ]"),
+                    Some(next) => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                    None => out.push('\\'),
+                },
+                '[' if chars.peek() == Some(&':') => {
+                    // POSIX class `[:alpha:]`: copy through the closing `:]`.
+                    out.push('[');
+                    let mut prev = '[';
+                    for inner in chars.by_ref() {
+                        out.push(inner);
+                        if prev == ':' && inner == ']' {
+                            break;
+                        }
+                        prev = inner;
+                    }
+                }
+                '[' | '&' | '~' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                ']' => {
+                    out.push(']');
+                    in_class = false;
+                }
+                _ => out.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\\' => match chars.next() {
+                Some('d') => out.push_str("[0-9]"),
+                Some('D') => out.push_str("[^0-9]"),
+                Some('w') => out.push_str("[0-9A-Za-z_]"),
+                Some('W') => out.push_str("[^0-9A-Za-z_]"),
+                Some('s') => out.push_str(r"[\t\n\f\r ]"),
+                Some('S') => out.push_str(r"[^\t\n\f\r ]"),
+                Some('b') => out.push_str(r"(?-u:\b)"),
+                Some('B') => out.push_str(r"(?-u:\B)"),
+                Some('Q') => {
+                    let mut literal = String::new();
+                    while let Some(q) = chars.next() {
+                        if q == '\\' && chars.peek() == Some(&'E') {
+                            chars.next();
+                            break;
+                        }
+                        literal.push(q);
+                    }
+                    out.push_str(&regex::escape(&literal));
+                }
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            '[' => {
+                out.push('[');
+                in_class = true;
+                if chars.peek() == Some(&'^') {
+                    out.push('^');
+                    chars.next();
+                }
+                // A `]` right after `[` / `[^` is a literal in both dialects.
+                if chars.peek() == Some(&']') {
+                    out.push_str(r"\]");
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn compile_go_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(RELABEL_REGEX_SIZE_LIMIT)
+        .build()
+}
+
 impl AnchoredRegex {
     pub fn new(pattern: &str) -> Result<Self, regex::Error> {
+        let translated = go_regex_to_rust(pattern);
         // Validate `pattern` independently first so unbalanced parentheses
         // (e.g. `foo)|(bar`) cannot prematurely close the `^(?s:...)$` group
         // and break anchoring.
-        let _ = regex::Regex::new(pattern)?;
+        let _ = compile_go_regex(&translated)?;
         Ok(Self {
             source: pattern.to_owned(),
-            regex: regex::Regex::new(&format!("^(?s:{pattern})$"))?,
+            regex: compile_go_regex(&format!("^(?s:{translated})$"))?,
             kind: classify(pattern),
         })
     }
@@ -1175,8 +1291,8 @@ fn apply_planned_transform(
                     .replacement
                     .push_str(&hash_mod(joined, config.modulus).to_compact_string());
             }
-            Action::Lowercase => scratch.replacement.push_str(&joined.to_lowercase()),
-            Action::Uppercase => scratch.replacement.push_str(&joined.to_uppercase()),
+            Action::Lowercase => scratch.replacement.push_str(&go_to_lower(joined)),
+            Action::Uppercase => scratch.replacement.push_str(&go_to_upper(joined)),
             _ => {}
         }
         interner.intern(arena, &scratch.replacement)
@@ -1204,11 +1320,11 @@ fn eval_transform(
             interner.intern(arena, &s)
         }
         Action::Lowercase => {
-            let s = arena.get(val_sym).to_lowercase();
+            let s = go_to_lower(arena.get(val_sym));
             interner.intern(arena, &s)
         }
         Action::Uppercase => {
-            let s = arena.get(val_sym).to_uppercase();
+            let s = go_to_upper(arena.get(val_sym));
             interner.intern(arena, &s)
         }
         _ => 0,
@@ -1848,14 +1964,14 @@ fn apply(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scratch) -> b
         Action::Lowercase => {
             let lowered = {
                 let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
-                joined.to_lowercase()
+                go_to_lower(joined)
             };
             set.set(&config.target_label, lowered);
         }
         Action::Uppercase => {
             let uppered = {
                 let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
-                joined.to_uppercase()
+                go_to_upper(joined)
             };
             set.set(&config.target_label, uppered);
         }
@@ -2055,6 +2171,49 @@ fn hash_mod(val: &str, modulus: u64) -> u64 {
     bytes.copy_from_slice(&digest[8..16]);
     let hash = u64::from_be_bytes(bytes);
     hash % modulus
+}
+
+/// Lowercase like Go's `strings.ToLower` (what Prometheus uses): each rune
+/// maps to exactly one rune, with no context-sensitive rules. Rust's
+/// `str::to_lowercase` instead applies full Unicode mappings, e.g. `İ` →
+/// `i̇` (two chars) and a word-final `Σ` → `ς`, which would produce
+/// different label values (and series) than Prometheus.
+fn go_to_lower(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_lowercase();
+    }
+    s.chars()
+        .map(|c| {
+            // U+0130 is the only char whose full lowercase mapping is more
+            // than one char; its simple mapping (Go's) is plain `i`.
+            if c == '\u{130}' {
+                return 'i';
+            }
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) => l,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+/// Uppercase like Go's `strings.ToUpper`: one rune to one rune. Chars whose
+/// full uppercase mapping expands (`ß` → `SS`, `ﬁ` → `FI`) have no simple
+/// mapping in Go and are kept as-is.
+fn go_to_upper(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_uppercase();
+    }
+    s.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3101,5 +3260,76 @@ mod tests {
                 "unbalanced pattern {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn regex_perl_classes_are_ascii_only_like_go() {
+        let digits = AnchoredRegex::new(r"\d+").unwrap();
+        assert!(digits.matches("123"));
+        assert!(!digits.matches("١٢٣"), "Go's \\d is ASCII-only");
+        let word = AnchoredRegex::new(r"\w+").unwrap();
+        assert!(word.matches("hello_42"));
+        assert!(!word.matches("héllo"), "Go's \\w is ASCII-only");
+        let space = AnchoredRegex::new(r"a\sb").unwrap();
+        assert!(space.matches("a b"));
+        assert!(!space.matches("a\u{a0}b"), "Go's \\s is ASCII-only");
+        let not_digit = AnchoredRegex::new(r"\D").unwrap();
+        assert!(not_digit.matches("١"));
+        let in_class = AnchoredRegex::new(r"[\d.]+").unwrap();
+        assert!(in_class.matches("1.2"));
+        assert!(!in_class.matches("١"));
+        let negated_in_class = AnchoredRegex::new(r"[\Dx]+").unwrap();
+        assert!(negated_in_class.matches("ab"));
+        assert!(!negated_in_class.matches("1"));
+        let boundary = AnchoredRegex::new(r".*\bfoo\b.*").unwrap();
+        assert!(boundary.matches("a foo b"));
+        assert!(boundary.matches("éfoo"), "é is not a word char in Go's \\b");
+    }
+
+    #[test]
+    fn regex_accepts_go_only_syntax() {
+        let quoted = AnchoredRegex::new(r"\Qa.b\E").unwrap();
+        assert!(quoted.matches("a.b"));
+        assert!(!quoted.matches("axb"));
+        let unterminated = AnchoredRegex::new(r"x\Q(y").unwrap();
+        assert!(unterminated.matches("x(y"));
+        let bracket = AnchoredRegex::new(r"[[]+").unwrap();
+        assert!(bracket.matches("[["));
+        let amp = AnchoredRegex::new(r"[a&&b]+").unwrap();
+        assert!(amp.matches("a&b"));
+        let posix = AnchoredRegex::new(r"[[:digit:]x]+").unwrap();
+        assert!(posix.matches("1x2"));
+        let leading_bracket = AnchoredRegex::new(r"[]a]+").unwrap();
+        assert!(leading_bracket.matches("]a"));
+        let escaped_backslash = AnchoredRegex::new(r"\\d").unwrap();
+        assert!(escaped_backslash.matches(r"\d"));
+    }
+
+    #[test]
+    fn regex_accepts_large_generated_allowlists() {
+        let names: Vec<String> = (0..10_000)
+            .map(|i| format!("metric_name_{i}_total"))
+            .collect();
+        let pattern = format!("({})", names.join("|"));
+        let regex = AnchoredRegex::new(&pattern).expect("large allowlist must compile");
+        assert!(regex.matches("metric_name_9999_total"));
+    }
+
+    #[test]
+    fn case_mapping_is_rune_by_rune_like_go() {
+        assert_eq!(super::go_to_lower("FOO_Bar"), "foo_bar");
+        assert_eq!(super::go_to_lower("İ"), "i");
+        assert_eq!(
+            super::go_to_lower("ΟΔΟΣ"),
+            "οδοσ",
+            "no final-sigma rule in Go"
+        );
+        assert_eq!(
+            super::go_to_upper("straße"),
+            "STRAßE",
+            "ß has no simple uppercase"
+        );
+        assert_eq!(super::go_to_upper("ﬁx"), "ﬁX");
+        assert_eq!(super::go_to_upper("éa"), "ÉA");
     }
 }

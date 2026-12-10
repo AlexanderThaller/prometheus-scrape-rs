@@ -2173,6 +2173,12 @@ fn finish_native_histogram(
         &histogram.positive_deltas,
         &histogram.positive_counts,
     )?;
+    check_integer_count(&histogram)?;
+    // Like Prometheus' protobuf parser (`Compact(0)`), drop empty buckets
+    // before anything else: client_golang pads small gaps with empty
+    // buckets, which would otherwise be sent on the wire and count against
+    // `native_histogram_bucket_limit`.
+    compact_empty_buckets(&mut histogram)?;
 
     if histogram.schema > SCHEMA_MAX {
         reduce_resolution(&mut histogram, SCHEMA_MAX)?;
@@ -2260,6 +2266,133 @@ fn validate_side(
         }
     }
     Ok(())
+}
+
+/// Prometheus' `Histogram.Validate` count check for integer histograms: the
+/// buckets plus the zero bucket must add up to `count` exactly (or at most
+/// `count` when `sum` is NaN). Receivers run the same check and reject the
+/// whole remote-write request otherwise. Float histograms are not checked,
+/// as upstream (rounding makes an exact comparison meaningless).
+fn check_integer_count(histogram: &Histogram) -> Result<(), String> {
+    let (HistogramCount::Int(count), HistogramCount::Int(zero_count)) =
+        (histogram.count, histogram.zero_count)
+    else {
+        return Ok(());
+    };
+    let mut total = zero_count;
+    for deltas in [&histogram.negative_deltas, &histogram.positive_deltas] {
+        let mut bucket = 0i64;
+        for delta in deltas {
+            // Non-negative and overflow-free: checked by `validate_side`.
+            bucket = bucket.saturating_add(*delta);
+            total = total
+                .checked_add(bucket.unsigned_abs())
+                .ok_or_else(|| "native histogram bucket counts overflow".to_owned())?;
+        }
+    }
+    if histogram.sum.is_nan() {
+        if total > count {
+            return Err(format!(
+                "native histogram has {total} observations in buckets, but sample_count is                  {count}"
+            ));
+        }
+    } else if total != count {
+        return Err(format!(
+            "native histogram has {total} observations in buckets, but sample_count is {count}"
+        ));
+    }
+    Ok(())
+}
+
+/// Remove empty buckets on both sides and re-cut the spans around them, like
+/// Prometheus' `Compact(0)`.
+fn compact_empty_buckets(histogram: &mut Histogram) -> Result<(), String> {
+    for side in [Side::Negative, Side::Positive] {
+        let (spans, deltas, counts) = match side {
+            Side::Negative => (
+                &mut histogram.negative_spans,
+                &mut histogram.negative_deltas,
+                &mut histogram.negative_counts,
+            ),
+            Side::Positive => (
+                &mut histogram.positive_spans,
+                &mut histogram.positive_deltas,
+                &mut histogram.positive_counts,
+            ),
+        };
+        if counts.is_empty() {
+            let mut absolute = Vec::with_capacity(deltas.len());
+            let mut count = 0i64;
+            for delta in deltas.iter() {
+                count = count.saturating_add(*delta);
+                absolute.push(count);
+            }
+            if !absolute.contains(&0) && spans.iter().all(|span| span.length > 0) {
+                continue;
+            }
+            let (new_spans, kept) = drop_empty_buckets(spans, &absolute, |c| c == 0)?;
+            *spans = new_spans;
+            deltas.clear();
+            let mut previous = 0i64;
+            for count in kept {
+                deltas.push(count - previous);
+                previous = count;
+            }
+        } else {
+            if !counts.contains(&0.0) && spans.iter().all(|span| span.length > 0) {
+                continue;
+            }
+            let (new_spans, kept) = drop_empty_buckets(spans, counts, |c| c == 0.0)?;
+            *spans = new_spans;
+            *counts = kept;
+        }
+    }
+    Ok(())
+}
+
+/// Keep only the buckets of `counts` (laid out by `spans`) for which
+/// `is_empty` is false, merging adjacent ones into the same span.
+fn drop_empty_buckets<T: Copy>(
+    spans: &[BucketSpan],
+    counts: &[T],
+    is_empty: impl Fn(T) -> bool,
+) -> Result<(Vec<BucketSpan>, Vec<T>), String> {
+    let mut out_spans: Vec<BucketSpan> = Vec::new();
+    let mut out_counts: Vec<T> = Vec::with_capacity(counts.len());
+    let mut counts = counts.iter();
+    let mut index = 0i64;
+    let mut last: Option<i64> = None;
+    let to_i32 =
+        |value: i64| i32::try_from(value).map_err(|_| format!("bucket index {value} out of range"));
+    for span in spans {
+        index += i64::from(span.offset);
+        for _ in 0..span.length {
+            let Some(&count) = counts.next() else {
+                return Err("spans cover more buckets than exposed".to_owned());
+            };
+            if !is_empty(count) {
+                match last {
+                    Some(previous) if previous + 1 == index => {
+                        if let Some(span) = out_spans.last_mut() {
+                            span.length += 1;
+                        }
+                    }
+                    Some(previous) => out_spans.push(BucketSpan {
+                        offset: to_i32(index - previous - 1)?,
+                        length: 1,
+                    }),
+                    None => out_spans.push(BucketSpan {
+                        offset: to_i32(index)?,
+                        length: 1,
+                    }),
+                }
+                out_counts.push(count);
+                last = Some(index);
+            }
+            index += 1;
+        }
+    }
+    Ok((out_spans, out_counts))
 }
 
 /// Merge buckets down to `target` (coarser than the current schema). Each
@@ -2831,6 +2964,71 @@ mod tests {
     }
 
     #[test]
+    fn empty_buckets_are_compacted_before_the_bucket_limit() -> Result<(), ParseError> {
+        // client_golang pads one-bucket gaps with empty buckets: index 2 is
+        // empty. Prometheus compacts it away, so 2 real buckets fit a limit
+        // of 2 without reducing the schema.
+        let exposed = dto::Histogram {
+            sample_count: Some(2),
+            sample_sum: Some(1.0),
+            schema: Some(0),
+            positive_span: vec![span(1, 3)],
+            positive_delta: vec![1, -1, 1],
+            ..dto::Histogram::default()
+        };
+        let options = Options {
+            bucket_limit: 2,
+            ..options()
+        };
+        let series = parse(&histogram_family(exposed.clone()), TS, options)?;
+        let batch = parse_batch(&histogram_family(exposed), TS, options)?;
+        assert_eq!(batch.to_timeseries(), series);
+        let histogram = series[0].histogram.as_deref().expect("native histogram");
+        assert_eq!(histogram.schema, 0);
+        assert_eq!(
+            histogram.positive_spans,
+            vec![
+                BucketSpan {
+                    offset: 1,
+                    length: 1
+                },
+                BucketSpan {
+                    offset: 1,
+                    length: 1
+                },
+            ]
+        );
+        assert_eq!(
+            absolute(&histogram.positive_spans, &histogram.positive_deltas),
+            [(1, 1), (3, 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn integer_histogram_count_must_match_its_buckets() {
+        let exposed = |sample_count, sample_sum| dto::Histogram {
+            sample_count: Some(sample_count),
+            sample_sum: Some(sample_sum),
+            zero_count: Some(1),
+            schema: Some(0),
+            positive_span: vec![span(0, 2)],
+            positive_delta: vec![1, 1],
+            ..dto::Histogram::default()
+        };
+        // 1 + 2 in buckets plus 1 in the zero bucket.
+        assert!(parse(&histogram_family(exposed(4, 1.0)), TS, options()).is_ok());
+        for bad in [exposed(5, 1.0), exposed(3, 1.0)] {
+            let err = parse(&histogram_family(bad.clone()), TS, options()).expect_err("mismatch");
+            assert!(err.to_string().contains("sample_count"), "{err}");
+            assert!(parse_batch(&histogram_family(bad), TS, options()).is_err());
+        }
+        // With a NaN sum, Prometheus only requires the count to be big enough.
+        assert!(parse(&histogram_family(exposed(5, f64::NAN)), TS, options()).is_ok());
+        assert!(parse(&histogram_family(exposed(3, f64::NAN)), TS, options()).is_err());
+    }
+
+    #[test]
     fn bucket_limit_reduces_resolution() -> Result<(), ParseError> {
         // Negative indices exercise the arithmetic shift: at schema 2,
         // -3..=0 and 1..=4 each fold into two buckets per step.
@@ -3334,7 +3532,7 @@ mod tests {
                 dto::MetricType::Histogram,
                 vec![dto::Metric {
                     histogram: Some(dto::Histogram {
-                        sample_count: Some(3),
+                        sample_count: Some(5),
                         sample_sum: Some(1.0),
                         schema: Some(schema),
                         positive_span: vec![dto::BucketSpan {
@@ -3384,7 +3582,9 @@ mod tests {
             dto::MetricType::Histogram,
             vec![dto::Metric {
                 histogram: Some(dto::Histogram {
-                    sample_count: Some(u64::MAX),
+                    // Buckets total 2 * i64::MAX: the count check passes, so
+                    // the error must come from the merge itself.
+                    sample_count: Some(u64::MAX - 1),
                     sample_sum: Some(1.0),
                     schema: Some(9),
                     positive_span: vec![dto::BucketSpan {
@@ -3430,7 +3630,9 @@ mod tests {
         let hist = owned[0].histogram.as_ref().expect("native histogram");
         assert_eq!(hist.count, HistogramCount::Float(0.0));
         assert_eq!(hist.zero_count, HistogramCount::Float(0.0));
-        assert_eq!(hist.positive_counts, vec![0.0]);
+        // The empty bucket is compacted away, as Prometheus does.
+        assert_eq!(hist.positive_counts, Vec::<f64>::new());
+        assert_eq!(hist.positive_spans, Vec::<BucketSpan>::new());
 
         // Negative and NaN float counts or zero_threshold must be rejected.
         let invalid_cases = [

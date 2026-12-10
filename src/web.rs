@@ -162,11 +162,21 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     // Read until end of headers; probe requests have no meaningful body.
     const MAX_HEADER_BYTES: usize = 8192;
+    // Probes send their headers at once. A client that has not finished them
+    // within this deadline is dropped, so idle or trickling connections
+    // cannot hold every connection slot (and starve the kubelet's liveness
+    // probe) for the whole per-connection timeout.
+    const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(1);
+    let header_deadline = tokio::time::Instant::now() + HEADER_READ_TIMEOUT;
     let mut request = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     let mut found_end = false;
     loop {
-        let n = stream.read(&mut chunk).await?;
+        let Ok(read) = tokio::time::timeout_at(header_deadline, stream.read(&mut chunk)).await
+        else {
+            return Ok(());
+        };
+        let n = read?;
         if n == 0 {
             break;
         }

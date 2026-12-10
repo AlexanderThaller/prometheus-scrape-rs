@@ -74,9 +74,7 @@ const REPORT_METRIC_NAMES: [&str; 5] = [
 /// pre-parsed header values while jobs with matching `TlsConfig` share one
 /// TLS root store, DNS resolver, and connection pool.
 struct JobHttpConfig {
-    timeout: Duration,
     accept: reqwest::header::HeaderValue,
-    timeout_header: reqwest::header::HeaderValue,
     authorization: Option<reqwest::header::HeaderValue>,
 }
 
@@ -133,7 +131,6 @@ pub fn prepare_jobs(config: &Config) -> anyhow::Result<PreparedJobs> {
             job.bearer_token_file.as_deref(),
         )
         .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err:#}", job.job_name))?;
-        let timeout = job.timeout(&config.global);
         let accept = reqwest::header::HeaderValue::from_str(&accept_header(
             &job.protocols(&config.global),
             job.name_escaping(&config.global),
@@ -144,19 +141,8 @@ pub fn prepare_jobs(config: &Config) -> anyhow::Result<PreparedJobs> {
                 job.job_name
             )
         })?;
-        let timeout_header =
-            reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64())).map_err(
-                |err| {
-                    anyhow::anyhow!(
-                        "scrape config {:?}: invalid timeout header: {err}",
-                        job.job_name
-                    )
-                },
-            )?;
         let http = Arc::new(JobHttpConfig {
-            timeout,
             accept,
-            timeout_header,
             authorization: credentials.header_value().cloned(),
         });
         jobs.push(PreparedJob {
@@ -254,7 +240,6 @@ pub fn spawn_jobs(
                 continue;
             }
         };
-        let timeout = job.timeout(&config.global);
         let accept = match reqwest::header::HeaderValue::from_str(&accept_header(
             &job.protocols(&config.global),
             job.name_escaping(&config.global),
@@ -265,20 +250,8 @@ pub fn spawn_jobs(
                 continue;
             }
         };
-        let timeout_header = match reqwest::header::HeaderValue::from_str(&format!(
-            "{}",
-            timeout.as_secs_f64()
-        )) {
-            Ok(timeout_header) => timeout_header,
-            Err(err) => {
-                warn!(job = job.job_name, %err, "cannot build scrape timeout header; job disabled");
-                continue;
-            }
-        };
         let http = Arc::new(JobHttpConfig {
-            timeout,
             accept,
-            timeout_header,
             authorization: credentials.header_value().cloned(),
         });
         handles.push(tokio::spawn(run_job(
@@ -523,7 +496,12 @@ struct Target {
     report_labels: Vec<Label>,
     /// Index in `report_labels` where `__name__` belongs to stay sorted.
     report_name_pos: usize,
+    /// From `__scrape_interval__` / `__scrape_timeout__` after target
+    /// relabeling (seeded with the job's values), as in Prometheus.
     interval: Duration,
+    timeout: Duration,
+    /// `X-Prometheus-Scrape-Timeout-Seconds` value for `timeout`.
+    timeout_header: reqwest::header::HeaderValue,
     honor_labels: bool,
     honor_timestamps: bool,
     sample_limit: u64,
@@ -559,12 +537,32 @@ impl Target {
     }
 }
 
+/// The job's scrape interval and timeout, formatted like Prometheus for the
+/// `__scrape_interval__` / `__scrape_timeout__` target labels.
+struct ScrapeDurationLabels {
+    interval: String,
+    timeout: String,
+}
+
+impl ScrapeDurationLabels {
+    fn new(job: &ScrapeConfig, global: &GlobalConfig) -> Self {
+        Self {
+            interval: crate::config::PromDuration::from_duration(job.interval(global)).to_string(),
+            timeout: crate::config::PromDuration::from_duration(job.timeout(global)).to_string(),
+        }
+    }
+}
+
+const SCRAPE_INTERVAL_LABEL: &str = "__scrape_interval__";
+const SCRAPE_TIMEOUT_LABEL: &str = "__scrape_timeout__";
+
 #[inline]
 fn initial_target_label<'a>(
     name: &str,
     address: &'a str,
     group: &'a TargetGroup,
     job: &'a ScrapeConfig,
+    durations: &'a ScrapeDurationLabels,
 ) -> &'a str {
     if name == "__address__" {
         return address;
@@ -578,6 +576,8 @@ fn initial_target_label<'a>(
         "job" => job.job_name.as_str(),
         "__scheme__" => job.scheme.as_str(),
         "__metrics_path__" => job.metrics_path.as_str(),
+        SCRAPE_INTERVAL_LABEL => durations.interval.as_str(),
+        SCRAPE_TIMEOUT_LABEL => durations.timeout.as_str(),
         _ => name
             .strip_prefix("__param_")
             .and_then(|param| job.params.get(param))
@@ -592,18 +592,19 @@ fn passes_initial_filter(
     address: &str,
     group: &TargetGroup,
     job: &ScrapeConfig,
+    durations: &ScrapeDurationLabels,
     join_buf: &mut compact_str::CompactString,
 ) -> bool {
     let val: &str = match rule.source_labels.as_slice() {
         [] => "",
-        [single] => initial_target_label(single, address, group, job),
+        [single] => initial_target_label(single, address, group, job, durations),
         many => {
             join_buf.clear();
             for (idx, src) in many.iter().enumerate() {
                 if idx > 0 {
                     join_buf.push_str(&rule.separator);
                 }
-                join_buf.push_str(initial_target_label(src, address, group, job));
+                join_buf.push_str(initial_target_label(src, address, group, job, durations));
             }
             join_buf.as_str()
         }
@@ -667,21 +668,21 @@ fn build_targets(
                 .map(|first| (format!("__param_{param}"), first.as_str()))
         })
         .collect();
+    let durations = ScrapeDurationLabels::new(job, global);
     let mut join_buf = compact_str::CompactString::default();
     let mut relabel_scratch = relabel::Scratch::default();
 
     for group in groups {
         if !group_filters
             .iter()
-            .all(|rule| passes_initial_filter(rule, "", group, job, &mut join_buf))
+            .all(|rule| passes_initial_filter(rule, "", group, job, &durations, &mut join_buf))
         {
             continue;
         }
         for address in &group.targets {
-            if !addr_filters
-                .iter()
-                .all(|rule| passes_initial_filter(rule, address, group, job, &mut join_buf))
-            {
+            if !addr_filters.iter().all(|rule| {
+                passes_initial_filter(rule, address, group, job, &durations, &mut join_buf)
+            }) {
                 debug!(job = job.job_name, address, "target dropped by relabeling");
                 continue;
             }
@@ -691,6 +692,7 @@ fn build_targets(
                 group,
                 address,
                 &job_params,
+                &durations,
                 remaining_relabels,
                 external_labels,
                 protobuf,
@@ -714,6 +716,7 @@ fn build_single_target(
     group: &TargetGroup,
     address: &str,
     job_params: &[(String, &str)],
+    durations: &ScrapeDurationLabels,
     remaining_relabels: &[RelabelConfig],
     external_labels: &Arc<[Label]>,
     protobuf: crate::protobuf::Options,
@@ -741,6 +744,15 @@ fn build_single_target(
     if !has_group_label("__metrics_path__") {
         labels.push(Label::new("__metrics_path__", job.metrics_path.as_str()));
     }
+    if !has_group_label(SCRAPE_INTERVAL_LABEL) {
+        labels.push(Label::new(
+            SCRAPE_INTERVAL_LABEL,
+            durations.interval.as_str(),
+        ));
+    }
+    if !has_group_label(SCRAPE_TIMEOUT_LABEL) {
+        labels.push(Label::new(SCRAPE_TIMEOUT_LABEL, durations.timeout.as_str()));
+    }
     for (param_label, first) in job_params {
         if !has_group_label(param_label) {
             labels.push(Label::new(param_label.as_str(), *first));
@@ -762,6 +774,13 @@ fn build_single_target(
         );
         return None;
     }
+    let (interval, timeout, timeout_header) = match target_durations(&labels) {
+        Ok(durations) => durations,
+        Err(err) => {
+            warn!(job = job.job_name, address, %err, "invalid target; skipped");
+            return None;
+        }
+    };
     let scheme = get_label(&labels, "__scheme__").to_owned();
     let mut path = get_label(&labels, "__metrics_path__").to_owned();
     if !path.is_empty() && !path.starts_with('/') {
@@ -786,6 +805,38 @@ fn build_single_target(
     sort_labels(&mut labels);
 
     let (report_labels, report_name_pos) = build_report_labels(&labels, external_labels.as_ref());
+    let (url, request_url) = target_url(&scheme, address, &path, &params);
+
+    Some(Target {
+        url,
+        params,
+        request_url,
+        labels,
+        report_labels,
+        report_name_pos,
+        interval,
+        timeout,
+        timeout_header,
+        honor_labels: job.honor_labels,
+        honor_timestamps: job.honor_timestamps,
+        sample_limit: job.sample_limit,
+        body_size_limit: job.body_size_limit.as_bytes(),
+        protobuf,
+        track_staleness,
+        metric_relabel_configs: job.metric_relabel_configs.clone(),
+        external_labels: Arc::clone(external_labels),
+        name_validation: job.name_validation(global),
+    })
+}
+
+/// The scrape URL (`scheme://host:port/path`, bracketing bare IPv6
+/// addresses) and, when it parses, the pre-built request URL with `params`.
+fn target_url(
+    scheme: &str,
+    address: String,
+    path: &str,
+    params: &[(String, String)],
+) -> (String, Option<reqwest::Url>) {
     let host_port = if address.contains(':')
         && !address.starts_with('[')
         && address.parse::<std::net::Ipv6Addr>().is_ok()
@@ -803,25 +854,43 @@ fn build_single_target(
         }
         parsed
     });
+    (url, request_url)
+}
 
-    Some(Target {
-        url,
-        params,
-        request_url,
-        labels,
-        report_labels,
-        report_name_pos,
-        interval: job.interval(global),
-        honor_labels: job.honor_labels,
-        honor_timestamps: job.honor_timestamps,
-        sample_limit: job.sample_limit,
-        body_size_limit: job.body_size_limit.as_bytes(),
-        protobuf,
-        track_staleness,
-        metric_relabel_configs: job.metric_relabel_configs.clone(),
-        external_labels: Arc::clone(external_labels),
-        name_validation: job.name_validation(global),
-    })
+/// Read the target's scrape interval and timeout back from the relabeled
+/// `__scrape_interval__` / `__scrape_timeout__` labels and validate them like
+/// Prometheus' `PopulateLabels`.
+fn target_durations(
+    labels: &[Label],
+) -> Result<(Duration, Duration, reqwest::header::HeaderValue), String> {
+    // Same ceiling as the config validation: `tokio::time::interval` and
+    // `Instant` arithmetic must not overflow.
+    const MAX_DURATION: Duration = Duration::from_hours(8760);
+    let parse = |name: &str, what: &str| {
+        let raw = get_label(labels, name);
+        let value = crate::config::PromDuration::parse(raw)
+            .map_err(|err| format!("error parsing scrape {what} {raw:?}: {err}"))?
+            .as_duration();
+        if value.is_zero() {
+            return Err(format!("scrape {what} cannot be 0"));
+        }
+        if value > MAX_DURATION {
+            return Err(format!("scrape {what} {raw:?} exceeds 365d"));
+        }
+        Ok(value)
+    };
+    let interval = parse(SCRAPE_INTERVAL_LABEL, "interval")?;
+    let timeout = parse(SCRAPE_TIMEOUT_LABEL, "timeout")?;
+    if timeout > interval {
+        return Err(format!(
+            "scrape timeout cannot be greater than scrape interval ({:?} > {:?})",
+            get_label(labels, SCRAPE_TIMEOUT_LABEL),
+            get_label(labels, SCRAPE_INTERVAL_LABEL)
+        ));
+    }
+    let header = reqwest::header::HeaderValue::from_str(&format!("{}", timeout.as_secs_f64()))
+        .map_err(|err| format!("invalid scrape timeout header: {err}"))?;
+    Ok((interval, timeout, header))
 }
 
 /// Build the sorted query-parameter list for a target, matching Prometheus's
@@ -1638,6 +1707,8 @@ impl BenchSeriesTracker {
             report_labels: Vec::new(),
             report_name_pos: 0,
             interval: Duration::from_secs(15),
+            timeout: Duration::from_secs(10),
+            timeout_header: reqwest::header::HeaderValue::from_static("10"),
             honor_labels: false,
             honor_timestamps: true,
             sample_limit: 0,
@@ -1871,15 +1942,17 @@ async fn fetch(
         builder
     };
     builder = builder
-        .timeout(http.timeout)
+        .timeout(target.timeout)
         .header(reqwest::header::ACCEPT, http.accept.clone())
-        .header(HEADER_SCRAPE_TIMEOUT, http.timeout_header.clone());
+        .header(HEADER_SCRAPE_TIMEOUT, target.timeout_header.clone());
     if let Some(auth) = &http.authorization {
         builder = builder.header(reqwest::header::AUTHORIZATION, auth.clone());
     }
     let mut response = builder.send().await?;
     let status = response.status();
-    if !status.is_success() {
+    // Like Prometheus, only 200 is a successful scrape: a 204 or 202 with an
+    // empty body must report `up=0`, not an empty-but-healthy target.
+    if status != reqwest::StatusCode::OK {
         anyhow::bail!("server returned HTTP {status}");
     }
     let format = BodyFormat::from_content_type(
@@ -1898,8 +1971,9 @@ async fn fetch(
     Ok(ScrapeBody { bytes, format })
 }
 
-/// Read the response body, refusing to buffer more than `limit` decoded bytes
-/// (`0` disables the limit).
+/// Read the response body, failing once it reaches `limit` decoded bytes
+/// (`0` disables the limit). As in Prometheus (`n >= bodySizeLimit`), a body
+/// of exactly `limit` bytes already fails.
 ///
 /// The body is streamed rather than taken with `Response::bytes()`: an
 /// announced `Content-Length` covers neither chunked nor gzipped responses, so
@@ -1919,9 +1993,9 @@ async fn read_body(
     let announced = response.content_length();
     if limit > 0
         && let Some(length) = announced
-        && length > limit
+        && length >= limit
     {
-        anyhow::bail!("response body is {length} bytes, over body_size_limit of {limit}");
+        anyhow::bail!("response body is {length} bytes, reaching body_size_limit of {limit}");
     }
 
     let hint = if last_body_len > 0 {
@@ -1935,7 +2009,7 @@ async fn read_body(
         .min(MAX_PREALLOCATED_BODY);
     let mut body = body_pool.checkout(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
-        if limit > 0 && (body.len() as u64).saturating_add(chunk.len() as u64) > limit {
+        if limit > 0 && (body.len() as u64).saturating_add(chunk.len() as u64) >= limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
         }
         body.extend_from_slice(&chunk);
@@ -2317,6 +2391,8 @@ pub(crate) fn finalize_for_test(
         report_labels,
         report_name_pos,
         interval: Duration::from_secs(15),
+        timeout: Duration::from_secs(10),
+        timeout_header: reqwest::header::HeaderValue::from_static("10"),
         honor_labels,
         honor_timestamps: true,
         sample_limit: 0,
@@ -2355,6 +2431,8 @@ pub(crate) fn run_staleness_sequence_for_test(
         report_labels,
         report_name_pos,
         interval: Duration::from_secs(15),
+        timeout: Duration::from_secs(10),
+        timeout_header: reqwest::header::HeaderValue::from_static("10"),
         honor_labels: false,
         honor_timestamps: true,
         sample_limit: 0,
@@ -2509,6 +2587,8 @@ mod tests {
             report_labels,
             report_name_pos,
             interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(10),
+            timeout_header: reqwest::header::HeaderValue::from_static("10"),
             honor_labels: false,
             honor_timestamps: true,
             sample_limit: 0,
@@ -3355,6 +3435,8 @@ relabel_configs:
             report_labels,
             report_name_pos,
             interval: Duration::from_secs(15),
+            timeout: Duration::from_secs(10),
+            timeout_header: reqwest::header::HeaderValue::from_static("10"),
             honor_labels: false,
             honor_timestamps: true,
             sample_limit: 0,
@@ -3578,6 +3660,9 @@ relabel_configs:
 
     #[tokio::test]
     async fn scrape_loop_cancels_inflight_scrape_on_target_removal() {
+        // nextest runs each test in its own process, so no other test has
+        // installed the rustls provider that `reqwest::Client::new()` needs.
+        crate::auth::ensure_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind listener");
@@ -3590,9 +3675,7 @@ relabel_configs:
         target.track_staleness = true;
 
         let http = Arc::new(JobHttpConfig {
-            timeout: Duration::from_secs(30),
             accept: reqwest::header::HeaderValue::from_static("text/plain"),
-            timeout_header: reqwest::header::HeaderValue::from_static("30"),
             authorization: None,
         });
         let (remote_write, _rw_tasks) = crate::remote_write::spawn(&[]).expect("noop remote_write");
@@ -3673,6 +3756,144 @@ relabel_configs:
         assert_eq!(get_label(&merged, "job"), "target_job");
         assert_eq!(get_label(&merged, "exported_job"), "orig");
         assert_eq!(get_label(&merged, "exported_exported_job"), "scraped_job");
+    }
+
+    #[test]
+    fn targets_take_interval_and_timeout_from_relabeled_labels() {
+        // The prometheus-community chart maps a pod annotation onto
+        // `__scrape_interval__`; Prometheus then scrapes that pod at it.
+        let config = crate::config::parse_yaml(
+            r"
+scrape_configs:
+  - job_name: pods
+    scrape_interval: 15s
+    relabel_configs:
+      - action: keep
+        source_labels: [__scrape_interval__]
+        regex: 15s
+      - source_labels: [__meta_interval]
+        regex: (.+)
+        target_label: __scrape_interval__
+      - source_labels: [__meta_timeout]
+        regex: (.+)
+        target_label: __scrape_timeout__
+",
+        )
+        .expect("valid config");
+        let job = &config.scrape_configs[0];
+        let group = |labels: &[(&str, &str)]| TargetGroup {
+            targets: vec!["10.0.0.1:8080".to_owned()],
+            labels: labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let groups = vec![
+            group(&[]),
+            group(&[("__meta_interval", "1m"), ("__meta_timeout", "30s")]),
+            // Invalid: timeout above interval, unparsable, and zero.
+            group(&[("__meta_interval", "5s")]),
+            group(&[("__meta_interval", "soon")]),
+            group(&[("__meta_timeout", "0s")]),
+        ];
+        let targets = build_targets(job, &config.global, &groups, &Arc::from([]), false);
+        let got: Vec<(Duration, Duration)> =
+            targets.iter().map(|t| (t.interval, t.timeout)).collect();
+        assert_eq!(
+            got,
+            [
+                (Duration::from_secs(15), Duration::from_secs(10)),
+                (Duration::from_secs(60), Duration::from_secs(30)),
+            ]
+        );
+        assert_eq!(targets[1].timeout_header, "30");
+        assert!(
+            targets
+                .iter()
+                .all(|t| t.labels.iter().all(|l| !l.name.starts_with("__"))),
+            "the duration labels are internal"
+        );
+
+        // Discovery-provided values win over the job's, and `keep` on the
+        // seeded value drops targets discovered with another interval.
+        let discovered = vec![group(&[("__scrape_interval__", "30s")])];
+        assert!(build_targets(job, &config.global, &discovered, &Arc::from([]), false).is_empty());
+    }
+
+    /// Serve one canned HTTP response and return the target URL.
+    async fn serve_once(response: &'static str) -> String {
+        use tokio::io::{
+            AsyncReadExt,
+            AsyncWriteExt,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf).await;
+            let _ = conn.write_all(response.as_bytes()).await;
+            let _ = conn.shutdown().await;
+        });
+        format!("http://{addr}/metrics")
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_only_200_and_enforces_the_exact_body_limit() {
+        crate::auth::ensure_crypto_provider();
+        let http = JobHttpConfig {
+            accept: reqwest::header::HeaderValue::from_static("text/plain"),
+            authorization: None,
+        };
+        let pool = Arc::new(BodyBufferPool::default());
+        let client = reqwest::Client::new();
+        let fetch_from = |response: &'static str, limit: u64| {
+            let client = client.clone();
+            let pool = Arc::clone(&pool);
+            let http = &http;
+            async move {
+                let mut target = test_target();
+                target.url = serve_once(response).await;
+                target.request_url = None;
+                target.body_size_limit = limit;
+                fetch(&target, &client, http, &pool, 0).await
+            }
+        };
+
+        // Prometheus fails anything but 200: an empty 204 is not a healthy
+        // target with zero series.
+        let err = fetch_from("HTTP/1.1 204 No Content\r\n\r\n", 0)
+            .await
+            .expect_err("204 must fail the scrape");
+        assert!(err.to_string().contains("204"), "{err}");
+
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nm 1\n";
+        assert!(fetch_from(ok, 5).await.is_ok());
+        // A body of exactly `body_size_limit` bytes already fails
+        // (`n >= bodySizeLimit` upstream).
+        assert!(fetch_from(ok, 4).await.is_err());
+    }
+
+    #[test]
+    fn prom_duration_formats_like_prometheus() {
+        for (ms, expected) in [
+            (0, "0s"),
+            (500, "500ms"),
+            (15_000, "15s"),
+            (90_000, "1m30s"),
+            (3_600_000, "1h"),
+            (86_400_000 * 14, "2w"),
+            (86_400_000 * 90, "90d"),
+            (86_400_000 * 365, "1y"),
+            (86_400_000 + 1, "1d1ms"),
+        ] {
+            assert_eq!(
+                crate::config::PromDuration::from_duration(Duration::from_millis(ms)).to_string(),
+                expected
+            );
+        }
     }
 
     #[test]

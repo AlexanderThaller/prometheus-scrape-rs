@@ -2,7 +2,10 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use prometheus_scrape_rs::relabel::AnchoredRegex;
+use prometheus_scrape_rs::relabel::{
+    AnchoredRegex,
+    go_regex_to_rust,
+};
 
 #[derive(Debug, Arbitrary)]
 struct FuzzInput {
@@ -17,8 +20,15 @@ fuzz_target!(|data: FuzzInput| {
     let Ok(anchored) = AnchoredRegex::new(&data.pattern) else {
         return;
     };
-    let reference =
-        regex::Regex::new(&format!("^(?:{})$", data.pattern)).expect("anchored compiled");
+    // Prometheus compiles relabel regexes as `^(?s:...)$`, translated from
+    // Go RE2 syntax the same way `AnchoredRegex::new` does.
+    let reference = regex::RegexBuilder::new(&format!(
+        "^(?s:{})$",
+        go_regex_to_rust(&data.pattern)
+    ))
+    .size_limit(256 * 1024 * 1024)
+    .build()
+    .expect("anchored compiled");
     assert_eq!(
         anchored.matches(&data.input),
         reference.is_match(&data.input)
