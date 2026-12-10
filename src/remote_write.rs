@@ -3018,13 +3018,15 @@ queue_config:
     async fn http_429_drops_the_batch_by_default() -> anyhow::Result<()> {
         crate::auth::ensure_crypto_provider();
         let (addr, requests, server) = scripted_receiver(&[TOO_MANY_REQUESTS, NO_CONTENT]).await?;
+        // The metrics are process-wide: under plain `cargo test` other tests
+        // may move them too, so only a lower bound is checked; the receiver's
+        // request count is this test's own.
         let failed = || {
             crate::telemetry::METRICS
                 .remote_write_failed_batches_total
                 .get()
         };
-        let retries = || crate::telemetry::METRICS.remote_write_retries_total.get();
-        let (failed_before, retries_before) = (failed(), retries());
+        let failed_before = failed();
         let (handle, tasks) = spawn(&[rate_limit_config(addr, false)?])?;
         handle.send_batch(1, SeriesBatch::from_timeseries(&[series("up", 1)]));
         drop(handle);
@@ -3032,9 +3034,9 @@ queue_config:
             tokio::time::timeout(Duration::from_secs(10), task).await??;
         }
         server.abort();
+        // One attempt, no retry.
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert_eq!(failed() - failed_before, 1);
-        assert_eq!(retries() - retries_before, 0);
+        assert!(failed() - failed_before >= 1);
         Ok(())
     }
 
@@ -3044,13 +3046,9 @@ queue_config:
         crate::auth::ensure_crypto_provider();
         let (addr, requests, server) =
             scripted_receiver(&[TOO_MANY_REQUESTS, TOO_MANY_REQUESTS, NO_CONTENT]).await?;
+        // Process-wide metric: only a lower bound (see the test above).
         let batches = || crate::telemetry::METRICS.remote_write_batches_total.get();
-        let failed = || {
-            crate::telemetry::METRICS
-                .remote_write_failed_batches_total
-                .get()
-        };
-        let (batches_before, failed_before) = (batches(), failed());
+        let batches_before = batches();
         let (handle, tasks) = spawn(&[rate_limit_config(addr, true)?])?;
         handle.send_batch(1, SeriesBatch::from_timeseries(&[series("up", 1)]));
         drop(handle);
@@ -3058,9 +3056,9 @@ queue_config:
             tokio::time::timeout(Duration::from_secs(10), task).await??;
         }
         server.abort();
+        // 429, 429, then accepted: the third attempt delivered the batch.
         assert_eq!(requests.load(Ordering::SeqCst), 3);
-        assert_eq!(batches() - batches_before, 1);
-        assert_eq!(failed() - failed_before, 0);
+        assert!(batches() - batches_before >= 1);
         Ok(())
     }
 

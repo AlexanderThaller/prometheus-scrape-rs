@@ -210,7 +210,7 @@ async fn run(args: &Args) -> anyhow::Result<()> {
     let (remote_tx, remote_rx) =
         tokio::sync::watch::channel(remote_writes.apply(pipeline.endpoints));
     let mut scrapes = scrape::ScrapeManager::new(remote_rx, args.staleness_enable_tracking);
-    scrapes.apply(pipeline.jobs).await;
+    scrapes.apply(pipeline.jobs, || {}).await;
     loop {
         let (monitor_stop_tx, monitor_stop_rx) = tokio::sync::watch::channel(false);
         let self_monitor = tokio::spawn(self_monitor_loop(
@@ -259,10 +259,15 @@ async fn run(args: &Args) -> anyhow::Result<()> {
         };
         info!("applying reloaded configuration");
         let next_pipeline = *next_pipeline;
-        // Swapping the handle drops the previous one, so removed or changed
-        // endpoints drain while their successors wait for them.
-        remote_tx.send_replace(remote_writes.apply(next_pipeline.endpoints));
-        scrapes.apply(next_pipeline.jobs).await;
+        // Changed and removed jobs stop first, then the handle is swapped:
+        // dropping the previous one lets removed or changed endpoints drain
+        // while their successors wait for them.
+        let endpoints = next_pipeline.endpoints;
+        scrapes
+            .apply(next_pipeline.jobs, || {
+                remote_tx.send_replace(remote_writes.apply(endpoints));
+            })
+            .await;
         config = next_pipeline.config;
     }
     info!("shutdown complete");
