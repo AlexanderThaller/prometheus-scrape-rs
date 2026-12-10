@@ -311,11 +311,22 @@ impl Config {
                 anyhow::bail!("found multiple remote_write configs with name {name:?}");
             }
         }
-        for (i, remote_write) in self.remote_write.iter().enumerate() {
+        // Go has no unset string: an empty name and an omitted one are the
+        // same config there.
+        let normalized: Vec<RemoteWriteConfig> = self
+            .remote_write
+            .iter()
+            .map(|remote_write| {
+                let mut remote_write = remote_write.clone();
+                remote_write.name = remote_write.name.filter(|name| !name.is_empty());
+                remote_write
+            })
+            .collect();
+        for (i, remote_write) in normalized.iter().enumerate() {
             remote_write.validate()?;
             // Like Prometheus' `WriteStorage.ApplyConfig`: two identical
             // entries would send every sample twice.
-            if self.remote_write[..i].contains(remote_write) {
+            if normalized[..i].contains(remote_write) {
                 anyhow::bail!(
                     "duplicate remote write configs are not allowed, found duplicate for URL: {}",
                     redact_url_str(&remote_write.url)
@@ -1855,6 +1866,14 @@ scrape_configs:
         .to_string();
         assert!(err.contains("duplicate remote write configs"), "{err}");
         assert!(!err.contains("secret"), "{err}");
+        // An empty name is the same as none.
+        let err = parse_yaml(
+            "remote_write:\n  - url: http://r/api/v1/write\n  - url: http://r/api/v1/write\n    \
+             name: ''\n",
+        )
+        .expect_err("must be rejected")
+        .to_string();
+        assert!(err.contains("duplicate remote write configs"), "{err}");
         // Same URL, different settings (e.g. one tenant each) is fine.
         parse_yaml(
             "remote_write:\n  - url: http://r/api/v1/write\n    headers: {X-Scope-OrgID: a}\n  \

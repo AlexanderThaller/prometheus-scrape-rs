@@ -337,7 +337,7 @@ fn read_file_sd(
     let mut seen_paths = HashSet::new();
     for config in configs {
         for pattern in &config.files {
-            let paths = match glob::glob(pattern) {
+            let paths = match glob::glob(&go_glob_pattern(pattern)) {
                 Ok(paths) => paths,
                 Err(err) => {
                     warn!(job, pattern, %err, "invalid file_sd glob pattern");
@@ -390,6 +390,27 @@ fn read_file_sd(
     groups
 }
 
+/// Adapt a `file_sd` pattern for the `glob` crate: Go's `filepath.Glob`
+/// treats a run of `*` within a name like a single `*`, while `glob` rejects
+/// a `**` that is not a whole path component. Config validation already
+/// limits the `*`s to the file name.
+fn go_glob_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains("**") {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let (dir, name) = pattern
+        .rfind('/')
+        .map_or(("", pattern), |slash| pattern.split_at(slash + 1));
+    let mut collapsed = String::with_capacity(pattern.len());
+    collapsed.push_str(dir);
+    for ch in name.chars() {
+        if !(ch == '*' && collapsed.ends_with('*') && collapsed.len() > dir.len()) {
+            collapsed.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(collapsed)
+}
+
 /// Parse a `file_sd` file (JSON parses as YAML). An empty file has no groups;
 /// a `null` list item is an error, as in Prometheus.
 fn parse_file_sd(contents: &str) -> anyhow::Result<Vec<TargetGroup>> {
@@ -403,6 +424,17 @@ fn parse_file_sd(contents: &str) -> anyhow::Result<Vec<TargetGroup>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_stars_in_file_sd_names_glob_like_go() {
+        assert_eq!(
+            go_glob_pattern("/etc/sd/targets**.json"),
+            "/etc/sd/targets*.json"
+        );
+        assert_eq!(go_glob_pattern("a***b*.yml"), "a*b*.yml");
+        assert_eq!(go_glob_pattern("/etc/sd/*.json"), "/etc/sd/*.json");
+        assert!(glob::Pattern::new(&go_glob_pattern("/etc/sd/targets**.json")).is_ok());
+    }
 
     #[test]
     fn file_sd_rejects_unknown_keys_and_null_items() {

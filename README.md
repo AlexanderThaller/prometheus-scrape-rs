@@ -123,8 +123,11 @@ drops native histograms; set both to ship them. Also as in Prometheus:
 - With native histograms off, protobuf bodies are still parsed and every
   histogram is converted to its classic series.
 - Native histograms are validated like Prometheus' `Histogram.Validate`
-  after `metric_relabel_configs`, so a histogram that relabeling drops never
-  fails the scrape; an invalid one that is kept does. That includes the
+  after `metric_relabel_configs`, so a histogram that relabeling drops does
+  not fail the scrape over its schema, counts or bucket limit; an invalid one
+  that is kept does. As in Prometheus' parser, only the span/bucket
+  consistency check (span lengths must add up to the bucket count) runs
+  while parsing, before relabeling. That includes the
   schema: only exponential schemas -4 to 8 are accepted. Finer schemas (9
   to 52, which Prometheus reserves) are only reduced by Prometheus when
   `native_histogram_min_bucket_factor` is set, which is not supported here,

@@ -1630,7 +1630,10 @@ impl SeriesTracker {
     /// cached (duplicate-free) scrape and this is one O(N) pass.
     fn drop_duplicate_series(&self, batch: &mut SeriesBatch) -> SeriesFingerprint {
         let fp = fingerprint_batch(batch);
-        if batch.series.len() < 2 || self.cache.fingerprint == Some(fp) {
+        // The fingerprint ignores timestamps and order, so with explicitly
+        // timestamped samples a match does not prove the batch is
+        // duplicate-free (`m 3 2000` + `m 4` matches `m 1` + `m 2 500`).
+        if batch.series.len() < 2 || (fp.explicit == 0 && self.cache.fingerprint == Some(fp)) {
             return fp;
         }
         let mut order: Vec<(u64, u32)> = batch
@@ -2998,6 +3001,27 @@ mod tests {
             external_labels,
             name_validation: NameValidationScheme::default(),
         }
+    }
+
+    #[test]
+    fn duplicates_after_an_explicit_timestamp_are_dropped_on_a_fingerprint_match() {
+        let target = test_target();
+        let mut tracker = SeriesTracker::new(false);
+        // Scrape 1: the plain sample comes first, so both are kept.
+        let mut first = simulate_scrape(&target, "m 1\nm 2 500\n", 1_000);
+        let fingerprint = tracker.drop_duplicate_series(&mut first);
+        assert_eq!(first.len(), 2);
+        tracker.advance_scrape(&target, &first, None, 1_000, true, Some(fingerprint));
+        // Scrape 2 has the same fingerprint, but the plain sample follows
+        // the timestamped one and must be dropped.
+        let mut second = simulate_scrape(&target, "m 3 2000\nm 4\n", 2_000);
+        tracker.drop_duplicate_series(&mut second);
+        let values: Vec<f64> = second
+            .to_timeseries()
+            .iter()
+            .map(|series| series.sample.value)
+            .collect();
+        assert_eq!(values, [3.0]);
     }
 
     #[test]
