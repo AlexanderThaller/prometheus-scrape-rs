@@ -2,8 +2,11 @@
 //! `OpenMetrics` 1.0 text ([`TextFormat`]).
 //!
 //! The two share their syntax; `OpenMetrics` differs in what the parser has
-//! to know: timestamps are seconds rather than milliseconds, and the body
-//! must end with `# EOF`. Exemplars are skipped in both.
+//! to know: timestamps are seconds rather than milliseconds, exemplars may
+//! follow them (and are skipped), labels must be separated by commas, and the
+//! body must end with `# EOF`. The Prometheus format follows upstream's
+//! `PromParser`: an optional comma between labels, integer-millisecond
+//! timestamps, and `# HELP` / `# TYPE` lines that must be well formed.
 //!
 //! The parser is single-pass and operates directly on the input bytes. It
 //! allocates only the output `String`s (metric names, label names, label
@@ -137,15 +140,18 @@ pub enum TextFormat {
 struct Timestamps {
     /// Use an exposed timestamp; otherwise it is only validated.
     honor: bool,
-    /// `OpenMetrics`: the token counts seconds.
-    seconds: bool,
+    /// `OpenMetrics`: a timestamp counts seconds, a `#` may start an exemplar
+    /// after it, and labels must be separated by commas. In the Prometheus
+    /// format a timestamp is a run of digits (milliseconds), nothing may
+    /// follow it, and the comma between labels is optional.
+    openmetrics: bool,
 }
 
 impl Timestamps {
     fn new(honor: bool, format: TextFormat) -> Self {
         Self {
             honor,
-            seconds: format == TextFormat::OpenMetrics,
+            openmetrics: format == TextFormat::OpenMetrics,
         }
     }
 }
@@ -255,6 +261,72 @@ impl FloatLabel {
             label.value = value;
         }
     }
+}
+
+/// Reject a `# HELP` or `# TYPE` line of the Prometheus text format that
+/// upstream's lexer and parser reject, failing the scrape as there:
+///
+/// - `# HELP` / `# TYPE` (each followed by whitespace) must be followed by a
+///   metric name: `[a-zA-Z_:][a-zA-Z0-9_:]*` or a quoted string;
+/// - a `TYPE` must be exactly `counter`, `gauge`, `histogram`, `summary` or
+///   `untyped`, after the single separator upstream drops (so trailing or
+///   doubled whitespace is an invalid type there too).
+///
+/// Any other comment is fine, including `#HELP` and `# HELPER`.
+#[cold]
+fn check_prometheus_metadata(line: &[u8], line_no: usize) -> Result<(), ParseError> {
+    let line = &line[line.iter().take_while(|&&b| is_space(b)).count()..];
+    let Some(rest) = line.strip_prefix(b"#").and_then(skip_required_space) else {
+        return Ok(());
+    };
+    let (kind, rest) = if let Some(rest) = rest.strip_prefix(b"HELP") {
+        ("HELP", rest)
+    } else if let Some(rest) = rest.strip_prefix(b"TYPE") {
+        ("TYPE", rest)
+    } else {
+        return Ok(());
+    };
+    let Some(rest) = skip_required_space(rest) else {
+        return Ok(());
+    };
+    let Some(text) = skip_metadata_name(rest) else {
+        return Err(ParseError::new(
+            line_no,
+            format!("expected metric name after {kind}"),
+        ));
+    };
+    if kind == "TYPE" {
+        let metric_type = text.get(1..).unwrap_or_default();
+        if !matches!(
+            metric_type,
+            b"counter" | b"gauge" | b"histogram" | b"summary" | b"untyped"
+        ) {
+            return Err(ParseError::new(
+                line_no,
+                format!(
+                    "invalid metric type {:?}",
+                    String::from_utf8_lossy(metric_type)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `bytes` past the metric name of a `# HELP` / `# TYPE` line as upstream's
+/// lexer reads it: a quoted string, or `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+fn skip_metadata_name(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.first() == Some(&b'"') {
+        return skip_type_name(bytes);
+    }
+    if !bytes.first().is_some_and(|&b| is_name_start(b, true)) {
+        return None;
+    }
+    let len = bytes
+        .iter()
+        .take_while(|&&b| is_name_continue(b, true))
+        .count();
+    Some(&bytes[len..])
 }
 
 /// `bytes` past at least one space or tab, or `None` if it starts with
@@ -503,6 +575,9 @@ pub fn parse_batch_with_labels(
         // line still goes to the line parser.
         if line_start >= end || bytes[line_start] == b'#' || is_space(bytes[line_start]) {
             let line = &bytes[line_start..end];
+            if format == TextFormat::Prometheus {
+                check_prometheus_metadata(line, line_no)?;
+            }
             if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
                 seen_eof = true;
             } else if let Some(kind) = FloatLabel::from_comment(line)
@@ -720,7 +795,8 @@ fn parse_prefixed_labels_into_batch<'a>(
         identity_end = i;
         prefix_bytes = &bytes[name_start..=last_quote_pos];
     } else {
-        let after_delim = finish_label_delimiter(bytes, next_i, end, ctx.line_no)?;
+        let after_delim =
+            finish_label_delimiter(bytes, next_i, end, ctx.line_no, !ctx.timestamps.openmetrics)?;
         if bytes[after_delim - 1] == b'}' {
             i = after_delim;
             identity_end = i;
@@ -963,7 +1039,7 @@ fn parse_labels_into_batch(
             if i < end && bytes[i] == b'}' {
                 return Ok((i + 1, unescaped_mask, last_quote_pos));
             }
-            i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+            i = finish_label_delimiter(bytes, i, end, ctx.line_no, !ctx.timestamps.openmetrics)?;
             if bytes[i - 1] == b'}' {
                 return Ok((i, unescaped_mask, last_quote_pos));
             }
@@ -979,7 +1055,7 @@ fn parse_labels_into_batch(
             unescaped_mask |= 1u64 << k;
         }
 
-        i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+        i = finish_label_delimiter(bytes, i, end, ctx.line_no, !ctx.timestamps.openmetrics)?;
         if bytes[i - 1] == b'}' {
             return Ok((i, unescaped_mask, last_quote_pos));
         }
@@ -1020,7 +1096,7 @@ fn parse_remaining_labels_into_batch(
         if unescaped && k <= DUPLICATE_SCAN_LINEAR_LIMIT {
             unescaped_mask |= 1u64 << k;
         }
-        i = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+        i = finish_label_delimiter(bytes, i, end, ctx.line_no, !ctx.timestamps.openmetrics)?;
         if bytes[i - 1] == b'}' {
             return Ok((i, unescaped_mask, last_quote_pos));
         }
@@ -1040,8 +1116,12 @@ fn parse_new_batch_label(
         let name = str_from(ctx.body, name_start, i);
         ctx.interner.intern(&mut ctx.batch.arena, name)
     } else if bytes[i] == b'"' {
-        let (sym, next) = parse_quoted_batch_name(ctx, i, end, "label")?;
+        let open = i;
+        let (sym, next, metric_name) = parse_quoted_batch_label_name(ctx, i, end)?;
         i = next;
+        if metric_name {
+            return Ok((i, false, open));
+        }
         sym
     } else {
         return Err(ParseError::new(
@@ -1168,6 +1248,9 @@ fn parse_quoted_batch_name(
 /// `name_start`. Of the previous-line hints it leaves only the raw prefix:
 /// that one compares bytes, so it holds for quoted names too, and it carries
 /// histogram buckets and label families, where repetition is.
+///
+/// Like upstream, the quoted name may come after labels too
+/// (`{label="v", "my.metric"}`); see [`parse_late_metric_name_into_batch`].
 #[cold]
 #[inline(never)]
 fn parse_quoted_metric_into_batch<'a>(
@@ -1181,17 +1264,17 @@ fn parse_quoted_metric_into_batch<'a>(
         i += 1;
     }
     if i >= end || bytes[i] != b'"' {
-        return Err(ParseError::new(ctx.line_no, "metric name not set"));
+        return parse_late_metric_name_into_batch(ctx, i, end);
     }
+    let first = i;
     let (metric_sym, next) = parse_quoted_batch_name(ctx, i, end, "metric")?;
     i = next;
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
-    if i < end && bytes[i] == b'=' {
-        // `{"label"="value"}`: the first quoted name names a label, so the
-        // series has no metric name.
-        return Err(ParseError::new(ctx.line_no, "metric name not set"));
+    if !ends_quoted_metric_name(bytes, i, end) {
+        // `{"label"="value", ...}`: the first quoted name names a label.
+        return parse_late_metric_name_into_batch(ctx, first, end);
     }
     ctx.batch.labels.push(LabelRef {
         name: ctx.metric_name_sym,
@@ -1201,7 +1284,8 @@ fn parse_quoted_metric_into_batch<'a>(
     let (mut i, unescaped_mask) = if i < end && bytes[i] == b'}' {
         (i + 1, 0)
     } else {
-        let after_delim = finish_label_delimiter(bytes, i, end, ctx.line_no)?;
+        let after_delim =
+            finish_label_delimiter(bytes, i, end, ctx.line_no, !ctx.timestamps.openmetrics)?;
         if bytes[after_delim - 1] == b'}' {
             (after_delim, 0)
         } else {
@@ -1228,6 +1312,79 @@ fn parse_quoted_metric_into_batch<'a>(
         identity_end,
         next_i: i,
     })
+}
+
+/// A brace-only line whose first entry is a label: the metric name, a quoted
+/// string not followed by `=`, may come later (`{a="1", "m"}`), as upstream
+/// allows. Until it does, `__name__` holds the empty string, which no quoted
+/// name can be. The line is not used as a prefix for the next one: its
+/// leading bytes do not hold its metric name.
+#[cold]
+#[inline(never)]
+fn parse_late_metric_name_into_batch<'a>(
+    ctx: &mut BatchLineCtx<'a, '_>,
+    first: usize,
+    end: usize,
+) -> Result<ParsedMetricLabels<'a>, ParseError> {
+    let bytes = ctx.body.as_bytes();
+    let unset = ctx.interner.intern(&mut ctx.batch.arena, "");
+    ctx.batch.labels.push(LabelRef {
+        name: ctx.metric_name_sym,
+        value: unset,
+    });
+    let (mut i, unescaped_mask, _) = parse_remaining_labels_into_batch(ctx, first, end, 0)?;
+    let metric_sym = ctx.batch.labels[ctx.label_start].value;
+    if metric_sym == unset {
+        return Err(ParseError::new(ctx.line_no, "metric name not set"));
+    }
+    let identity_end = i;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    Ok(ParsedMetricLabels {
+        metric_bytes: &[],
+        metric_sym,
+        unescaped_mask,
+        prefix_bytes: &[],
+        brace_bytes: &[],
+        identity_end,
+        next_i: i,
+    })
+}
+
+/// Whether a quoted string ending at `i` (spaces skipped) is a metric name
+/// rather than a label name: upstream takes it as one only when a `,` or the
+/// closing `}` follows; anything else must be a label's `=`.
+#[inline]
+fn ends_quoted_metric_name(bytes: &[u8], i: usize, end: usize) -> bool {
+    i < end && matches!(bytes[i], b',' | b'}')
+}
+
+/// Parse a quoted name inside the braces where a label name is expected,
+/// at the opening `"` in `bytes[open]`. Returns its symbol, the index past
+/// it, and whether it was this line's metric name instead: a `,` or `}`
+/// follows it, and none was set yet (see
+/// [`parse_late_metric_name_into_batch`]); it is recorded then.
+#[cold]
+#[inline(never)]
+fn parse_quoted_batch_label_name(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    open: usize,
+    end: usize,
+) -> Result<(u32, usize, bool), ParseError> {
+    let (sym, next) = parse_quoted_batch_name(ctx, open, end, "label")?;
+    let bytes = ctx.body.as_bytes();
+    let mut i = next;
+    while i < end && is_space(bytes[i]) {
+        i += 1;
+    }
+    let slot = ctx.label_start;
+    let metric_name = ends_quoted_metric_name(bytes, i, end)
+        && ctx.batch.arena.get(ctx.batch.labels[slot].value).is_empty();
+    if metric_name {
+        ctx.batch.labels[slot].value = sym;
+    }
+    Ok((sym, next, metric_name))
 }
 
 #[inline]
@@ -1389,6 +1546,9 @@ pub(crate) fn parse_with_options(
             && (first == b'#' || is_space(first))
         {
             let line = &bytes[line_start..end];
+            if format == TextFormat::Prometheus {
+                check_prometheus_metadata(line, line_no)?;
+            }
             if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
                 seen_eof = true;
             } else if let Some(kind) = FloatLabel::from_comment(line) {
@@ -1765,13 +1925,16 @@ fn parse_trailing(
     }
     let mut timestamp = default_timestamp_ms;
     let mut has_explicit_timestamp = false;
-    if i < end && bytes[i] != b'#' {
+    // Only `OpenMetrics` has exemplars (`# {...} v`); upstream's Prometheus
+    // text lexer rejects a `#` after the value or timestamp.
+    let exemplar = |i: usize| timestamps.openmetrics && bytes[i] == b'#';
+    if i < end && !exemplar(i) {
         let ts_start = i;
         while i < end && !is_space(bytes[i]) {
             i += 1;
         }
         let ts_tok = str_from(body, ts_start, i);
-        let parsed = if timestamps.seconds {
+        let parsed = if timestamps.openmetrics {
             parse_timestamp_seconds(ts_tok)
         } else {
             parse_timestamp(ts_tok)
@@ -1785,7 +1948,7 @@ fn parse_trailing(
             i += 1;
         }
     }
-    if i < end && bytes[i] != b'#' {
+    if i < end && !exemplar(i) {
         return Err(ParseError::new(
             line_no,
             format!("unexpected trailing content: {:?}", str_from(body, i, end)),
@@ -1889,6 +2052,7 @@ fn parse_line<'a>(
             prev_labels,
             prev.unescaped_mask,
             prev.quoted,
+            !timestamps.openmetrics,
         )?;
         i = next;
         unescaped_mask = mask;
@@ -2010,16 +2174,22 @@ fn parse_quoted_metric_line(
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
-    if i >= end || bytes[i] != b'"' {
-        return Err(ParseError::new(line_no, "metric name not set"));
-    }
-    let (metric_name, next) = parse_quoted_name(body, i, end, line_no, "metric")?;
-    i = next;
-    while i < end && is_space(bytes[i]) {
-        i += 1;
-    }
-    if i < end && bytes[i] == b'=' {
-        return Err(ParseError::new(line_no, "metric name not set"));
+    let first = i;
+    // The metric name if it comes first; otherwise, like upstream, it may
+    // follow the labels (`{a="1", "m"}`): `__name__` stays empty, which no
+    // quoted name can be, until `parse_quoted_label` finds it.
+    let mut metric_name = CompactString::const_new("");
+    if i < end && bytes[i] == b'"' {
+        let (name, next) = parse_quoted_name(body, i, end, line_no, "metric")?;
+        i = next;
+        while i < end && is_space(bytes[i]) {
+            i += 1;
+        }
+        if ends_quoted_metric_name(bytes, i, end) {
+            metric_name = name;
+        } else {
+            i = first;
+        }
     }
     let mut labels: Vec<Label> = Vec::with_capacity(12);
     labels.push(Label {
@@ -2027,12 +2197,39 @@ fn parse_quoted_metric_line(
         value: metric_name,
     });
     let mut unescaped_mask = 0;
-    if i < end && bytes[i] == b'}' {
+    if labels[0].value.is_empty() {
+        let (next, mask, _) = parse_labels(
+            body,
+            i,
+            end,
+            line_no,
+            &mut labels,
+            &[],
+            0,
+            true,
+            !timestamps.openmetrics,
+        )?;
+        i = next;
+        unescaped_mask = mask;
+        if labels[0].value.is_empty() {
+            return Err(ParseError::new(line_no, "metric name not set"));
+        }
+    } else if i < end && bytes[i] == b'}' {
         i += 1;
     } else {
-        i = finish_label_delimiter(bytes, i, end, line_no)?;
+        i = finish_label_delimiter(bytes, i, end, line_no, !timestamps.openmetrics)?;
         if bytes[i - 1] != b'}' {
-            let (next, mask, _) = parse_labels(body, i, end, line_no, &mut labels, &[], 0, true)?;
+            let (next, mask, _) = parse_labels(
+                body,
+                i,
+                end,
+                line_no,
+                &mut labels,
+                &[],
+                0,
+                true,
+                !timestamps.openmetrics,
+            )?;
             i = next;
             unescaped_mask = mask;
         }
@@ -2067,8 +2264,9 @@ fn parse_quoted_metric_line(
 
 /// Parse a whole label whose name is quoted (`"my.label"="value"`) at the
 /// opening `"` in `bytes[open]`, append it to `labels`, and return the index
-/// past the `,` or `}` that follows it. Kept out of [`parse_labels`]' loop so
-/// the unquoted path compiles exactly as before.
+/// past the `,` or `}` that follows it (or at the next label). A late metric
+/// name (`{a="1", "m"}`) is stored in `labels[0]` instead. Kept out of
+/// [`parse_labels`]' loop so the unquoted path compiles exactly as before.
 #[cold]
 #[inline(never)]
 fn parse_quoted_label(
@@ -2078,13 +2276,20 @@ fn parse_quoted_label(
     line_no: usize,
     labels: &mut Vec<Label>,
     seen: &mut Option<HashSet<CompactString>>,
+    comma_optional: bool,
 ) -> Result<usize, ParseError> {
     let bytes = body.as_bytes();
     let (name, mut i) = parse_quoted_name(body, open, end, line_no, "label")?;
-    check_label_name(&name, line_no, labels, seen.as_ref())?;
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
+    // A quoted string followed by `,` or `}` is the metric name, if the line
+    // has none yet (see `parse_quoted_metric_line`).
+    if ends_quoted_metric_name(bytes, i, end) && labels[0].value.is_empty() {
+        labels[0].value = name;
+        return finish_label_delimiter(bytes, i, end, line_no, comma_optional);
+    }
+    check_label_name(&name, line_no, labels, seen.as_ref())?;
     if i >= end || bytes[i] != b'=' {
         return Err(ParseError::new(
             line_no,
@@ -2107,7 +2312,7 @@ fn parse_quoted_label(
         value,
     });
     record_label_name(&name, labels, seen);
-    finish_label_delimiter(bytes, next, end, line_no)
+    finish_label_delimiter(bytes, next, end, line_no, comma_optional)
 }
 
 /// Parse a quoted name (text format 1.0.0) at the opening `"` in
@@ -2246,6 +2451,7 @@ fn parse_labels(
     prev_labels: &[Label],
     prev_unescaped: u64,
     prev_quoted: bool,
+    comma_optional: bool,
 ) -> Result<(usize, u64, bool), ParseError> {
     let bytes = body.as_bytes();
     let mut i = start;
@@ -2301,7 +2507,7 @@ fn parse_labels(
             if i < end && bytes[i] == b'}' {
                 return Ok((i + 1, unescaped_mask, quoted));
             }
-            i = finish_label_delimiter(bytes, i, end, line_no)?;
+            i = finish_label_delimiter(bytes, i, end, line_no, comma_optional)?;
             if bytes[i - 1] == b'}' {
                 return Ok((i, unescaped_mask, quoted));
             }
@@ -2313,7 +2519,7 @@ fn parse_labels(
         if !is_name_start(bytes[i], false) {
             if bytes[i] == b'"' {
                 quoted = true;
-                i = parse_quoted_label(body, i, end, line_no, labels, &mut seen)?;
+                i = parse_quoted_label(body, i, end, line_no, labels, &mut seen, comma_optional)?;
                 if bytes[i - 1] == b'}' {
                     return Ok((i, unescaped_mask, quoted));
                 }
@@ -2362,39 +2568,62 @@ fn parse_labels(
         }
         record_label_name(name, labels, &mut seen);
 
-        i = finish_label_delimiter(bytes, i, end, line_no)?;
+        i = finish_label_delimiter(bytes, i, end, line_no, comma_optional)?;
         if bytes[i - 1] == b'}' {
             return Ok((i, unescaped_mask, quoted));
         }
     }
 }
 
+/// Past the delimiter after a label value: a `,` or the closing `}` (with
+/// optional whitespace), or, if `comma_optional` (the Prometheus format), at
+/// the next label when there is no comma.
 #[inline]
 fn finish_label_delimiter(
     bytes: &[u8],
     mut i: usize,
     end: usize,
     line_no: usize,
+    comma_optional: bool,
 ) -> Result<usize, ParseError> {
     while i < end && is_space(bytes[i]) {
         i += 1;
     }
+    if i < end && matches!(bytes[i], b',' | b'}') {
+        return Ok(i + 1);
+    }
+    no_label_delimiter(bytes, i, end, line_no, comma_optional)
+}
+
+/// [`finish_label_delimiter`] when neither `,` nor `}` follows a label.
+#[cold]
+#[inline(never)]
+fn no_label_delimiter(
+    bytes: &[u8],
+    i: usize,
+    end: usize,
+    line_no: usize,
+    comma_optional: bool,
+) -> Result<usize, ParseError> {
     if i >= end {
         return Err(ParseError::new(
             line_no,
             "unterminated label set (expected '}')",
         ));
     }
-    match bytes[i] {
-        b',' | b'}' => Ok(i + 1),
-        other => Err(ParseError::new(
-            line_no,
-            format!(
-                "expected ',' or '}}' after label value, found {:?}",
-                other as char
-            ),
-        )),
+    // Upstream's Prometheus text parser makes the comma optional:
+    // `{a="1" b="2"}` and `{a="1"b="2"}` are two labels. Whatever follows is
+    // parsed as the next label (and rejected there if it is not one).
+    if comma_optional {
+        return Ok(i);
     }
+    Err(ParseError::new(
+        line_no,
+        format!(
+            "expected ',' or '}}' after label value, found {:?}",
+            bytes[i] as char
+        ),
+    ))
 }
 
 /// Parse a double-quoted label value starting at `bytes[open]` (the opening
@@ -2531,36 +2760,15 @@ fn parse_timestamp_seconds(tok: &str) -> Option<i64> {
     (ms.is_finite() && ms >= i64::MIN as f64 && ms < i64::MAX as f64).then_some(ms as i64)
 }
 
-/// Parse a timestamp token into milliseconds since the epoch.
-///
-/// Pragmatic `OpenMetrics` extension: a token containing `.`, `e`, or `E` is
-/// treated as floating-point seconds and converted to milliseconds (rounded).
-/// Otherwise it is parsed as an integer number of milliseconds.
+/// Parse a Prometheus text-format timestamp: an integer number of
+/// milliseconds since the epoch.
 fn parse_timestamp(tok: &str) -> Option<i64> {
-    if tok.is_empty() {
+    // Upstream lexes `[0-9]+` and parses it with `strconv.ParseInt`: no sign,
+    // no fraction, no exponent.
+    if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if tok.bytes().any(|b| b == b'.' || b == b'e' || b == b'E') {
-        let secs = tok.parse::<f64>().ok()?;
-        if !secs.is_finite() {
-            return None;
-        }
-        let ms = (secs * 1000.0).round();
-        // Guard against out-of-range conversions. `i64::MAX` rounds up to
-        // `2^63` in `f64`, so use `<` on the upper bound to reject `2^63`.
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_precision_loss,
-            reason = "range is checked before the cast; `< i64::MAX as f64` rejects 2^63"
-        )]
-        if ms >= i64::MIN as f64 && ms < i64::MAX as f64 {
-            Some(ms as i64)
-        } else {
-            None
-        }
-    } else {
-        tok.parse::<i64>().ok()
-    }
+    tok.parse::<i64>().ok()
 }
 
 /// Slice `bytes[start..end]` as `&str`, assuming ASCII/known-valid content
@@ -2752,20 +2960,30 @@ rpc_duration_seconds_count 2693
         let s = parse("m 1", TS, true)?;
         assert_eq!(s[0].sample.timestamp, TS);
 
-        // Negative.
-        let s = parse("m 1 -1000", TS, true)?;
-        assert_eq!(s[0].sample.timestamp, -1000);
-
-        // OpenMetrics float seconds -> ms.
-        let s = parse("m 1 1.5", TS, true)?;
-        assert_eq!(s[0].sample.timestamp, 1500);
-
-        let s = parse("m 1 1395066363.123", TS, true)?;
-        assert_eq!(s[0].sample.timestamp, 1_395_066_363_123);
-
-        // Scientific-notation seconds.
-        let s = parse("m 1 1.5e0", TS, true)?;
-        assert_eq!(s[0].sample.timestamp, 1500);
+        // Upstream lexes a timestamp as `[0-9]+` and parses it as an int64:
+        // a sign, fraction or exponent fails the scrape, even when the
+        // timestamp would be ignored.
+        for ts in [
+            "-1000",
+            "+1000",
+            "1.5",
+            "1395066363.123",
+            "1.5e0",
+            "1e3",
+            "9223372036854775808",
+        ] {
+            for honor in [true, false] {
+                let body = format!("m 1 {ts}\n");
+                let err = parse(&body, TS, honor).expect_err(ts);
+                assert!(err.message.contains("invalid timestamp"), "{ts}: {err}");
+                assert_eq!(
+                    parse_batch(&body, TS, honor).expect_err(ts).to_string(),
+                    err.to_string()
+                );
+            }
+        }
+        let s = parse("m 1 9223372036854775807", TS, true)?;
+        assert_eq!(s[0].sample.timestamp, i64::MAX);
 
         Ok(())
     }
@@ -2782,14 +3000,27 @@ rpc_duration_seconds_count 2693
 
     #[test]
     fn exemplar_suffix_ignored() -> Result<(), ParseError> {
-        // Exemplar after value.
-        let s = parse("m 1 # {trace_id=\"abc\"} 1.0", TS, true)?;
+        // OpenMetrics: an exemplar after the value, or the timestamp.
+        let s = parse_openmetrics("m 1 # {trace_id=\"abc\"} 1.0\n# EOF\n", TS, true)?;
         assert!((s[0].sample.value - 1.0).abs() < f64::EPSILON);
         assert_eq!(s[0].sample.timestamp, TS);
-
-        // Exemplar after value + timestamp.
-        let s = parse("m 1 1500 # {trace_id=\"abc\"} 1.0 1520", TS, true)?;
+        let s = parse_openmetrics("m 1 1.5 # {trace_id=\"abc\"} 1.0 1520\n# EOF\n", TS, true)?;
         assert_eq!(s[0].sample.timestamp, 1500);
+
+        // The Prometheus format has no exemplars: upstream rejects a `#`
+        // after the value or timestamp.
+        for body in [
+            "m 1 # {trace_id=\"abc\"} 1.0\n",
+            "m 1 1500 # {trace_id=\"abc\"} 1.0 1520\n",
+            "m 1 #\n",
+            "m{a=\"b\"} 1 1500 # comment\n",
+        ] {
+            let err = parse(body, TS, true).expect_err(body);
+            assert_eq!(
+                parse_batch(body, TS, true).expect_err(body).to_string(),
+                err.to_string()
+            );
+        }
         Ok(())
     }
 
@@ -3356,7 +3587,13 @@ z{le="1"} 1
             vec![("__name__", "z"), ("le", "1")],
             vec![("__name__", "z"), ("quantile", "1.0")],
         ];
-        let (series, _) = parse_both(body);
+        // The Prometheus format knows no `gaugehistogram` and rejects a
+        // `TYPE` without a type; an `untyped` normalizes nothing either.
+        assert!(parse(body, 0, true).is_err());
+        let prom_body = body
+            .replace("# TYPE gh gaugehistogram\n", "# TYPE gh untyped\n")
+            .replace("# TYPE x\n", "");
+        let (series, _) = parse_both(&prom_body);
         assert_eq!(series.iter().map(label_pairs).collect::<Vec<_>>(), want);
         let series = parse_both_openmetrics(&format!("{body}# EOF\n")).expect("parses");
         assert_eq!(series.iter().map(label_pairs).collect::<Vec<_>>(), want);
@@ -3754,9 +3991,11 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
 
     #[test]
     fn type_comment_with_trailing_space_and_no_kind_does_not_reset_float_label() {
-        let body = "# TYPE h histogram\n# TYPE incomplete \nh_bucket{le=\"1.00\"} 1\n";
-        let owned = parse(body, 0, true).expect("owned parses");
-        let batch = parse_batch(body, 0, true)
+        let body = "# TYPE h histogram\n# TYPE incomplete \nh_bucket{le=\"1.00\"} 1\n# EOF\n";
+        // The Prometheus format rejects the incomplete `TYPE` line.
+        assert!(parse(body, 0, true).is_err());
+        let owned = parse_openmetrics(body, 0, true).expect("owned parses");
+        let batch = parse_batch_openmetrics(body, 0, true)
             .expect("batch parses")
             .to_timeseries();
         assert_eq!(batch, owned);
@@ -3766,6 +4005,180 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
             .find(|l| l.name == "le")
             .map(|l| l.value.as_str());
         assert_eq!(le, Some("1.0"));
+    }
+
+    /// Both paths of both formats agree on `body`: the labels of every
+    /// series, or that it fails.
+    fn parse_all_paths(body: &str, openmetrics: bool) -> Option<Vec<Vec<(String, String)>>> {
+        let pairs = |series: &[TimeSeries]| -> Vec<Vec<(String, String)>> {
+            series
+                .iter()
+                .map(|s| {
+                    s.labels
+                        .iter()
+                        .map(|l| (l.name.to_string(), l.value.to_string()))
+                        .collect()
+                })
+                .collect()
+        };
+        let (owned, batch) = if openmetrics {
+            let body = format!("{body}# EOF\n");
+            (
+                parse_openmetrics(&body, TS, true),
+                parse_batch_openmetrics(&body, TS, true),
+            )
+        } else {
+            (parse(body, TS, true), parse_batch(body, TS, true))
+        };
+        match (owned, batch) {
+            (Ok(owned), Ok(batch)) => {
+                assert_eq!(batch.to_timeseries(), owned, "{body:?}");
+                Some(pairs(&owned))
+            }
+            (Err(owned), Err(batch)) => {
+                assert_eq!(owned.to_string(), batch.to_string(), "{body:?}");
+                None
+            }
+            (owned, batch) => panic!("{body:?}: owned {owned:?}, batch {batch:?}"),
+        }
+    }
+
+    /// Upstream's Prometheus text parser makes the comma between labels
+    /// optional; its `OpenMetrics` parser requires it.
+    #[test]
+    fn the_comma_between_labels_is_optional_in_the_prometheus_format() {
+        let ab = vec![vec![
+            ("__name__".to_owned(), "m".to_owned()),
+            ("a".to_owned(), "1".to_owned()),
+            ("b".to_owned(), "2".to_owned()),
+        ]];
+        for body in [
+            "m{a=\"1\" b=\"2\"} 1\n",
+            "m{a=\"1\"b=\"2\"} 1\n",
+            "m{a=\"1\"\tb=\"2\" } 1\n",
+            "m{a=\"1\" b=\"2\",} 1\n",
+            "m{\"a\"=\"1\" \"b\"=\"2\"} 1\n",
+            "{\"m\", a=\"1\" b=\"2\"} 1\n",
+        ] {
+            assert_eq!(parse_all_paths(body, false).as_ref(), Some(&ab), "{body:?}");
+            assert_eq!(parse_all_paths(body, true), None, "{body:?}");
+        }
+        assert_eq!(
+            parse_all_paths("m{a=\"1\" ,b=\"2\"} 1\n", false).as_ref(),
+            Some(&ab)
+        );
+        // Repeated lines exercise the previous-line fast paths.
+        let body = "m{a=\"1\" b=\"2\"} 1\nm{a=\"1\" b=\"3\"} 1\nm{a=\"1\" b=\"3\"c=\"4\"} \
+                    1\nm{a=\"1\",b=\"3\"} 1\n";
+        let series = parse_all_paths(body, false).expect("parses");
+        assert_eq!(series.len(), 4);
+        assert_eq!(series[2].len(), 4);
+        // Still rejected: a doubled comma, a bare word, a missing `=`.
+        for body in [
+            "m{a=\"1\",,b=\"2\"} 1\n",
+            "m{a=\"1\" b} 1\n",
+            "m{a=\"1\" 5=\"2\"} 1\n",
+            "m{a=\"1\" \"m\"} 1\n",
+        ] {
+            assert_eq!(parse_all_paths(body, false), None, "{body:?}");
+        }
+    }
+
+    /// Like upstream, a quoted string followed by `,` or `}` is the metric
+    /// name wherever it stands in the braces, once per series.
+    #[test]
+    fn a_quoted_metric_name_may_follow_the_labels() {
+        let m_a = vec![vec![
+            ("__name__".to_owned(), "m.x".to_owned()),
+            ("a".to_owned(), "1".to_owned()),
+        ]];
+        for openmetrics in [false, true] {
+            for body in [
+                "{a=\"1\", \"m.x\"} 1\n",
+                "{a=\"1\",\"m.x\",} 1\n",
+                "{\"a\"=\"1\", \"m.x\" } 1\n",
+            ] {
+                assert_eq!(
+                    parse_all_paths(body, openmetrics).as_ref(),
+                    Some(&m_a),
+                    "{body:?} {openmetrics}"
+                );
+            }
+            for body in [
+                // No name, or two.
+                "{a=\"1\"} 1\n",
+                "{} 1\n",
+                "{\"m\", \"n\"} 1\n",
+                "{a=\"1\", \"m\", \"n\"} 1\n",
+                "m{a=\"1\", \"n\"} 1\n",
+                // Not followed by `,` or `}`: a label name without `=`.
+                "{a=\"1\", \"m\" b=\"2\"} 1\n",
+                "{\"m\" a=\"1\"} 1\n",
+                // A late-named line is not a prefix for the next one.
+                "{a=\"1\", \"m\"} 1\n{a=\"2\"} 1\n",
+            ] {
+                assert_eq!(
+                    parse_all_paths(body, openmetrics),
+                    None,
+                    "{body:?} {openmetrics}"
+                );
+            }
+        }
+        // Mixed with the previous-line fast paths.
+        let body = "{a=\"1\", \"m\"} 1\n{a=\"1\", \"m\"} 2\n{\"m\", a=\"1\"} 3\nm{a=\"1\"} 4\n";
+        let series = parse_all_paths(body, false).expect("parses");
+        assert!(series.iter().all(|labels| labels
+            == &vec![
+                ("__name__".to_owned(), "m".to_owned()),
+                ("a".to_owned(), "1".to_owned()),
+            ]));
+    }
+
+    /// The `# HELP` / `# TYPE` lines upstream's Prometheus text parser
+    /// rejects fail the scrape; other comments never do.
+    #[test]
+    fn malformed_metadata_fails_a_prometheus_format_scrape() {
+        for line in [
+            "# TYPE m counter",
+            "# TYPE m gauge",
+            "# TYPE m histogram",
+            "# TYPE m summary",
+            "# TYPE m untyped",
+            "#\tTYPE\tm\tcounter",
+            "  # TYPE m counter",
+            "# TYPE \"m.x\" gauge",
+            "# TYPE \"m \\\" x\" gauge",
+            "# HELP m",
+            "# HELP m ",
+            "# HELP m any text, even # and {}",
+            "# HELP \"m.x\" help",
+            "# HELP",
+            "# HELPER m x",
+            "# TYPEX m x",
+            "#TYPE m nonsense",
+            "# some comment",
+            "#",
+        ] {
+            let body = format!("{line}\nm 1\n");
+            assert!(parse_all_paths(&body, false).is_some(), "{line:?}");
+        }
+        for line in [
+            "# TYPE m",
+            "# TYPE m ",
+            "# TYPE m unknown",
+            "# TYPE m gaugehistogram",
+            "# TYPE m Counter",
+            "# TYPE m counter ",
+            "# TYPE m  counter",
+            "# TYPE m.x gauge",
+            "# TYPE 1m gauge",
+            "# TYPE \"m gauge",
+            "# HELP 1m help",
+            "# HELP {m} help",
+        ] {
+            let body = format!("{line}\nm 1\n");
+            assert_eq!(parse_all_paths(&body, false), None, "{line:?}");
+        }
     }
 
     #[test]

@@ -213,7 +213,28 @@ fn arb_label_value() -> impl Strategy<Value = &'static str> {
     ])
 }
 
-fn arb_text_line() -> impl Strategy<Value = String> {
+/// A sample value as exporters spell them.
+fn arb_text_value() -> impl Strategy<Value = &'static str> {
+    prop::sample::select(&[
+        "0",
+        "-0",
+        "1",
+        "42.5",
+        "-123.456e-2",
+        "1e+10",
+        "+Inf",
+        "-Inf",
+        "Inf",
+        "NaN",
+        ".5",
+        "1.",
+        "0.0000000000000000000001",
+    ])
+}
+
+/// One sample line, possibly preceded by a `# TYPE` line, valid in the
+/// Prometheus text format, or in `OpenMetrics` if `openmetrics`.
+fn arb_text_line(openmetrics: bool) -> impl Strategy<Value = String> {
     let metric = prop::sample::select(&[
         "http_requests_total",
         "http_request_duration_seconds_bucket",
@@ -238,75 +259,74 @@ fn arb_text_line() -> impl Strategy<Value = String> {
     ]);
     // A `# TYPE` line before the sample switches which label values are
     // normalized, which the batch parser's label copying must respect.
-    let type_line = prop::option::of(prop::sample::select(&[
-        "histogram",
-        "summary",
-        "gauge",
-        "gaugehistogram",
-    ]));
-    let num = prop::sample::select(&[
-        "0",
-        "-0",
-        "1",
-        "42.5",
-        "-123.456e-2",
-        "1e+10",
-        "+Inf",
-        "-Inf",
-        "Inf",
-        "NaN",
-        ".5",
-        "1.",
-        "0.0000000000000000000001",
-    ]);
+    let type_line = prop::option::of(prop::sample::select(if openmetrics {
+        &["histogram", "summary", "gauge", "gaugehistogram"]
+    } else {
+        &["histogram", "summary", "gauge", "untyped"]
+    }));
+    let num = arb_text_value();
     (
         metric,
         prop_vec((key, val), 0..=5),
         prop::bool::ANY,
         num,
         prop::option::of(1_700_000_000_000i64..1_700_000_010_000i64),
-        prop::bool::ANY,
+        // Exemplars exist only in OpenMetrics; labels may omit the comma
+        // only in the Prometheus format.
+        prop::bool::ANY.prop_map(move |b| b && openmetrics),
         prop::bool::ANY,
         type_line,
+        prop::sample::select(if openmetrics {
+            &[","][..]
+        } else {
+            &[",", " ", "", " , "][..]
+        }),
     )
-        .prop_map(|(m, pairs, trailing_comma, n, ts, exemplar, crlf, kind)| {
-            let mut line = String::new();
-            if let Some(kind) = kind {
-                let _ = writeln!(line, "# TYPE {m} {kind}");
-            }
-            line.push_str(m);
-            let mut seen: Vec<&str> = Vec::new();
-            let mut deduped: Vec<(&str, &str)> = Vec::new();
-            for (k, v) in pairs {
-                if !seen.contains(&k) {
-                    seen.push(k);
-                    deduped.push((k, v));
+        .prop_map(
+            move |(m, pairs, trailing_comma, n, ts, exemplar, crlf, kind, sep)| {
+                let mut line = String::new();
+                if let Some(kind) = kind {
+                    let _ = writeln!(line, "# TYPE {m} {kind}");
                 }
-            }
-            if !deduped.is_empty() {
-                line.push('{');
-                for (i, (k, v)) in deduped.iter().enumerate() {
-                    if i > 0 {
+                line.push_str(m);
+                let mut seen: Vec<&str> = Vec::new();
+                let mut deduped: Vec<(&str, &str)> = Vec::new();
+                for (k, v) in pairs {
+                    if !seen.contains(&k) {
+                        seen.push(k);
+                        deduped.push((k, v));
+                    }
+                }
+                if !deduped.is_empty() {
+                    line.push('{');
+                    for (i, (k, v)) in deduped.iter().enumerate() {
+                        if i > 0 {
+                            line.push_str(sep);
+                        }
+                        let _ = write!(line, "{k}=\"{v}\"");
+                    }
+                    if trailing_comma {
                         line.push(',');
                     }
-                    let _ = write!(line, "{k}=\"{v}\"");
+                    line.push('}');
                 }
-                if trailing_comma {
-                    line.push(',');
+                line.push(' ');
+                line.push_str(n);
+                if let Some(ts) = ts {
+                    if openmetrics {
+                        // Seconds, with millisecond precision.
+                        let _ = write!(line, " {}.{:03}", ts / 1000, ts % 1000);
+                    } else {
+                        let _ = write!(line, " {ts}");
+                    }
                 }
-                line.push('}');
-            }
-            line.push(' ');
-            line.push_str(n);
-            if let Some(ts) = ts {
-                let _ = write!(line, " {ts}");
-            }
-            if exemplar {
-                line.push_str(" # {trace_id=\"abc\"} 0.5 1700000000.123");
-            }
-            line.push_str(if crlf { "\r\n" } else { "\n" });
-            line
-        })
+                if exemplar {
+                    line.push_str(" # {trace_id=\"abc\"} 0.5 1700000000.123");
+                }
+                line.push_str(if crlf { "\r\n" } else { "\n" });
+                line
+            },
+        )
 }
 
 fn arb_text_token_noise() -> impl Strategy<Value = String> {
@@ -650,10 +670,10 @@ proptest! {
 
     #[test]
     fn prop_text_parser_structured_owned_vs_batch(
-        lines in prop_vec(arb_text_line(), 1..=16),
+        (openmetrics, lines) in prop::bool::ANY
+            .prop_flat_map(|om| (Just(om), prop_vec(arb_text_line(om), 1..=16))),
         eof in prop::bool::ANY,
         honor_ts in prop::bool::ANY,
-        openmetrics in prop::bool::ANY,
     ) {
         let mut body = lines.concat();
         if eof {
@@ -1272,7 +1292,7 @@ proptest! {
 
     #[test]
     fn prop_finalize_batch_invariants_and_reference_parity(
-        lines in prop_vec(arb_text_line(), 1..=8),
+        lines in prop_vec(arb_text_line(false), 1..=8),
         target_pairs in prop_vec(
             (
                 prop::sample::select(&["job", "instance", "env", "pod"]),
