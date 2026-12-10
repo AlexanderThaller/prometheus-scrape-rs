@@ -72,6 +72,14 @@ scrape fails once the cap is passed. Unlike Prometheus, which defaults to no
 limit, the default here is 128MiB, so a compromised or broken target cannot
 push the agent out of memory.
 
+`file_sd_configs` watch the parent directory of every `files` pattern (inotify
+on Linux), as Prometheus does, so target changes apply within a fraction of a
+second, including atomic rename-replace and Kubernetes ConfigMap updates.
+`refresh_interval` (default `5m`) remains a periodic re-read as a fallback; if
+a directory cannot be watched (it does not exist yet, inotify limits), a
+warning is logged and discovery relies on that polling, retrying the watch on
+each refresh.
+
 ### Native histograms and protobuf scraping
 
 Native histograms are only exposed in the protobuf exposition format
