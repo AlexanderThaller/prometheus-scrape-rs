@@ -14,6 +14,8 @@
 #   integration/run.sh up      create the cluster, build + load the image, deploy
 #   integration/run.sh test    run the comparison tests against a running cluster
 #   integration/run.sh all     up, test, and down unless KEEP=1
+#   integration/run.sh usage [seconds]
+#                              measure each agent's CPU and memory (default 1800s)
 #   integration/run.sh reload  rebuild + reload only the agent image
 #   integration/run.sh down    delete the cluster container
 #   integration/run.sh kubectl ...   kubectl against the test cluster
@@ -23,7 +25,10 @@
 #   PRS_IMAGE          use this agent image instead of building one with Bazel
 #                      (must be pullable by the cluster, or present locally)
 #   KEEP=1             `all` leaves the cluster running afterwards
-#   WARMUP             seconds of data to collect before testing (default 180)
+#   WARMUP             seconds of data to collect before testing, and of agent
+#                      uptime before `usage` starts measuring (default 180)
+#   USAGE=<seconds>    `all` also measures CPU and memory for that long,
+#                      after the tests
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -170,6 +175,12 @@ run_tests() {
     cargo test --manifest-path "$here/Cargo.toml" --no-fail-fast -- --test-threads=4 "$@"
 }
 
+measure_usage() {
+  log "measuring agent CPU and memory for ${1:-1800}s"
+  DURATION="${1:-1800}" \
+    cargo run --quiet --manifest-path "$here/Cargo.toml" --bin usage
+}
+
 cluster_down() {
   log "removing $name"
   "$runtime" rm -f -v "$name" >/dev/null 2>&1 || :
@@ -190,19 +201,21 @@ case "$cmd" in
     reload_agents
     ;;
   test) run_tests "$@" ;;
+  usage) measure_usage "$@" ;;
   all)
     cluster_up
     image_up
     deploy
     status=0
     run_tests "$@" || status=$?
+    if [[ -n "${USAGE:-}" ]]; then measure_usage "$USAGE" || status=$?; fi
     if [[ "${KEEP:-0}" != 1 ]]; then cluster_down; fi
     exit "$status"
     ;;
   down) cluster_down ;;
   kubectl) kc "$@" ;;
   *)
-    sed -n '2,27p' "$0" >&2
+    sed -n '2,31p' "$0" >&2
     exit 2
     ;;
 esac
