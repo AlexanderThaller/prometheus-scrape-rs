@@ -41,6 +41,18 @@ struct Reading {
     rss: f64,
 }
 
+impl Reading {
+    /// Whether `later` was read from the same container run as `self`, so
+    /// their CPU counters can be subtracted.
+    #[expect(
+        clippy::float_cmp,
+        reason = "both start times are parsed from cAdvisor's exact text"
+    )]
+    fn same_lifetime(&self, later: &Reading) -> bool {
+        self.start_time == later.start_time && later.cpu_seconds >= self.cpu_seconds
+    }
+}
+
 #[derive(Debug, Default)]
 struct Samples {
     /// Seconds since the start, with the reading taken then.
@@ -73,11 +85,11 @@ fn main() {
                     let Some(reading) = readings.get(*agent) else {
                         continue;
                     };
-                    // A restarted container starts its CPU counter at zero
-                    // again, which would make the averages meaningless.
+                    // A restarted or replaced container starts a new CPU
+                    // counter, which would make the averages meaningless.
                     if s.readings
                         .last()
-                        .is_some_and(|(_, last)| reading.cpu_seconds < last.cpu_seconds)
+                        .is_some_and(|(_, last)| !last.same_lifetime(reading))
                     {
                         s.restarts_seen = true;
                     }
@@ -256,20 +268,25 @@ fn table(samples: &BTreeMap<&str, Samples>) -> String {
             let _ = writeln!(out, "| {agent} | no data | | | | |");
             continue;
         };
-        let avg_cpu = if t1 > t0 && !s.restarts_seen {
+        let avg_cpu = if s.restarts_seen {
+            "restarted".to_owned()
+        } else if t1 > t0 {
             format!(
                 "{:.0}",
                 (last.cpu_seconds - first.cpu_seconds) / (t1 - t0) * 1000.0
             )
         } else {
-            "restarted".to_owned()
+            "n/a".to_owned()
         };
+        // Only windows within one container run; with fewer than two
+        // readings there are none.
         let peak_cpu = s
             .readings
             .windows(2)
-            .filter(|w| w[1].1.cpu_seconds >= w[0].1.cpu_seconds && w[1].0 > w[0].0)
+            .filter(|w| w[0].1.same_lifetime(&w[1].1) && w[1].0 > w[0].0)
             .map(|w| (w[1].1.cpu_seconds - w[0].1.cpu_seconds) / (w[1].0 - w[0].0) * 1000.0)
-            .fold(f64::NAN, f64::max);
+            .reduce(f64::max)
+            .map_or_else(|| "n/a".to_owned(), |peak| format!("{peak:.0}"));
         let n = s.readings.len() as f64;
         let ws_avg = s.readings.iter().map(|(_, r)| r.working_set).sum::<f64>() / n;
         let ws_max = s
@@ -280,7 +297,7 @@ fn table(samples: &BTreeMap<&str, Samples>) -> String {
         let rss_max = s.readings.iter().map(|(_, r)| r.rss).fold(0.0, f64::max);
         let _ = writeln!(
             out,
-            "| {agent} | {avg_cpu} | {peak_cpu:.0} | {:.1} | {:.1} | {:.1} |",
+            "| {agent} | {avg_cpu} | {peak_cpu} | {:.1} | {:.1} | {:.1} |",
             mib(ws_avg),
             mib(ws_max),
             mib(rss_max)
@@ -311,5 +328,53 @@ container_start_time_seconds{container="agent",namespace="integration",pod="rs-r
         assert!((rs.rss - 2048.0).abs() < f64::EPSILON);
         assert!((rs.start_time - 1.7e9).abs() < f64::EPSILON);
         assert!((readings["prom-rw2"].working_set - 1_048_576.0).abs() < f64::EPSILON);
+    }
+
+    fn reading(start_time: f64, cpu_seconds: f64) -> Reading {
+        Reading {
+            cpu_seconds,
+            start_time,
+            ..Reading::default()
+        }
+    }
+
+    fn row<'a>(table: &'a str, agent: &str) -> Vec<&'a str> {
+        let line = table
+            .lines()
+            .find(|l| l.starts_with(&format!("| {agent} |")))
+            .expect("agent row");
+        line.split('|').map(str::trim).collect()
+    }
+
+    #[test]
+    fn cpu_needs_two_readings_from_one_container_run() {
+        let mut samples: BTreeMap<&str, Samples> =
+            AGENTS.iter().map(|a| (*a, Samples::default())).collect();
+        // One reading: no CPU rate, but no restart either.
+        samples.get_mut("rs-rw1").expect("agent").readings = vec![(0.0, reading(100.0, 1.0))];
+        // A restart whose new counter already exceeds the old one.
+        let restarted = samples.get_mut("rs-rw2").expect("agent");
+        restarted.readings = vec![(0.0, reading(100.0, 1.0)), (30.0, reading(120.0, 3.0))];
+        restarted.restarts_seen = true;
+        // Steady: 30ms of CPU per second, then 60.
+        samples.get_mut("prom-rw1").expect("agent").readings = vec![
+            (0.0, reading(100.0, 1.0)),
+            (10.0, reading(100.0, 1.3)),
+            (20.0, reading(100.0, 1.9)),
+        ];
+
+        let table = table(&samples);
+        assert_eq!(row(&table, "rs-rw1")[2..4], ["n/a", "n/a"]);
+        assert_eq!(row(&table, "rs-rw2")[2..4], ["restarted", "n/a"]);
+        assert_eq!(row(&table, "prom-rw1")[2..4], ["45", "60"]);
+        assert_eq!(row(&table, "prom-rw2")[2], "no data");
+        assert!(!table.contains("NaN"));
+    }
+
+    #[test]
+    fn a_new_start_time_is_a_new_lifetime() {
+        assert!(reading(100.0, 1.0).same_lifetime(&reading(100.0, 2.0)));
+        assert!(!reading(100.0, 1.0).same_lifetime(&reading(120.0, 2.0)));
+        assert!(!reading(100.0, 2.0).same_lifetime(&reading(100.0, 1.0)));
     }
 }
