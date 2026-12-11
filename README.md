@@ -280,6 +280,28 @@ ships for Prometheus itself.
   no residual musl penalty applies to this workload — a glibc base image
   would buy nothing measurable and cost the scratch image.
 
+## Resource usage
+
+Measured with the [integration suite](integration/README.md#resource-usage).
+Four agents scrape the same 17 targets in one k3s cluster: about 35,900
+series at a 15s interval, roughly 2,400 samples/s. Each container's cgroup
+was sampled every 30s for 30 minutes, starting after the agents had run for
+35 minutes. The `rw1` agents send remote-write 1.0 to Mimir and to
+ClickHouse; the `rw2` agents send remote-write 2.0 to Mimir only. Compare
+each rs agent against the Prometheus agent with the same suffix.
+
+| Agent | CPU avg (millicores) | CPU peak (millicores) | Working set avg (MiB) | Working set max (MiB) | RSS max (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| rs-rw1 | 4 | 7 | 99.7 | 110.1 | 106.4 |
+| rs-rw2 | 3 | 5 | 55.7 | 63.6 | 61.0 |
+| prom-rw1 (Prometheus v3.16.0 `--agent`) | 12 | 17 | 265.8 | 277.3 | 272.1 |
+| prom-rw2 (Prometheus v3.16.0 `--agent`) | 9 | 14 | 214.9 | 221.3 | 218.1 |
+
+The rs agents ran the PGO image CI published for commit `9d9bf1b`
+(`ghcr.io/alexanderthaller/prometheus-scrape-rs:main`). Every agent's memory
+rises over the first 20 minutes or so and then holds steady. For
+Prometheus, the working set includes the WAL's page cache.
+
 ## Known gaps vs. Prometheus agent mode
 
 - No WAL: samples buffered in memory only; a long remote-storage outage

@@ -12,6 +12,8 @@ KEEP=1 integration/run.sh all      # ... and leave the cluster running
 integration/run.sh up              # cluster + image + deploy (idempotent)
 integration/run.sh test            # run the tests against it
 integration/run.sh test series_match   # one test (cargo test filter)
+integration/run.sh usage 1800      # measure each agent's CPU and memory
+USAGE=1800 integration/run.sh all  # ... after the tests
 integration/run.sh reload          # rebuild the agent image, restart agents
 integration/run.sh kubectl -n integration get pods
 integration/run.sh down
@@ -89,3 +91,27 @@ curl -u default:integration http://127.0.0.1:28123/ \
 
 Ports are configurable with `API_PORT`, `MIMIR_PORT` and `CLICKHOUSE_PORT`
 (set them for `up` and `test` alike).
+
+## Resource usage
+
+`run.sh usage [seconds]` (default 1800) samples the kubelet's cAdvisor
+metrics every `SAMPLE_INTERVAL` seconds (default 30) and prints a Markdown
+table per agent: average CPU over the whole run, the highest CPU between two
+samples, average and maximum working set, and maximum RSS. These come from
+the containers' cgroups, so all four agents are measured the same way. The
+working set includes active page cache, which for Prometheus covers its WAL.
+It starts once every agent container has run for `WARMUP` seconds
+(default 180), so start-up is never included. `USAGE=<seconds> run.sh all`
+measures after the tests.
+
+The locally built image has no PGO. To measure the released, profile-guided
+build, load the image CI published:
+
+```sh
+PRS_IMAGE=ghcr.io/alexanderthaller/prometheus-scrape-rs:main integration/run.sh reload
+WARMUP=1800 integration/run.sh usage 1800
+```
+
+Memory keeps rising for about the first 20 minutes, so a longer `WARMUP`
+gives steady-state numbers. The latest results are in the main
+[README](../README.md#resource-usage).
