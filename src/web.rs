@@ -1,9 +1,10 @@
-//! Minimal HTTP endpoint for Kubernetes-style probes and the Prometheus
-//! lifecycle API.
+//! Minimal HTTP endpoint for Kubernetes-style probes, self-monitoring
+//! metrics, and the Prometheus lifecycle API.
 //!
 //! Serves exactly what an agent deployment needs and nothing more — no web
 //! UI, no TSDB endpoints, no TLS:
 //!
+//! - `GET /metrics`   — self-monitoring metrics in Prometheus text exposition
 //! - `GET /-/healthy` — liveness, always 200 while the process runs
 //! - `GET /-/ready`   — readiness, 200 once scraping has started
 //! - `POST /-/reload` — config reload (403 unless `--web.enable-lifecycle`)
@@ -13,6 +14,7 @@
 //! of tiny GET requests per second, not worth an HTTP framework dependency.
 
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     sync::{
         Arc,
@@ -51,12 +53,23 @@ use tracing::{
 /// Shared readiness flag and active-connection tracker for graceful shutdown.
 #[derive(Debug, Default)]
 pub struct WebState {
-    pub ready: AtomicBool,
+    ready: AtomicBool,
     active_connections: AtomicUsize,
     drained: Notify,
 }
 
 impl WebState {
+    /// Update the readiness flag reported by `GET /-/ready`.
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Relaxed);
+    }
+
+    /// Whether the agent has marked itself ready.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
     /// Wait up to `timeout` for all currently active HTTP responses (such as
     /// `POST /-/quit`) to finish writing and shutting down their sockets.
     pub async fn wait_idle(&self, timeout: Duration) {
@@ -78,9 +91,16 @@ impl WebState {
     }
 }
 
-struct ActiveConnGuard<'a>(&'a WebState);
+struct ActiveConnGuard(Arc<WebState>);
 
-impl Drop for ActiveConnGuard<'_> {
+impl ActiveConnGuard {
+    fn acquire(state: Arc<WebState>) -> Self {
+        state.active_connections.fetch_add(1, Ordering::AcqRel);
+        Self(state)
+    }
+}
+
+impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         if self.0.active_connections.fetch_sub(1, Ordering::Release) == 1 {
             self.0.drained.notify_waiters();
@@ -133,15 +153,13 @@ pub async fn serve(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            let state = Arc::clone(&state);
+            let guard = ActiveConnGuard::acquire(Arc::clone(&state));
             let lifecycle = lifecycle.clone();
-            state.active_connections.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _guard = ActiveConnGuard(&state);
                 let served = tokio::time::timeout(
                     Duration::from_secs(5),
-                    handle_connection(stream, &state, lifecycle.as_ref()),
+                    handle_connection(stream, &guard.0, lifecycle.as_ref()),
                 )
                 .await;
                 match served {
@@ -149,6 +167,7 @@ pub async fn serve(
                     Ok(Err(err)) => debug!(%peer, %err, "web connection error"),
                     Err(_) => debug!(%peer, "web connection timed out"),
                 }
+                drop(guard);
             });
         }
     });
@@ -180,8 +199,9 @@ async fn handle_connection(
         if n == 0 {
             break;
         }
+        let scan_from = request.len().saturating_sub(3);
         request.extend_from_slice(&chunk[..n]);
-        if request.windows(4).any(|w| w == b"\r\n\r\n") {
+        if request[scan_from..].windows(4).any(|w| w == b"\r\n\r\n") {
             found_end = true;
             break;
         }
@@ -194,15 +214,15 @@ async fn handle_connection(
         if request.is_empty() {
             return stream.shutdown().await;
         }
-        let (status, body) = if request.len() > MAX_HEADER_BYTES {
-            (
+        let response = if request.len() > MAX_HEADER_BYTES {
+            HttpResponse::text(
                 "431 Request Header Fields Too Large",
                 "Request header fields too large.\n",
             )
         } else {
-            ("400 Bad Request", "Incomplete HTTP request.\n")
+            HttpResponse::text("400 Bad Request", "Incomplete HTTP request.\n")
         };
-        return write_response(&mut stream, status, CONTENT_TYPE_TEXT, None, body, false).await;
+        return write_response(&mut stream, &response, false).await;
     }
 
     let line_end = request
@@ -212,10 +232,7 @@ async fn handle_connection(
     let Ok(request_line) = std::str::from_utf8(&request[..line_end]) else {
         return write_response(
             &mut stream,
-            "400 Bad Request",
-            CONTENT_TYPE_TEXT,
-            None,
-            "Bad request line.\n",
+            &HttpResponse::text("400 Bad Request", "Bad request line.\n"),
             false,
         )
         .await;
@@ -226,10 +243,7 @@ async fn handle_connection(
     else {
         return write_response(
             &mut stream,
-            "400 Bad Request",
-            CONTENT_TYPE_TEXT,
-            None,
-            "Bad request line.\n",
+            &HttpResponse::text("400 Bad Request", "Bad request line.\n"),
             false,
         )
         .await;
@@ -237,30 +251,46 @@ async fn handle_connection(
     if !version.starts_with("HTTP/1.") {
         return write_response(
             &mut stream,
-            "400 Bad Request",
-            CONTENT_TYPE_TEXT,
-            None,
-            "Unsupported HTTP version.\n",
+            &HttpResponse::text("400 Bad Request", "Unsupported HTTP version.\n"),
             false,
         )
         .await;
     }
     let path = extract_request_path(target);
 
-    let (status, content_type, allow, body) = route(method, path, state, lifecycle).await;
-    write_response(
-        &mut stream,
-        status,
-        content_type,
-        allow,
-        &body,
-        method == "HEAD",
-    )
-    .await
+    let response = route(method, path, state, lifecycle).await;
+    write_response(&mut stream, &response, method == "HEAD").await
 }
 
 const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
 const CONTENT_TYPE_OPENMETRICS_OR_TEXT: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+struct HttpResponse {
+    status: &'static str,
+    content_type: &'static str,
+    allow: Option<&'static str>,
+    body: Cow<'static, str>,
+}
+
+impl HttpResponse {
+    const fn text(status: &'static str, body: &'static str) -> Self {
+        Self {
+            status,
+            content_type: CONTENT_TYPE_TEXT,
+            allow: None,
+            body: Cow::Borrowed(body),
+        }
+    }
+
+    const fn method_not_allowed(allow: &'static str, body: &'static str) -> Self {
+        Self {
+            status: "405 Method Not Allowed",
+            content_type: CONTENT_TYPE_TEXT,
+            allow: Some(allow),
+            body: Cow::Borrowed(body),
+        }
+    }
+}
 
 /// Extract the path component from either origin-form (`/-/healthy?x=1`) or
 /// RFC 9112 §3.2.2 absolute-form (`http://host:9090/-/healthy?x=1`) targets,
@@ -280,20 +310,21 @@ fn extract_request_path(target: &str) -> &str {
 
 async fn write_response(
     stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    allow: Option<&str>,
-    body: &str,
+    response: &HttpResponse,
     head_only: bool,
 ) -> std::io::Result<()> {
-    let body_out = if head_only { "" } else { body };
-    let allow_header = allow.map_or_else(String::new, |methods| format!("allow: {methods}\r\n"));
-    let response = format!(
-        "HTTP/1.1 {status}\r\n{allow_header}content-type: {content_type}\r\ncontent-length: \
-         {}\r\nconnection: close\r\n\r\n{body_out}",
-        body.len()
+    let body_out = if head_only { "" } else { &response.body };
+    let allow_header = response
+        .allow
+        .map_or_else(String::new, |methods| format!("allow: {methods}\r\n"));
+    let wire = format!(
+        "HTTP/1.1 {}\r\n{allow_header}content-type: {}\r\ncontent-length: {}\r\nconnection: \
+         close\r\n\r\n{body_out}",
+        response.status,
+        response.content_type,
+        response.body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
+    stream.write_all(wire.as_bytes()).await?;
     stream.shutdown().await
 }
 
@@ -302,65 +333,47 @@ async fn route(
     path: &str,
     state: &WebState,
     lifecycle: Option<&mpsc::Sender<LifecycleRequest>>,
-) -> (&'static str, &'static str, Option<&'static str>, String) {
+) -> HttpResponse {
     match (method, path) {
-        ("GET" | "HEAD", "/metrics") => (
-            "200 OK",
-            CONTENT_TYPE_OPENMETRICS_OR_TEXT,
-            None,
-            crate::telemetry::METRICS.render(),
-        ),
-        ("GET" | "HEAD", "/-/healthy") => {
-            ("200 OK", CONTENT_TYPE_TEXT, None, "Healthy.\n".to_owned())
-        }
+        ("GET" | "HEAD", "/metrics") => HttpResponse {
+            status: "200 OK",
+            content_type: CONTENT_TYPE_OPENMETRICS_OR_TEXT,
+            allow: None,
+            body: Cow::Owned(crate::telemetry::METRICS.render()),
+        },
+        ("GET" | "HEAD", "/-/healthy") => HttpResponse::text("200 OK", "Healthy.\n"),
         ("GET" | "HEAD", "/-/ready") => {
-            if state.ready.load(Ordering::Relaxed) {
-                ("200 OK", CONTENT_TYPE_TEXT, None, "Ready.\n".to_owned())
+            if state.is_ready() {
+                HttpResponse::text("200 OK", "Ready.\n")
             } else {
-                (
-                    "503 Service Unavailable",
-                    CONTENT_TYPE_TEXT,
-                    None,
-                    "Not ready.\n".to_owned(),
-                )
+                HttpResponse::text("503 Service Unavailable", "Not ready.\n")
             }
         }
         ("POST" | "PUT", "/-/reload") => {
-            let (status, body) = lifecycle_request(
+            lifecycle_request(
                 lifecycle,
                 LifecycleCommand::Reload,
                 "Configuration reloaded.\n",
             )
-            .await;
-            (status, CONTENT_TYPE_TEXT, None, body)
+            .await
         }
         ("POST" | "PUT", "/-/quit") => {
-            let (status, body) = lifecycle_request(
+            lifecycle_request(
                 lifecycle,
                 LifecycleCommand::Quit,
                 "Requesting termination.\n",
             )
-            .await;
-            (status, CONTENT_TYPE_TEXT, None, body)
+            .await
         }
-        (_, "/-/reload" | "/-/quit") => (
-            "405 Method Not Allowed",
-            CONTENT_TYPE_TEXT,
-            Some("POST, PUT"),
-            "Only POST or PUT requests allowed.\n".to_owned(),
-        ),
-        (_, "/metrics" | "/-/healthy" | "/-/ready") => (
-            "405 Method Not Allowed",
-            CONTENT_TYPE_TEXT,
-            Some("GET, HEAD"),
-            "Only GET or HEAD requests allowed.\n".to_owned(),
-        ),
-        _ => (
+        (_, "/-/reload" | "/-/quit") => {
+            HttpResponse::method_not_allowed("POST, PUT", "Only POST or PUT requests allowed.\n")
+        }
+        (_, "/metrics" | "/-/healthy" | "/-/ready") => {
+            HttpResponse::method_not_allowed("GET, HEAD", "Only GET or HEAD requests allowed.\n")
+        }
+        _ => HttpResponse::text(
             "404 Not Found",
-            CONTENT_TYPE_TEXT,
-            None,
-            "404 - this agent serves no web UI; probe endpoints are /-/healthy and /-/ready\n"
-                .to_owned(),
+            "404 - this agent serves no web UI; probe endpoints are /-/healthy and /-/ready\n",
         ),
     }
 }
@@ -368,12 +381,12 @@ async fn route(
 async fn lifecycle_request(
     lifecycle: Option<&mpsc::Sender<LifecycleRequest>>,
     command: LifecycleCommand,
-    success: &str,
-) -> (&'static str, String) {
+    success: &'static str,
+) -> HttpResponse {
     let Some(lifecycle) = lifecycle else {
-        return (
+        return HttpResponse::text(
             "403 Forbidden",
-            "Lifecycle API is not enabled. Pass --web.enable-lifecycle.\n".to_owned(),
+            "Lifecycle API is not enabled. Pass --web.enable-lifecycle.\n",
         );
     };
     let (respond, outcome) = oneshot::channel();
@@ -382,20 +395,22 @@ async fn lifecycle_request(
         .await
         .is_err()
     {
-        return (
-            "500 Internal Server Error",
-            "lifecycle handler is gone\n".to_owned(),
-        );
+        return HttpResponse::text("500 Internal Server Error", "lifecycle handler is gone\n");
     }
     match outcome.await {
-        Ok(Ok(())) => ("200 OK", success.to_owned()),
+        Ok(Ok(())) => HttpResponse::text("200 OK", success),
         Ok(Err(message)) => {
             warn!(?command, message, "lifecycle request failed");
-            ("500 Internal Server Error", format!("{message}\n"))
+            HttpResponse {
+                status: "500 Internal Server Error",
+                content_type: CONTENT_TYPE_TEXT,
+                allow: None,
+                body: Cow::Owned(format!("{message}\n")),
+            }
         }
-        Err(_) => (
+        Err(_) => HttpResponse::text(
             "500 Internal Server Error",
-            "lifecycle handler dropped the request\n".to_owned(),
+            "lifecycle handler dropped the request\n",
         ),
     }
 }
@@ -432,7 +447,7 @@ mod tests {
 
         assert_eq!(get(addr, "/-/healthy").await.0, 200);
         assert_eq!(get(addr, "/-/ready").await.0, 503);
-        state.ready.store(true, Ordering::Relaxed);
+        state.set_ready(true);
         assert_eq!(get(addr, "/-/ready").await.0, 200);
         assert_eq!(get(addr, "/graph").await.0, 404);
         assert_eq!(get(addr, "/-/reload").await.0, 405);

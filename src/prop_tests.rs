@@ -52,7 +52,6 @@ use crate::{
         Sample,
         TimeSeries,
         WriteRequest,
-        put_varint,
     },
     parser,
     protobuf::{
@@ -72,6 +71,7 @@ use crate::{
         V2Scratch,
     },
     sd::TargetGroup,
+    wire::put_varint,
 };
 
 fn f64_eq_nan(a: f64, b: f64) -> bool {

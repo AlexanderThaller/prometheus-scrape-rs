@@ -10,6 +10,17 @@ use std::fmt::Write as _;
 
 use compact_str::CompactString;
 
+fn format_decimal(value: f64) -> CompactString {
+    // Rust's `Display` is the shortest round-trip form, never in exponent
+    // notation — Go's `%f` branch of `%g` — plus `.0` on integers.
+    let mut text = CompactString::default();
+    let _ = write!(text, "{value}");
+    if !text.contains('.') {
+        text.push_str(".0");
+    }
+    text
+}
+
 /// Prometheus' `labels.FormatOpenMetricsFloat`: Go's shortest `%g`
 /// (exponent form below 1e-4 and from 1e6 on, with a sign and at least two
 /// exponent digits), plus `.0` on integers.
@@ -36,12 +47,7 @@ pub(crate) fn format(value: f64) -> CompactString {
     // of formatting `{value:e}` first just to inspect the exponent.
     let abs = value.abs();
     if (1.001e-4..999_999.0).contains(&abs) {
-        let mut text = CompactString::default();
-        let _ = write!(text, "{value}");
-        if !text.contains('.') {
-            text.push_str(".0");
-        }
-        return text;
+        return format_decimal(value);
     }
     let mut scientific = CompactString::default();
     let _ = write!(scientific, "{value:e}");
@@ -49,18 +55,12 @@ pub(crate) fn format(value: f64) -> CompactString {
         .split_once('e')
         .unwrap_or((scientific.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or_default();
-    let mut text = CompactString::default();
     if (-4..6).contains(&exponent) {
-        // Rust's `Display` is the shortest round-trip form, never in
-        // exponent notation — Go's `%f` branch of `%g`.
-        let _ = write!(text, "{value}");
-    } else {
-        let sign = if exponent < 0 { '-' } else { '+' };
-        let _ = write!(text, "{mantissa}e{sign}{:02}", exponent.unsigned_abs());
+        return format_decimal(value);
     }
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    let mut text = CompactString::default();
+    let _ = write!(text, "{mantissa}e{sign}{:02}", exponent.unsigned_abs());
     text
 }
 
@@ -71,7 +71,7 @@ pub(crate) fn format(value: f64) -> CompactString {
 /// case-insensitive `inf`/`infinity`/`nan`, but also a signed `nan` and an
 /// overflow to infinity, which Go rejects. Go's hexadecimal floats
 /// (`0x1p-2`) are not handled, so such a value is left as written.
-fn parse_go(text: &str) -> Option<f64> {
+pub(crate) fn parse_go(text: &str) -> Option<f64> {
     let value: f64 = text.parse().ok()?;
     let unsigned = text.strip_prefix(['+', '-']);
     if value.is_nan() && unsigned.is_some() {
@@ -107,8 +107,12 @@ mod tests {
             (0.25, "0.25"),
             (0.005, "0.005"),
             (0.0001, "0.0001"),
+            (0.000_100_05, "0.00010005"),
+            (0.000_099_99, "9.999e-05"),
             (0.000_01, "1e-05"),
             (100_000.0, "100000.0"),
+            (999_999.0, "999999.0"),
+            (999_999.5, "999999.5"),
             (1e6, "1e+06"),
             (1_234_567.0, "1.234567e+06"),
             (2.5e-300, "2.5e-300"),

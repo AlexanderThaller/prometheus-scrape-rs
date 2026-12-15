@@ -2,7 +2,8 @@
 //!
 //! Supports the subset of the upstream Prometheus configuration schema
 //! relevant to agent-mode operation: global settings, scrape configs
-//! (static and file service discovery), relabeling and remote-write.
+//! (static, file, and Kubernetes service discovery), relabeling and
+//! remote-write.
 
 use std::{
     collections::{
@@ -13,6 +14,7 @@ use std::{
         Path,
         PathBuf,
     },
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -92,9 +94,10 @@ fn resolve_auth_paths(
 /// expansion itself. References to unset variables are left untouched (with
 /// a warning) so a stray `$(...)` in a regex cannot silently vanish.
 fn expand_env_vars(raw: &str) -> String {
-    #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-    let pattern = regex::Regex::new(r"(\$+)\(([A-Za-z_][A-Za-z0-9_]*)\)").unwrap();
-    pattern
+    static ENV_VAR_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(\$+)\(([A-Za-z_][A-Za-z0-9_]*)\)").expect("valid env var regex")
+    });
+    ENV_VAR_PATTERN
         .replace_all(raw, |caps: &regex::Captures<'_>| {
             let dollars = caps[1].len();
             let name = &caps[2];
@@ -313,20 +316,14 @@ impl Config {
         }
         // Go has no unset string: an empty name and an omitted one are the
         // same config there.
-        let normalized: Vec<RemoteWriteConfig> = self
-            .remote_write
-            .iter()
-            .map(|remote_write| {
-                let mut remote_write = remote_write.clone();
-                remote_write.name = remote_write.name.filter(|name| !name.is_empty());
-                remote_write
-            })
-            .collect();
-        for (i, remote_write) in normalized.iter().enumerate() {
+        for (i, remote_write) in self.remote_write.iter().enumerate() {
             remote_write.validate()?;
             // Like Prometheus' `WriteStorage.ApplyConfig`: two identical
             // entries would send every sample twice.
-            if normalized[..i].contains(remote_write) {
+            if self.remote_write[..i]
+                .iter()
+                .any(|prev| prev.eq_ignoring_empty_name(remote_write))
+            {
                 anyhow::bail!(
                     "duplicate remote write configs are not allowed, found duplicate for URL: {}",
                     redact_url_str(&remote_write.url)
@@ -421,11 +418,7 @@ impl From<RawGlobalConfig> for GlobalConfig {
             .scrape_timeout
             .filter(|timeout| !timeout.as_duration().is_zero())
             .unwrap_or_else(|| {
-                if scrape_interval.as_duration() >= default_timeout {
-                    PromDuration::from_secs(10)
-                } else {
-                    scrape_interval
-                }
+                PromDuration::from_duration(scrape_interval.as_duration().min(default_timeout))
             });
         Self {
             scrape_interval,
@@ -501,14 +494,48 @@ impl ScrapeProtocol {
     }
 }
 
-fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> Result<(), String> {
+const DEFAULT_PROTOCOLS: &[ScrapeProtocol] = &[
+    ScrapeProtocol::OpenMetricsText1_0_0,
+    ScrapeProtocol::OpenMetricsText0_0_1,
+    ScrapeProtocol::PrometheusText1_0_0,
+    ScrapeProtocol::PrometheusText0_0_4,
+];
+
+const NATIVE_HISTOGRAM_PROTOCOLS: &[ScrapeProtocol] = &[
+    ScrapeProtocol::PrometheusProto,
+    ScrapeProtocol::OpenMetricsText1_0_0,
+    ScrapeProtocol::OpenMetricsText0_0_1,
+    ScrapeProtocol::PrometheusText1_0_0,
+    ScrapeProtocol::PrometheusText0_0_4,
+];
+
+fn validate_scrape_protocols(protocols: &[ScrapeProtocol]) -> anyhow::Result<()> {
     if protocols.is_empty() {
-        return Err("scrape_protocols must not be empty".to_owned());
+        anyhow::bail!("scrape_protocols must not be empty");
     }
     for (i, protocol) in protocols.iter().enumerate() {
         if protocols[..i].contains(protocol) {
-            return Err(format!("scrape_protocols: duplicate {protocol:?}"));
+            anyhow::bail!("scrape_protocols: duplicate {protocol:?}");
         }
+    }
+    Ok(())
+}
+
+fn default_escaping_for(validation: NameValidationScheme) -> NameEscapingScheme {
+    match validation {
+        NameValidationScheme::Utf8 => NameEscapingScheme::AllowUtf8,
+        NameValidationScheme::Legacy => NameEscapingScheme::Underscores,
+    }
+}
+
+fn validate_name_schemes(
+    validation: NameValidationScheme,
+    escaping: NameEscapingScheme,
+) -> anyhow::Result<()> {
+    if escaping == NameEscapingScheme::AllowUtf8 && validation != NameValidationScheme::Utf8 {
+        anyhow::bail!(
+            "metric_name_escaping_scheme allow-utf-8 requires metric_name_validation_scheme utf8"
+        );
     }
     Ok(())
 }
@@ -525,10 +552,7 @@ impl GlobalConfig {
     #[must_use]
     pub fn name_escaping(&self) -> NameEscapingScheme {
         self.metric_name_escaping_scheme
-            .unwrap_or(match self.name_validation() {
-                NameValidationScheme::Utf8 => NameEscapingScheme::AllowUtf8,
-                NameValidationScheme::Legacy => NameEscapingScheme::Underscores,
-            })
+            .unwrap_or_else(|| default_escaping_for(self.name_validation()))
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -551,14 +575,8 @@ impl GlobalConfig {
         if let Some(protocols) = &self.scrape_protocols {
             validate_scrape_protocols(protocols).map_err(|err| anyhow::anyhow!("global: {err}"))?;
         }
-        if self.name_escaping() == NameEscapingScheme::AllowUtf8
-            && self.name_validation() != NameValidationScheme::Utf8
-        {
-            anyhow::bail!(
-                "global: metric_name_escaping_scheme allow-utf-8 requires \
-                 metric_name_validation_scheme utf8"
-            );
-        }
+        validate_name_schemes(self.name_validation(), self.name_escaping())
+            .map_err(|err| anyhow::anyhow!("global: {err}"))?;
         Ok(())
     }
 }
@@ -672,8 +690,7 @@ impl ScrapeConfig {
         }
         match self.metric_name_validation_scheme {
             None => global.name_escaping(),
-            Some(NameValidationScheme::Utf8) => NameEscapingScheme::AllowUtf8,
-            Some(NameValidationScheme::Legacy) => NameEscapingScheme::Underscores,
+            Some(validation) => default_escaping_for(validation),
         }
     }
 
@@ -723,29 +740,18 @@ impl ScrapeConfig {
     /// native histograms are on (only protobuf carries them), then
     /// `OpenMetrics` 1.0.0 and 0.0.1, then text 1.0.0 and 0.0.4.
     #[must_use]
-    pub fn protocols(&self, global: &GlobalConfig) -> Vec<ScrapeProtocol> {
+    pub fn protocols<'a>(&'a self, global: &'a GlobalConfig) -> &'a [ScrapeProtocol] {
         if let Some(protocols) = self
             .scrape_protocols
-            .as_ref()
-            .or(global.scrape_protocols.as_ref())
+            .as_deref()
+            .or(global.scrape_protocols.as_deref())
         {
-            return protocols.clone();
+            return protocols;
         }
         if self.native_histograms(global) {
-            vec![
-                ScrapeProtocol::PrometheusProto,
-                ScrapeProtocol::OpenMetricsText1_0_0,
-                ScrapeProtocol::OpenMetricsText0_0_1,
-                ScrapeProtocol::PrometheusText1_0_0,
-                ScrapeProtocol::PrometheusText0_0_4,
-            ]
+            NATIVE_HISTOGRAM_PROTOCOLS
         } else {
-            vec![
-                ScrapeProtocol::OpenMetricsText1_0_0,
-                ScrapeProtocol::OpenMetricsText0_0_1,
-                ScrapeProtocol::PrometheusText1_0_0,
-                ScrapeProtocol::PrometheusText0_0_4,
-            ]
+            DEFAULT_PROTOCOLS
         }
     }
 
@@ -753,95 +759,66 @@ impl ScrapeConfig {
         if self.job_name.is_empty() {
             anyhow::bail!("job_name must not be empty");
         }
+        self.validate_inner(global)
+            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))
+    }
+
+    fn validate_inner(&self, global: &GlobalConfig) -> anyhow::Result<()> {
         let effective_timeout = self.timeout(global);
         let effective_interval = self.interval(global);
-        validate_positive_duration("scrape_interval", effective_interval)
-            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        validate_positive_duration("scrape_timeout", effective_timeout)
-            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+        validate_positive_duration("scrape_interval", effective_interval)?;
+        validate_positive_duration("scrape_timeout", effective_timeout)?;
         if effective_timeout > effective_interval {
             anyhow::bail!(
-                "scrape config {:?}: scrape_timeout ({effective_timeout:?}) must not exceed \
-                 scrape_interval ({effective_interval:?})",
-                self.job_name
+                "scrape_timeout ({effective_timeout:?}) must not exceed scrape_interval \
+                 ({effective_interval:?})"
             );
         }
         if let Some(protocols) = &self.scrape_protocols {
-            validate_scrape_protocols(protocols)
-                .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+            validate_scrape_protocols(protocols)?;
         }
-        if self.name_escaping(global) == NameEscapingScheme::AllowUtf8
-            && self.name_validation(global) != NameValidationScheme::Utf8
-        {
-            anyhow::bail!(
-                "scrape config {:?}: metric_name_escaping_scheme allow-utf-8 requires \
-                 metric_name_validation_scheme utf8",
-                self.job_name
-            );
-        }
+        validate_name_schemes(self.name_validation(global), self.name_escaping(global))?;
         if self.scheme != "http" && self.scheme != "https" {
             anyhow::bail!(
-                "scrape config {:?}: scheme must be \"http\" or \"https\", got {:?}",
-                self.job_name,
+                "scheme must be \"http\" or \"https\", got {:?}",
                 self.scheme
             );
         }
-        validate_basic_auth(self.basic_auth.as_ref())
-            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        validate_authorization(self.authorization.as_ref())
-            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        validate_exclusive_auth(
+        validate_http_auth_and_tls(
             self.basic_auth.as_ref(),
             self.authorization.as_ref(),
-            self.bearer_token.as_ref(),
-            self.bearer_token_file.as_ref(),
-        )
-        .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
-        validate_tls_config(&self.tls_config)
-            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+            self.bearer_token.as_deref(),
+            self.bearer_token_file.as_deref(),
+            &self.tls_config,
+        )?;
+        // Like Prometheus: with relabeling, a URL-looking target may be
+        // rewritten (blackbox `__param_target`); the final `__address__`
+        // is checked per target instead.
+        let address_check = if self.relabel_configs.is_empty() {
+            AddressCheck::Strict
+        } else {
+            AddressCheck::DeferredToRelabel
+        };
         validate_static_configs(
             &self.static_configs,
             self.name_validation(global),
-            &self.job_name,
-            // Like Prometheus: with relabeling, a URL-looking target may be
-            // rewritten (blackbox `__param_target`); the final `__address__`
-            // is checked per target instead.
-            self.relabel_configs.is_empty(),
+            address_check,
         )?;
         for file_sd in &self.file_sd_configs {
             if let Some(name) = file_sd.files.iter().find(|name| !is_file_sd_name(name)) {
                 anyhow::bail!(
-                    "scrape config {:?}: file_sd_configs: path name {name:?} is not valid for \
-                     file discovery",
-                    self.job_name
+                    "file_sd_configs: path name {name:?} is not valid for file discovery"
                 );
             }
             validate_positive_duration(
                 "file_sd_configs.refresh_interval",
                 file_sd.refresh_interval.as_duration(),
-            )
-            .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+            )?;
         }
-        for (i, rule) in self.relabel_configs.iter().enumerate() {
-            rule.validate().map_err(|err| {
-                anyhow::anyhow!(
-                    "scrape config {:?}: relabel_configs[{i}]: {err}",
-                    self.job_name
-                )
-            })?;
-        }
-        for (i, rule) in self.metric_relabel_configs.iter().enumerate() {
-            rule.validate().map_err(|err| {
-                anyhow::anyhow!(
-                    "scrape config {:?}: metric_relabel_configs[{i}]: {err}",
-                    self.job_name
-                )
-            })?;
-        }
+        validate_relabel_rules("relabel_configs", &self.relabel_configs)?;
+        validate_relabel_rules("metric_relabel_configs", &self.metric_relabel_configs)?;
         for kubernetes_sd in &self.kubernetes_sd_configs {
-            kubernetes_sd
-                .validate()
-                .map_err(|err| anyhow::anyhow!("scrape config {:?}: {err}", self.job_name))?;
+            kubernetes_sd.validate()?;
         }
         Ok(())
     }
@@ -865,13 +842,13 @@ pub struct KubernetesSdConfig {
 }
 
 impl KubernetesSdConfig {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> anyhow::Result<()> {
         match self.role {
             KubernetesRole::Pod | KubernetesRole::Endpointslice => Ok(()),
-            unsupported => Err(format!(
+            unsupported => anyhow::bail!(
                 "kubernetes_sd_configs role {unsupported:?} is not supported yet (supported: pod, \
                  endpointslice)"
-            )),
+            ),
         }
     }
 }
@@ -1067,64 +1044,72 @@ impl Default for RemoteWriteConfig {
 }
 
 impl RemoteWriteConfig {
+    fn eq_ignoring_empty_name(&self, other: &Self) -> bool {
+        fn norm_name(name: Option<&str>) -> Option<&str> {
+            name.filter(|s| !s.is_empty())
+        }
+        self.url == other.url
+            && norm_name(self.name.as_deref()) == norm_name(other.name.as_deref())
+            && self.remote_timeout == other.remote_timeout
+            && self.headers == other.headers
+            && self.basic_auth == other.basic_auth
+            && self.authorization == other.authorization
+            && self.bearer_token == other.bearer_token
+            && self.tls_config == other.tls_config
+            && self.write_relabel_configs == other.write_relabel_configs
+            && self.queue_config == other.queue_config
+            && self.protobuf_message == other.protobuf_message
+            && self.send_native_histograms == other.send_native_histograms
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         // Error messages must not leak a `user:password@` from the URL.
-        let url = redact_url_str(&self.url);
+        self.validate_inner()
+            .map_err(|err| anyhow::anyhow!("remote_write {:?}: {err}", redact_url_str(&self.url)))
+    }
+
+    fn validate_inner(&self) -> anyhow::Result<()> {
         let mut seen_headers = std::collections::HashSet::with_capacity(self.headers.len());
-        for name in self.headers.keys() {
-            let lower = name.to_lowercase();
-            if lower == "authorization" {
-                anyhow::bail!(
-                    "remote_write {url:?}: the authorization header must be set via the \
-                     basic_auth, authorization or bearer_token parameter"
-                );
-            }
-            if RESERVED_REMOTE_WRITE_HEADERS.contains(&lower.as_str()) {
-                anyhow::bail!(
-                    "remote_write {url:?}: {name} is a reserved header and must not be changed"
-                );
-            }
-            if !seen_headers.insert(lower) {
-                anyhow::bail!(
-                    "remote_write {url:?}: duplicate header {name:?} (header names are \
-                     case-insensitive)"
-                );
-            }
-        }
-        validate_url(&self.url).map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
-        validate_positive_duration("remote_timeout", self.remote_timeout.as_duration())
-            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
         for (name, value) in &self.headers {
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
-                anyhow::anyhow!("remote_write {url:?}: invalid header name {name:?}: {err}")
-            })?;
-            reqwest::header::HeaderValue::from_str(value).map_err(|err| {
-                anyhow::anyhow!("remote_write {url:?}: invalid value for header {name:?}: {err}")
-            })?;
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|err| anyhow::anyhow!("invalid header name {name:?}: {err}"))?;
+            let canonical = header_name.as_str();
+            if canonical == "authorization" {
+                anyhow::bail!(
+                    "the authorization header must be set via the basic_auth, authorization or \
+                     bearer_token parameter"
+                );
+            }
+            if RESERVED_REMOTE_WRITE_HEADERS.contains(&canonical) {
+                anyhow::bail!("{name} is a reserved header and must not be changed");
+            }
+            if !seen_headers.insert(header_name) {
+                anyhow::bail!("duplicate header {name:?} (header names are case-insensitive)");
+            }
+            reqwest::header::HeaderValue::from_str(value)
+                .map_err(|err| anyhow::anyhow!("invalid value for header {name:?}: {err}"))?;
         }
-        validate_basic_auth(self.basic_auth.as_ref())
-            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
-        validate_authorization(self.authorization.as_ref())
-            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
-        validate_exclusive_auth(
+        validate_url(&self.url)?;
+        validate_positive_duration("remote_timeout", self.remote_timeout.as_duration())?;
+        validate_http_auth_and_tls(
             self.basic_auth.as_ref(),
             self.authorization.as_ref(),
-            self.bearer_token.as_ref(),
+            self.bearer_token.as_deref(),
             None,
-        )
-        .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
-        validate_tls_config(&self.tls_config)
-            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
-        for (i, rule) in self.write_relabel_configs.iter().enumerate() {
-            rule.validate().map_err(|err| {
-                anyhow::anyhow!("remote_write {url:?}: write_relabel_configs[{i}]: {err}")
-            })?;
-        }
-        self.queue_config
-            .validate()
-            .map_err(|err| anyhow::anyhow!("remote_write {url:?}: {err}"))?;
+            &self.tls_config,
+        )?;
+        validate_relabel_rules("write_relabel_configs", &self.write_relabel_configs)?;
+        self.queue_config.validate()?;
         Ok(())
     }
+}
+
+fn validate_relabel_rules(field: &str, rules: &[RelabelConfig]) -> anyhow::Result<()> {
+    for (i, rule) in rules.iter().enumerate() {
+        rule.validate()
+            .map_err(|err| anyhow::anyhow!("{field}[{i}]: {err}"))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1192,18 +1177,18 @@ impl QueueConfig {
     }
 }
 
-/// Reject zero or absurdly huge durations (> 365 days) that would panic
-/// `tokio::time::interval` or overflow `Instant::now() + period`.
 /// Whether `name` is a valid `file_sd_configs` pattern: a `.json`, `.yml` or
 /// `.yaml` file, with at most one `*`, in the last path segment. Prometheus'
 /// `patFileSDName`.
 fn is_file_sd_name(name: &str) -> bool {
-    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^[^*]*(\*[^/]*)?\.(json|yml|yaml|JSON|YML|YAML)$").expect("valid regex")
     });
     PATTERN.is_match(name)
 }
 
+/// Reject zero or absurdly huge durations (> 365 days) that would panic
+/// `tokio::time::interval` or overflow `Instant::now() + period`.
 fn validate_positive_duration(field: &str, dur: Duration) -> anyhow::Result<()> {
     const MAX_DURATION: Duration = Duration::from_hours(8760);
     if dur.is_zero() {
@@ -1213,6 +1198,19 @@ fn validate_positive_duration(field: &str, dur: Duration) -> anyhow::Result<()> 
         anyhow::bail!("{field} ({dur:?}) exceeds maximum allowed duration of 365d");
     }
     Ok(())
+}
+
+fn validate_http_auth_and_tls(
+    basic_auth: Option<&BasicAuth>,
+    authorization: Option<&Authorization>,
+    bearer_token: Option<&str>,
+    bearer_token_file: Option<&Path>,
+    tls: &TlsConfig,
+) -> anyhow::Result<()> {
+    validate_basic_auth(basic_auth)?;
+    validate_authorization(authorization)?;
+    validate_exclusive_auth(basic_auth, authorization, bearer_token, bearer_token_file)?;
+    validate_tls_config(tls)
 }
 
 fn validate_basic_auth(basic_auth: Option<&BasicAuth>) -> anyhow::Result<()> {
@@ -1245,31 +1243,34 @@ fn validate_authorization(authorization: Option<&Authorization>) -> anyhow::Resu
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressCheck {
+    Strict,
+    DeferredToRelabel,
+}
+
 fn validate_static_configs(
     static_configs: &[StaticConfig],
     name_validation: NameValidationScheme,
-    job_name: &str,
-    check_addresses: bool,
+    address_check: AddressCheck,
 ) -> anyhow::Result<()> {
     for static_config in static_configs {
         for target in &static_config.targets {
             if target.is_empty() {
-                anyhow::bail!("scrape config {job_name:?}: static target must not be empty");
+                anyhow::bail!("static target must not be empty");
             }
             // A target is a `host:port` address; a URL here would be scraped as
             // a nonsensical host. Same check as Prometheus.
-            if check_addresses && target.contains('/') {
+            if address_check == AddressCheck::Strict && target.contains('/') {
                 anyhow::bail!(
-                    "scrape config {job_name:?}: static target {target:?} is not a valid hostname \
-                     (targets are host:port; set scheme and metrics_path separately)"
+                    "static target {target:?} is not a valid hostname (targets are host:port; set \
+                     scheme and metrics_path separately)"
                 );
             }
         }
         for name in static_config.labels.keys() {
             if !name_validation.is_valid_label_name(name) {
-                anyhow::bail!(
-                    "scrape config {job_name:?}: static_configs: invalid label name {name:?}"
-                );
+                anyhow::bail!("static_configs: invalid label name {name:?}");
             }
         }
     }
@@ -1286,8 +1287,8 @@ fn validate_tls_config(tls: &TlsConfig) -> anyhow::Result<()> {
 fn validate_exclusive_auth(
     basic_auth: Option<&BasicAuth>,
     authorization: Option<&Authorization>,
-    bearer_token: Option<&String>,
-    bearer_token_file: Option<&PathBuf>,
+    bearer_token: Option<&str>,
+    bearer_token_file: Option<&Path>,
 ) -> anyhow::Result<()> {
     let set_count = usize::from(basic_auth.is_some())
         + usize::from(authorization.is_some())
@@ -1435,6 +1436,14 @@ impl PromSize {
     }
 }
 
+impl std::str::FromStr for PromSize {
+    type Err = PromSizeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Length of the leading run of ASCII digits in `input`.
 fn leading_digits(input: &str) -> usize {
     input.bytes().take_while(u8::is_ascii_digit).count()
@@ -1503,6 +1512,19 @@ impl<'de> Deserialize<'de> for PromSize {
 pub struct PromDuration(Duration);
 
 impl PromDuration {
+    /// Units in strictly descending order: `(suffix, ms_per_unit,
+    /// exact_only_in_display)`. Checked in order so that e.g. `"m"` is not
+    /// matched before `"ms"`.
+    const UNITS: &[(&str, u64, bool)] = &[
+        ("y", 365 * 24 * 60 * 60 * 1000, true),
+        ("w", 7 * 24 * 60 * 60 * 1000, true),
+        ("d", 24 * 60 * 60 * 1000, false),
+        ("h", 60 * 60 * 1000, false),
+        ("m", 60 * 1000, false),
+        ("s", 1000, false),
+        ("ms", 1, false),
+    ];
+
     #[must_use]
     pub const fn as_duration(&self) -> Duration {
         self.0
@@ -1520,19 +1542,6 @@ impl PromDuration {
 
     /// Parse a Prometheus duration string.
     pub fn parse(input: &str) -> Result<Self, PromDurationError> {
-        // Units in strictly descending order, with their length in
-        // milliseconds. Checked in order so that e.g. "m" is not matched
-        // before "ms".
-        const UNITS: &[(&str, u64)] = &[
-            ("y", 365 * 24 * 60 * 60 * 1000),
-            ("w", 7 * 24 * 60 * 60 * 1000),
-            ("d", 24 * 60 * 60 * 1000),
-            ("h", 60 * 60 * 1000),
-            ("m", 60 * 1000),
-            ("s", 1000),
-            ("ms", 1),
-        ];
-
         if input.is_empty() {
             return Err(PromDurationError::Empty);
         }
@@ -1545,11 +1554,7 @@ impl PromDuration {
         let mut total_ms: u128 = 0;
 
         while !remaining.is_empty() {
-            let digits_len = remaining
-                .as_bytes()
-                .iter()
-                .take_while(|byte| byte.is_ascii_digit())
-                .count();
+            let digits_len = leading_digits(remaining);
             if digits_len == 0 {
                 return Err(PromDurationError::InvalidFormat(input.to_owned()));
             }
@@ -1560,13 +1565,13 @@ impl PromDuration {
 
             // Match the longest unit prefix first (needed to distinguish "m"
             // from "ms").
-            let unit_match = UNITS
+            let unit_match = Self::UNITS
                 .iter()
                 .enumerate()
-                .filter(|(_, (unit, _))| rest.starts_with(unit))
-                .max_by_key(|(_, (unit, _))| unit.len());
+                .filter(|(_, (unit, ..))| rest.starts_with(unit))
+                .max_by_key(|(_, (unit, ..))| unit.len());
 
-            let Some((unit_index, &(unit, ms_per_unit))) = unit_match else {
+            let Some((unit_index, &(unit, ms_per_unit, _))) = unit_match else {
                 return Err(PromDurationError::UnknownUnit(input.to_owned()));
             };
 
@@ -1594,25 +1599,25 @@ impl PromDuration {
     }
 }
 
+impl std::str::FromStr for PromDuration {
+    type Err = PromDurationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
 /// Formats like Prometheus' `model.Duration.String()` (`1m30s`, `500ms`,
 /// `0s`, years and weeks only when exact), which is what Prometheus puts
 /// into the `__scrape_interval__` / `__scrape_timeout__` target labels.
 impl std::fmt::Display for PromDuration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const UNITS: &[(&str, u128, bool)] = &[
-            ("y", 365 * 24 * 60 * 60 * 1000, true),
-            ("w", 7 * 24 * 60 * 60 * 1000, true),
-            ("d", 24 * 60 * 60 * 1000, false),
-            ("h", 60 * 60 * 1000, false),
-            ("m", 60 * 1000, false),
-            ("s", 1000, false),
-            ("ms", 1, false),
-        ];
         let mut ms = self.0.as_millis();
         if ms == 0 {
             return f.write_str("0s");
         }
-        for &(unit, mult, exact) in UNITS {
+        for &(unit, mult, exact) in Self::UNITS {
+            let mult = u128::from(mult);
             if exact && !ms.is_multiple_of(mult) {
                 continue;
             }

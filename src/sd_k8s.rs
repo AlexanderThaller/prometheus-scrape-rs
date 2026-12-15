@@ -8,12 +8,16 @@
 //! Client configuration comes from the environment (in-cluster service
 //! account or `KUBECONFIG`); one client is shared by all discoverers.
 
+#[doc(hidden)]
 pub mod targets;
 
 use std::{
     collections::HashMap,
     fmt::Debug,
-    hash::BuildHasherDefault,
+    hash::{
+        BuildHasherDefault,
+        Hash,
+    },
     sync::{
         Arc,
         LazyLock,
@@ -22,6 +26,8 @@ use std::{
     },
     time::Duration,
 };
+
+use anyhow::Context as _;
 
 use futures::StreamExt as _;
 use k8s_openapi::api::{
@@ -83,43 +89,28 @@ const SERVICE_ACCOUNT_NAMESPACE_FILE: &str =
 
 static CLIENT: tokio::sync::OnceCell<kube::Client> = tokio::sync::OnceCell::const_new();
 
-/// A single running Kubernetes reflector shared by all `kubernetes_sd_configs`
-/// watching the same `(Kind, Namespace)`.
-///
-/// When the last subscribing job stops and drops its `Arc`, `Drop` aborts the
-/// background watch task automatically so reloads and shutdowns never leak
-/// watches.
-struct SharedReflector<K: kube::Resource + 'static>
-where
-    K::DynamicType: Eq + std::hash::Hash,
-{
-    store: Store<K>,
-    revision: watch::Receiver<u64>,
-    task: JoinHandle<()>,
-}
+/// Task handle that aborts its background task when dropped, so reloads and
+/// shutdowns never leak watches.
+struct AbortOnDrop(JoinHandle<()>);
 
-impl<K: kube::Resource + 'static> Drop for SharedReflector<K>
-where
-    K::DynamicType: Eq + std::hash::Hash,
-{
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.task.abort();
+        self.0.abort();
     }
 }
 
-/// Weak-referenced registry of active reflectors for one Kubernetes resource
-/// kind, keyed by namespace (`None` = cluster-wide / all namespaces).
-struct ReflectorCache<K: kube::Resource + 'static>
-where
-    K::DynamicType: Eq + std::hash::Hash,
-{
-    entries: Mutex<HashMap<Option<String>, Weak<SharedReflector<K>>>>,
+/// Weak-referenced cache of shared background resources keyed by `K`.
+///
+/// Entries are automatically reclaimed once the last strong `Arc` subscriber
+/// drops (which aborts the underlying task via [`AbortOnDrop`]).
+///
+/// Lock ordering: `DISCOVERIES` may acquire `REFLECTORS` inside `spawn_fn`,
+/// never the reverse.
+struct WeakCache<K, V> {
+    entries: Mutex<HashMap<K, Weak<V>>>,
 }
 
-impl<K: kube::Resource + 'static> Default for ReflectorCache<K>
-where
-    K::DynamicType: Eq + std::hash::Hash,
-{
+impl<K, V> Default for WeakCache<K, V> {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
@@ -127,75 +118,8 @@ where
     }
 }
 
-impl<K: kube::Resource + 'static> ReflectorCache<K>
-where
-    K::DynamicType: Eq + std::hash::Hash,
-{
-    fn get_or_spawn(
-        &self,
-        namespace: Option<&str>,
-        spawn_fn: impl FnOnce() -> SharedReflector<K>,
-    ) -> Arc<SharedReflector<K>> {
-        let key = namespace.map(str::to_owned);
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-            return existing;
-        }
-        guard.retain(|_, weak| weak.strong_count() > 0);
-        let shared = Arc::new(spawn_fn());
-        guard.insert(key, Arc::downgrade(&shared));
-        shared
-    }
-}
-
-#[derive(Default)]
-struct ReflectorRegistry {
-    pods: ReflectorCache<Pod>,
-    slices: ReflectorCache<EndpointSlice>,
-    services: ReflectorCache<Service>,
-    nodes: ReflectorCache<Node>,
-}
-
-static REFLECTORS: LazyLock<ReflectorRegistry> = LazyLock::new(ReflectorRegistry::default);
-
-/// Key identifying an identical Kubernetes target-group snapshot producer.
-///
-/// Multiple scrape jobs sharing `(role, namespaces, attach_node)` — e.g. 50
-/// prometheus-operator `ServiceMonitor` jobs all watching cluster-wide
-/// `EndpointSlice`s — share a single debounced `build()` producer and receive
-/// the same `Arc<[TargetGroup]>` snapshot with O(1) cloning.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct DiscoveryKey {
-    role: KubernetesRole,
-    namespaces: Vec<Option<String>>,
-    attach_node: bool,
-}
-
-struct SharedDiscovery {
-    groups: watch::Receiver<Option<Arc<[TargetGroup]>>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for SharedDiscovery {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-#[derive(Default)]
-struct DiscoveryCache {
-    entries: Mutex<HashMap<DiscoveryKey, Weak<SharedDiscovery>>>,
-}
-
-impl DiscoveryCache {
-    fn get_or_spawn(
-        &self,
-        key: DiscoveryKey,
-        spawn_fn: impl FnOnce(&DiscoveryKey) -> SharedDiscovery,
-    ) -> Arc<SharedDiscovery> {
+impl<K: Eq + Hash, V> WeakCache<K, V> {
+    fn get_or_spawn(&self, key: K, spawn_fn: impl FnOnce(&K) -> V) -> Arc<V> {
         let mut guard = self
             .entries
             .lock()
@@ -210,115 +134,251 @@ impl DiscoveryCache {
     }
 }
 
+/// A single running Kubernetes reflector shared by all `kubernetes_sd_configs`
+/// watching the same `(Kind, Namespace)`.
+struct SharedReflector<K: kube::Resource + 'static>
+where
+    K::DynamicType: Eq + Hash,
+{
+    store: Store<K>,
+    revision: watch::Receiver<u64>,
+    _task: AbortOnDrop,
+}
+
+type ReflectorCache<K> = WeakCache<Option<String>, SharedReflector<K>>;
+
+#[derive(Default)]
+struct ReflectorRegistry {
+    pods: ReflectorCache<Pod>,
+    slices: ReflectorCache<EndpointSlice>,
+    services: ReflectorCache<Service>,
+    nodes: ReflectorCache<Node>,
+}
+
+static REFLECTORS: LazyLock<ReflectorRegistry> = LazyLock::new(ReflectorRegistry::default);
+
+/// Roles actually implemented by this agent (config validation rejects others).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SupportedRole {
+    Pod,
+    EndpointSlice,
+}
+
+impl TryFrom<KubernetesRole> for SupportedRole {
+    type Error = KubernetesRole;
+
+    fn try_from(role: KubernetesRole) -> Result<Self, Self::Error> {
+        match role {
+            KubernetesRole::Pod => Ok(Self::Pod),
+            KubernetesRole::Endpointslice => Ok(Self::EndpointSlice),
+            other => Err(other),
+        }
+    }
+}
+
+/// Key identifying an identical Kubernetes target-group snapshot producer.
+///
+/// Multiple scrape jobs sharing `(role, namespaces, attach_node)` — e.g. 50
+/// prometheus-operator `ServiceMonitor` jobs all watching cluster-wide
+/// `EndpointSlice`s — share a single debounced `build()` producer and receive
+/// the same `Arc<[TargetGroup]>` snapshot with O(1) cloning.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DiscoveryKey {
+    role: SupportedRole,
+    namespaces: Vec<Option<String>>,
+    attach_node: bool,
+}
+
+struct SharedDiscovery {
+    groups: watch::Receiver<Option<Arc<[TargetGroup]>>>,
+    _task: AbortOnDrop,
+}
+
+type DiscoveryCache = WeakCache<DiscoveryKey, SharedDiscovery>;
+
 static DISCOVERIES: LazyLock<DiscoveryCache> = LazyLock::new(DiscoveryCache::default);
+
+enum RoleReflectors {
+    Pod {
+        pods: Vec<Arc<SharedReflector<Pod>>>,
+    },
+    EndpointSlice {
+        pods: Vec<Arc<SharedReflector<Pod>>>,
+        slices: Vec<Arc<SharedReflector<EndpointSlice>>>,
+        services: Vec<Arc<SharedReflector<Service>>>,
+    },
+}
+
+enum RoleStores {
+    Pod {
+        pods: Vec<Store<Pod>>,
+    },
+    EndpointSlice {
+        pods: Vec<Store<Pod>>,
+        slices: Vec<Store<EndpointSlice>>,
+        services: Vec<Store<Service>>,
+    },
+}
+
+impl RoleReflectors {
+    fn stores(&self) -> RoleStores {
+        match self {
+            Self::Pod { pods } => RoleStores::Pod {
+                pods: pods.iter().map(|r| r.store.clone()).collect(),
+            },
+            Self::EndpointSlice {
+                pods,
+                slices,
+                services,
+            } => RoleStores::EndpointSlice {
+                pods: pods.iter().map(|r| r.store.clone()).collect(),
+                slices: slices.iter().map(|r| r.store.clone()).collect(),
+                services: services.iter().map(|r| r.store.clone()).collect(),
+            },
+        }
+    }
+
+    async fn wait_until_ready(&self) {
+        match self {
+            Self::Pod { pods } => {
+                futures::future::join_all(pods.iter().map(|r| r.store.wait_until_ready())).await;
+            }
+            Self::EndpointSlice {
+                pods,
+                slices,
+                services,
+            } => {
+                futures::future::join3(
+                    futures::future::join_all(pods.iter().map(|r| r.store.wait_until_ready())),
+                    futures::future::join_all(slices.iter().map(|r| r.store.wait_until_ready())),
+                    futures::future::join_all(services.iter().map(|r| r.store.wait_until_ready())),
+                )
+                .await;
+            }
+        }
+    }
+}
 
 fn spawn_discovery(client: kube::Client, key: &DiscoveryKey) -> SharedDiscovery {
     let role = key.role;
-    let namespaces = key.namespaces.clone();
+    let namespaces = &key.namespaces;
     let attach_node = key.attach_node;
 
-    let mut pod_reflectors: Vec<Arc<SharedReflector<Pod>>> = Vec::with_capacity(namespaces.len());
-    let mut slice_reflectors: Vec<Arc<SharedReflector<EndpointSlice>>> = Vec::new();
-    let mut service_reflectors: Vec<Arc<SharedReflector<Service>>> = Vec::new();
     let mut revisions: Vec<watch::Receiver<u64>> = Vec::new();
-
-    for namespace in &namespaces {
-        let ns = namespace.as_deref();
-        let pod_ref = REFLECTORS
-            .pods
-            .get_or_spawn(ns, || watch_resource(scoped_api::<Pod>(&client, ns)));
+    let mut pods = Vec::with_capacity(namespaces.len());
+    for namespace in namespaces {
+        let pod_ref = REFLECTORS.pods.get_or_spawn(namespace.clone(), |ns| {
+            watch_resource(scoped_api::<Pod>(&client, ns.as_deref()))
+        });
         revisions.push(pod_ref.revision.clone());
-        pod_reflectors.push(pod_ref);
-
-        if role == KubernetesRole::Endpointslice {
-            let slice_ref = REFLECTORS.slices.get_or_spawn(ns, || {
-                watch_resource(scoped_api::<EndpointSlice>(&client, ns))
-            });
-            revisions.push(slice_ref.revision.clone());
-            slice_reflectors.push(slice_ref);
-
-            let svc_ref = REFLECTORS
-                .services
-                .get_or_spawn(ns, || watch_resource(scoped_api::<Service>(&client, ns)));
-            revisions.push(svc_ref.revision.clone());
-            service_reflectors.push(svc_ref);
-        }
+        pods.push(pod_ref);
     }
-    let node_reflector: Option<Arc<SharedReflector<Node>>> = if attach_node {
-        let node_ref = REFLECTORS
-            .nodes
-            .get_or_spawn(None, || watch_resource(Api::<Node>::all(client)));
-        revisions.push(node_ref.revision.clone());
-        Some(node_ref)
-    } else {
-        None
+
+    let role_reflectors = match role {
+        SupportedRole::Pod => RoleReflectors::Pod { pods },
+        SupportedRole::EndpointSlice => {
+            let mut slices = Vec::with_capacity(namespaces.len());
+            let mut services = Vec::with_capacity(namespaces.len());
+            for namespace in namespaces {
+                let slice_ref = REFLECTORS.slices.get_or_spawn(namespace.clone(), |ns| {
+                    watch_resource(scoped_api::<EndpointSlice>(&client, ns.as_deref()))
+                });
+                revisions.push(slice_ref.revision.clone());
+                slices.push(slice_ref);
+
+                let svc_ref = REFLECTORS.services.get_or_spawn(namespace.clone(), |ns| {
+                    watch_resource(scoped_api::<Service>(&client, ns.as_deref()))
+                });
+                revisions.push(svc_ref.revision.clone());
+                services.push(svc_ref);
+            }
+            RoleReflectors::EndpointSlice {
+                pods,
+                slices,
+                services,
+            }
+        }
     };
 
-    let (tx, groups) = watch::channel(None);
-    let task = tokio::spawn(async move {
-        let ready = wait_initial_sync(
-            &pod_reflectors,
-            &slice_reflectors,
-            &service_reflectors,
-            node_reflector.as_ref(),
-        )
-        .await;
-        if ready {
-            info!(
-                ?role,
-                namespaces = namespaces.len(),
-                attach_node,
-                "kubernetes_sd synced"
-            );
-        } else {
-            warn!(
-                ?role,
-                namespaces = namespaces.len(),
-                attach_node,
-                "kubernetes_sd initial sync timed out; proceeding with synced stores"
-            );
-        }
-
-        let pod_stores: Vec<Store<Pod>> = pod_reflectors.iter().map(|r| r.store.clone()).collect();
-        let slice_stores: Vec<Store<EndpointSlice>> =
-            slice_reflectors.iter().map(|r| r.store.clone()).collect();
-        let service_stores: Vec<Store<Service>> =
-            service_reflectors.iter().map(|r| r.store.clone()).collect();
-        let node_store: Option<Store<Node>> = node_reflector.as_ref().map(|r| r.store.clone());
-
-        loop {
-            // Snapshot every revision before building so updates arriving
-            // during `build` are not missed.
-            for rx in &mut revisions {
-                let _ = rx.borrow_and_update();
-            }
-            let built: Arc<[TargetGroup]> = Arc::from(build(
-                role,
-                &pod_stores,
-                &slice_stores,
-                &service_stores,
-                node_store.as_ref(),
-            ));
-            debug!(?role, groups = built.len(), "kubernetes_sd targets rebuilt");
-            tx.send_if_modified(|current| {
-                if current.as_deref() == Some(built.as_ref()) {
-                    false
-                } else {
-                    *current = Some(built);
-                    true
-                }
-            });
-
-            // Wait for any subscribed reflector to advance, then absorb the
-            // burst up to a hard maximum deadline so busy clusters cannot
-            // starve discovery rebuilds indefinitely.
-            if !wait_debounced(&mut revisions).await {
-                break;
-            }
-        }
+    let node_reflector = attach_node.then(|| {
+        let node_ref = REFLECTORS
+            .nodes
+            .get_or_spawn(None, |_| watch_resource(Api::<Node>::all(client)));
+        revisions.push(node_ref.revision.clone());
+        node_ref
     });
 
-    SharedDiscovery { groups, task }
+    let (tx, groups) = watch::channel(None);
+    let ns_count = namespaces.len();
+    let task = tokio::spawn(run_discovery_loop(
+        role,
+        ns_count,
+        attach_node,
+        role_reflectors,
+        node_reflector,
+        revisions,
+        tx,
+    ));
+
+    SharedDiscovery {
+        groups,
+        _task: AbortOnDrop(task),
+    }
+}
+
+async fn run_discovery_loop(
+    role: SupportedRole,
+    ns_count: usize,
+    attach_node: bool,
+    role_reflectors: RoleReflectors,
+    node_reflector: Option<Arc<SharedReflector<Node>>>,
+    mut revisions: Vec<watch::Receiver<u64>>,
+    tx: watch::Sender<Option<Arc<[TargetGroup]>>>,
+) {
+    let ready = wait_initial_sync(&role_reflectors, node_reflector.as_ref()).await;
+    if ready {
+        info!(
+            ?role,
+            namespaces = ns_count,
+            attach_node,
+            "kubernetes_sd synced"
+        );
+    } else {
+        warn!(
+            ?role,
+            namespaces = ns_count,
+            attach_node,
+            "kubernetes_sd initial sync timed out; proceeding with synced stores"
+        );
+    }
+
+    let role_stores = role_reflectors.stores();
+    let node_store: Option<Store<Node>> = node_reflector.as_ref().map(|r| r.store.clone());
+
+    loop {
+        // Snapshot every revision before building so updates arriving
+        // during `build` are not missed.
+        for rx in &mut revisions {
+            let _ = rx.borrow_and_update();
+        }
+        let built: Arc<[TargetGroup]> = Arc::from(build(&role_stores, node_store.as_ref()));
+        debug!(?role, groups = built.len(), "kubernetes_sd targets rebuilt");
+        tx.send_if_modified(|current| {
+            if current.as_deref() == Some(built.as_ref()) {
+                false
+            } else {
+                *current = Some(built);
+                true
+            }
+        });
+
+        // Wait for any subscribed reflector to advance, then absorb the
+        // burst up to a hard maximum deadline so busy clusters cannot
+        // starve discovery rebuilds indefinitely.
+        if !wait_debounced(&mut revisions).await {
+            break;
+        }
+    }
 }
 
 const MAX_DEBOUNCE: Duration = Duration::from_secs(5);
@@ -328,28 +388,14 @@ const INITIAL_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 /// [`INITIAL_SYNC_TIMEOUT`], so an RBAC 403 on a single namespace or auxiliary
 /// resource cannot permanently starve all healthy stores.
 async fn wait_initial_sync(
-    pod_reflectors: &[Arc<SharedReflector<Pod>>],
-    slice_reflectors: &[Arc<SharedReflector<EndpointSlice>>],
-    service_reflectors: &[Arc<SharedReflector<Service>>],
+    role_reflectors: &RoleReflectors,
     node_reflector: Option<&Arc<SharedReflector<Node>>>,
 ) -> bool {
-    let wait_all = async {
-        futures::future::join4(
-            futures::future::join_all(pod_reflectors.iter().map(|r| r.store.wait_until_ready())),
-            futures::future::join_all(slice_reflectors.iter().map(|r| r.store.wait_until_ready())),
-            futures::future::join_all(
-                service_reflectors
-                    .iter()
-                    .map(|r| r.store.wait_until_ready()),
-            ),
-            async {
-                if let Some(r) = node_reflector {
-                    let _ = r.store.wait_until_ready().await;
-                }
-            },
-        )
-        .await;
-    };
+    let wait_all = futures::future::join(role_reflectors.wait_until_ready(), async {
+        if let Some(r) = node_reflector {
+            let _ = r.store.wait_until_ready().await;
+        }
+    });
     tokio::time::timeout(INITIAL_SYNC_TIMEOUT, wait_all)
         .await
         .is_ok()
@@ -388,12 +434,23 @@ async fn shared_client() -> Result<kube::Client, kube::Error> {
 
 /// Run discovery for one `kubernetes_sd_configs` entry, publishing shared
 /// `Arc<[TargetGroup]>` snapshots as `(slot, groups)` updates.
-pub async fn run(
+pub(crate) async fn run(
     job: String,
     config: KubernetesSdConfig,
     slot: usize,
     update: mpsc::Sender<(usize, Arc<[TargetGroup]>)>,
 ) {
+    let role = match SupportedRole::try_from(config.role) {
+        Ok(role) => role,
+        Err(unsupported) => {
+            warn!(
+                job,
+                ?unsupported,
+                "unsupported kubernetes_sd role; disabling discovery for this job"
+            );
+            return;
+        }
+    };
     let client = match shared_client().await {
         Ok(client) => client,
         Err(err) => {
@@ -410,7 +467,7 @@ pub async fn run(
     };
 
     let key = DiscoveryKey {
-        role: config.role,
+        role,
         namespaces,
         attach_node: config.attach_metadata.node,
     };
@@ -439,7 +496,6 @@ pub async fn run(
             break;
         }
     }
-    drop(shared);
 }
 
 /// Wait until at least one subscribed reflector increments its revision.
@@ -462,13 +518,18 @@ async fn wait_any_changed(revisions: &mut Vec<watch::Receiver<u64>>) -> bool {
     }
 }
 
-fn build(
-    role: KubernetesRole,
-    pod_stores: &[Store<Pod>],
-    slice_stores: &[Store<EndpointSlice>],
-    service_stores: &[Store<Service>],
-    node_store: Option<&Store<Node>>,
-) -> Vec<TargetGroup> {
+fn index_namespaced<K: kube::Resource>(items: &[Arc<K>]) -> FxHashMap<(&str, &str), &Arc<K>> {
+    let mut map = FxHashMap::with_capacity_and_hasher(items.len(), BuildHasherDefault::default());
+    for item in items {
+        let meta = item.meta();
+        if let (Some(ns), Some(name)) = (meta.namespace.as_deref(), meta.name.as_deref()) {
+            map.insert((ns, name), item);
+        }
+    }
+    map
+}
+
+fn build(stores: &RoleStores, node_store: Option<&Store<Node>>) -> Vec<TargetGroup> {
     let nodes_vec: Option<Vec<Arc<Node>>> = node_store.map(Store::state);
     let nodes_map: Option<FxHashMap<&str, &Arc<Node>>> = nodes_vec.as_ref().map(|nodes| {
         let mut map =
@@ -480,46 +541,28 @@ fn build(
         }
         map
     });
-    let pods: Vec<Arc<Pod>> = pod_stores.iter().flat_map(Store::state).collect();
-    match role {
-        KubernetesRole::Pod => targets::pod_target_groups(&pods, nodes_map.as_ref()),
-        KubernetesRole::Endpointslice => {
-            let slices: Vec<Arc<EndpointSlice>> =
-                slice_stores.iter().flat_map(Store::state).collect();
-            let services_vec: Vec<Arc<Service>> =
-                service_stores.iter().flat_map(Store::state).collect();
-            let mut services: FxHashMap<(&str, &str), &Arc<Service>> =
-                FxHashMap::with_capacity_and_hasher(
-                    services_vec.len(),
-                    BuildHasherDefault::default(),
-                );
-            for service in &services_vec {
-                if let (Some(ns), Some(name)) = (
-                    service.metadata.namespace.as_deref(),
-                    service.metadata.name.as_deref(),
-                ) {
-                    services.insert((ns, name), service);
-                }
-            }
-            let mut pods_by_name: FxHashMap<(&str, &str), &Arc<Pod>> =
-                FxHashMap::with_capacity_and_hasher(pods.len(), BuildHasherDefault::default());
-            for pod in &pods {
-                if let (Some(ns), Some(name)) = (
-                    pod.metadata.namespace.as_deref(),
-                    pod.metadata.name.as_deref(),
-                ) {
-                    pods_by_name.insert((ns, name), pod);
-                }
-            }
+    match stores {
+        RoleStores::Pod { pods } => {
+            let pods: Vec<Arc<Pod>> = pods.iter().flat_map(Store::state).collect();
+            targets::pod_target_groups(&pods, nodes_map.as_ref())
+        }
+        RoleStores::EndpointSlice {
+            pods,
+            slices,
+            services,
+        } => {
+            let pods: Vec<Arc<Pod>> = pods.iter().flat_map(Store::state).collect();
+            let slices: Vec<Arc<EndpointSlice>> = slices.iter().flat_map(Store::state).collect();
+            let services_vec: Vec<Arc<Service>> = services.iter().flat_map(Store::state).collect();
+            let services_map = index_namespaced(&services_vec);
+            let pods_map = index_namespaced(&pods);
             targets::endpointslice_target_groups(
                 &slices,
-                &services,
-                &pods_by_name,
+                &services_map,
+                &pods_map,
                 nodes_map.as_ref(),
             )
         }
-        // Rejected at config validation.
-        _ => Vec::new(),
     }
 }
 
@@ -531,7 +574,7 @@ fn build(
 fn namespaces(config: &KubernetesSdConfig) -> anyhow::Result<Vec<Option<String>>> {
     namespaces_with(config, || {
         std::fs::read_to_string(SERVICE_ACCOUNT_NAMESPACE_FILE)
-            .map_err(|err| anyhow::anyhow!("reading {SERVICE_ACCOUNT_NAMESPACE_FILE}: {err}"))
+            .with_context(|| format!("reading {SERVICE_ACCOUNT_NAMESPACE_FILE}"))
     })
 }
 
@@ -552,7 +595,7 @@ fn namespaces_with(
         let own = read_own()?;
         let trimmed = own.trim();
         if trimmed.is_empty() {
-            return Err(anyhow::anyhow!("{SERVICE_ACCOUNT_NAMESPACE_FILE} is empty"));
+            anyhow::bail!("{SERVICE_ACCOUNT_NAMESPACE_FILE} is empty");
         }
         names.push(Some(trimmed.to_owned()));
     }
@@ -582,12 +625,20 @@ where
 ///
 /// Kubernetes objects carry large subtrees we never inspect: `managedFields`
 /// on every object, `Node.status.images` (hundreds of image digests per
-/// node), `Service.spec`/`status`, and `Pod.spec` (`volumes`, `env`, `args`,
+/// node), most of `Service.spec` (keeping only IP-family fields) and
+/// `Service.status`, and `Pod.spec` (`volumes`, `env`, `args`,
 /// `volumeMounts`, probes, affinity, tolerations) / `Pod.status` (`state`,
 /// non-`Ready` conditions, `podIPs`). Dropping them before the reflector
 /// store cuts long-lived discovery RSS across every watching job.
-trait StripForDiscovery {
-    fn strip_for_discovery(&mut self);
+trait StripForDiscovery: kube::Resource {
+    fn strip_for_discovery(&mut self) {
+        let meta = self.meta_mut();
+        meta.managed_fields = None;
+        meta.finalizers = None;
+        self.strip_body();
+    }
+
+    fn strip_body(&mut self);
 }
 
 fn slim_container(container: Container) -> Container {
@@ -608,9 +659,7 @@ fn slim_container_status(status: ContainerStatus) -> ContainerStatus {
 }
 
 impl StripForDiscovery for Pod {
-    fn strip_for_discovery(&mut self) {
-        self.metadata.managed_fields = None;
-        self.metadata.finalizers = None;
+    fn strip_body(&mut self) {
         if let Some(spec) = &mut self.spec {
             let node_name = spec.node_name.take();
             let containers = std::mem::take(&mut spec.containers)
@@ -664,18 +713,14 @@ impl StripForDiscovery for Pod {
 }
 
 impl StripForDiscovery for Node {
-    fn strip_for_discovery(&mut self) {
-        self.metadata.managed_fields = None;
-        self.metadata.finalizers = None;
+    fn strip_body(&mut self) {
         self.spec = None;
         self.status = None;
     }
 }
 
 impl StripForDiscovery for Service {
-    fn strip_for_discovery(&mut self) {
-        self.metadata.managed_fields = None;
-        self.metadata.finalizers = None;
+    fn strip_body(&mut self) {
         // Only the IP family fields are read: the endpointslice role skips
         // the secondary slice of a dual-stack service.
         self.spec = self.spec.take().map(|spec| ServiceSpec {
@@ -688,9 +733,7 @@ impl StripForDiscovery for Service {
 }
 
 impl StripForDiscovery for EndpointSlice {
-    fn strip_for_discovery(&mut self) {
-        self.metadata.managed_fields = None;
-        self.metadata.finalizers = None;
+    fn strip_body(&mut self) {
         if let Some(endpoints) = &mut self.endpoints {
             for endpoint in endpoints {
                 endpoint.hints = None;
@@ -738,7 +781,7 @@ where
     SharedReflector {
         store,
         revision,
-        task,
+        _task: AbortOnDrop(task),
     }
 }
 
@@ -1006,13 +1049,15 @@ mod tests {
             SharedReflector {
                 store,
                 revision,
-                task,
+                _task: AbortOnDrop(task),
             }
         };
 
-        let r1 = cache.get_or_spawn(None, || make_reflector(Arc::clone(&spawns)));
-        let r2 = cache.get_or_spawn(None, || make_reflector(Arc::clone(&spawns)));
-        let r_ns = cache.get_or_spawn(Some("kube-system"), || make_reflector(Arc::clone(&spawns)));
+        let r1 = cache.get_or_spawn(None, |_| make_reflector(Arc::clone(&spawns)));
+        let r2 = cache.get_or_spawn(None, |_| make_reflector(Arc::clone(&spawns)));
+        let r_ns = cache.get_or_spawn(Some("kube-system".to_owned()), |_| {
+            make_reflector(Arc::clone(&spawns))
+        });
         assert!(
             Arc::ptr_eq(&r1, &r2),
             "same namespace should share reflector"
@@ -1032,7 +1077,7 @@ mod tests {
         // errs.
         assert!(rx.changed().await.is_err());
 
-        let _r3 = cache.get_or_spawn(None, || make_reflector(Arc::clone(&spawns)));
+        let _r3 = cache.get_or_spawn(None, |_| make_reflector(Arc::clone(&spawns)));
         assert_eq!(spawns.load(Ordering::SeqCst), 3);
     }
 
@@ -1052,16 +1097,19 @@ mod tests {
                 let _keep = tx;
                 std::future::pending::<()>().await;
             });
-            SharedDiscovery { groups, task }
+            SharedDiscovery {
+                groups,
+                _task: AbortOnDrop(task),
+            }
         };
 
         let key_a = DiscoveryKey {
-            role: KubernetesRole::Endpointslice,
+            role: SupportedRole::EndpointSlice,
             namespaces: vec![None],
             attach_node: false,
         };
         let key_b = DiscoveryKey {
-            role: KubernetesRole::Pod,
+            role: SupportedRole::Pod,
             namespaces: vec![None],
             attach_node: false,
         };

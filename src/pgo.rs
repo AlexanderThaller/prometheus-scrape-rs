@@ -75,13 +75,12 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
     let bytes_per_round: usize = bodies.iter().map(String::len).sum();
     let rounds = (TARGET_BYTES / bytes_per_round.max(1)).clamp(3, 100_000);
 
-    let mut checksum = FnvChecksum::default();
+    let mut checksum = FnvHasher::default();
     let mut state = PgoState::new(target_labels.len());
 
     for round in 0..rounds {
         for body in &bodies {
-            #[expect(clippy::cast_possible_wrap, reason = "round count is tiny")]
-            let ts = 1_700_000_000_000 + round as i64;
+            let ts = 1_700_000_000_000 + i64::try_from(round).unwrap_or(0);
             process_pgo_body(
                 body,
                 ts,
@@ -99,8 +98,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
     let protobuf_body = training_protobuf_body()?;
     let protobuf_rounds = ((TARGET_BYTES / 10) / protobuf_body.len().max(1)).clamp(5, 5_000);
     for round in 0..protobuf_rounds {
-        #[expect(clippy::cast_possible_wrap, reason = "round count is tiny")]
-        let ts = 1_700_000_000_000 + round as i64;
+        let ts = 1_700_000_000_000 + i64::try_from(round).unwrap_or(0);
         let opts = crate::protobuf::Options {
             honor_timestamps: true,
             native_histograms: round % 2 == 0,
@@ -123,7 +121,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
             &state.proto_buf,
             &mut state.compress_buf,
         )?;
-        checksum.0.write(compressed);
+        checksum.write(compressed);
     }
 
     // Config parsing is startup-only but cheap to include.
@@ -136,7 +134,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
     // optimizer cannot discard it.
     note(&format!(
         "pgo training done, checksum {:x}",
-        checksum.0.finish()
+        checksum.finish()
     ));
     Ok(())
 }
@@ -179,7 +177,7 @@ fn process_pgo_body(
     target_labels: &[Label],
     relabel_configs: &[RelabelConfig],
     state: &mut PgoState,
-    checksum: &mut FnvChecksum,
+    checksum: &mut FnvHasher,
 ) -> anyhow::Result<()> {
     let raw_labels = std::mem::take(&mut state.raw_labels);
     let mut batch = crate::parser::parse_batch_with_labels(
@@ -213,7 +211,7 @@ fn process_pgo_body(
         let entry = &batch.series[read_idx];
         let start = entry.label_start as usize;
         let histogram_idx = entry.histogram_idx;
-        let sample = entry.sample.clone();
+        let sample = entry.sample;
         let identity_hash = entry.identity_hash;
         state.line_labels.clear();
         state
@@ -228,8 +226,8 @@ fn process_pgo_body(
         ) {
             continue;
         }
-        let label_start = u32::try_from(batch.labels.len()).unwrap_or(u32::MAX);
-        let label_len = u32::try_from(state.line_labels.len()).unwrap_or(u32::MAX);
+        let label_start = crate::wire::to_u32(batch.labels.len());
+        let label_len = crate::wire::to_u32(state.line_labels.len());
         state
             .sort_scratch
             .push_sorted(&batch.arena, &state.line_labels, &mut batch.labels);
@@ -257,7 +255,7 @@ fn process_pgo_body(
         &state.proto_buf,
         &mut state.compress_buf,
     )?;
-    checksum.0.write(compressed_v1);
+    checksum.write(compressed_v1);
 
     state.proto_buf.clear();
     batch.encode_v2_into(0..batch.len(), &mut state.proto_buf, &mut state.v2_scratch);
@@ -266,7 +264,7 @@ fn process_pgo_body(
         &state.proto_buf,
         &mut state.compress_buf,
     )?;
-    checksum.0.write(compressed_v2);
+    checksum.write(compressed_v2);
     Ok(())
 }
 
@@ -464,18 +462,16 @@ fn encode_training_histograms(buf: &mut Vec<u8>) -> anyhow::Result<()> {
     Ok(())
 }
 
-struct FnvChecksum(FnvHasher);
-
-impl Default for FnvChecksum {
-    fn default() -> Self {
-        Self(FnvHasher {
-            hash: 0xcbf2_9ce4_8422_2325,
-        })
-    }
-}
-
 struct FnvHasher {
     hash: u64,
+}
+
+impl Default for FnvHasher {
+    fn default() -> Self {
+        Self {
+            hash: 0xcbf2_9ce4_8422_2325,
+        }
+    }
 }
 
 impl std::hash::Hasher for FnvHasher {

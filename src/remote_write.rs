@@ -1,12 +1,12 @@
-//! Prometheus remote-write 1.0 sender.
+//! Prometheus remote-write 1.0 and 2.0 sender.
 //!
 //! One sender task per configured endpoint. Each scrape's samples arrive as
 //! one batch keyed by its target. The scrape side drops and counts a batch
 //! when the endpoint already queues `capacity * max_shards` series, like
 //! Prometheus' per-shard buffers. Batches are routed to one of `max_shards`
 //! shards by target, accumulated until `max_samples_per_send` or
-//! `batch_send_deadline`, then encoded as a snappy compressed protobuf
-//! `WriteRequest`.
+//! `batch_send_deadline`, then encoded as a snappy-compressed protobuf
+//! `WriteRequest` (1.0) or `Request` (2.0).
 //!
 //! Ordering: a series always comes from one target, and a target's batches
 //! stay in one shard's FIFO. A shard only sends the next batch once every
@@ -229,19 +229,6 @@ pub fn prepare(configs: &[RemoteWriteConfig]) -> anyhow::Result<PreparedEndpoint
     Ok(PreparedEndpoints(prepared))
 }
 
-/// Validate that every configured remote-write endpoint can construct its HTTP
-/// client, TLS configuration (including CA files), and credentials without
-/// spawning background tasks.
-pub fn validate_endpoints(configs: &[RemoteWriteConfig]) -> anyhow::Result<()> {
-    let _ = prepare(configs)?;
-    Ok(())
-}
-
-/// Start an endpoint's sender task and return its queue.
-///
-/// The task delivers nothing before every task in `after` finished: those
-/// are senders to the same URL still draining after a reload, and their
-/// older samples must reach the receiver first. Scrapes queue meanwhile.
 /// Completion of an endpoint's sender task. Cloneable, so every successor
 /// sending to the same URL can wait for it.
 type TaskDone = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
@@ -252,7 +239,16 @@ fn task_done(task: JoinHandle<()>) -> TaskDone {
     task.map(|_| ()).boxed().shared()
 }
 
-fn spawn_endpoint(endpoint: Endpoint, after: Vec<TaskDone>) -> (EndpointQueue, JoinHandle<()>) {
+/// Start an endpoint's sender task and return its queue.
+///
+/// The task delivers nothing before every task in `after` finished: those
+/// are senders to the same URL still draining after a reload, and their
+/// older samples must reach the receiver first. Scrapes queue meanwhile.
+fn spawn_endpoint(
+    endpoint: Endpoint,
+    after: Vec<TaskDone>,
+    dropped: Arc<AtomicU64>,
+) -> (EndpointQueue, JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let queue = EndpointQueue {
@@ -265,7 +261,7 @@ fn spawn_endpoint(endpoint: Endpoint, after: Vec<TaskDone>) -> (EndpointQueue, J
         for previous in after {
             previous.await;
         }
-        endpoint.run(rx, queued).await;
+        EndpointRunner::new(endpoint, queued, dropped).run(rx).await;
     });
     (queue, task)
 }
@@ -276,21 +272,16 @@ fn spawn_endpoint(endpoint: Endpoint, after: Vec<TaskDone>) -> (EndpointQueue, J
 /// handle closes the queues; the tasks flush what they hold and exit — await
 /// the join handles for a clean shutdown.
 #[must_use]
-pub fn spawn_prepared(prepared: PreparedEndpoints) -> (RemoteWriteHandle, Vec<JoinHandle<()>>) {
+fn spawn_prepared(prepared: PreparedEndpoints) -> (RemoteWriteHandle, Vec<JoinHandle<()>>) {
     let mut queues = Vec::with_capacity(prepared.0.len());
     let mut tasks = Vec::with_capacity(prepared.0.len());
+    let dropped = Arc::new(AtomicU64::new(0));
     for (endpoint, _config) in prepared.0 {
-        let (queue, task) = spawn_endpoint(endpoint, Vec::new());
+        let (queue, task) = spawn_endpoint(endpoint, Vec::new(), Arc::clone(&dropped));
         queues.push(queue);
         tasks.push(task);
     }
-    (
-        RemoteWriteHandle {
-            queues,
-            dropped: Arc::new(AtomicU64::new(0)),
-        },
-        tasks,
-    )
+    (RemoteWriteHandle { queues, dropped }, tasks)
 }
 
 /// Spawn one sender task per remote-write endpoint.
@@ -390,7 +381,7 @@ impl RemoteWriteManager {
                         .filter(|(url, _)| *url == config.url)
                         .map(|(_, task)| task.clone())
                         .collect();
-                    let (queue, task) = spawn_endpoint(endpoint, after);
+                    let (queue, task) = spawn_endpoint(endpoint, after, Arc::clone(&self.dropped));
                     RunningEndpoint {
                         config,
                         queue,
@@ -410,15 +401,17 @@ impl RemoteWriteManager {
         }
     }
 
-    /// Series dropped because a queue was full, across all reloads.
+    /// Series dropped because a queue was full or a shutdown drain stalled,
+    /// across all reloads.
     #[must_use]
     pub fn total_dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Close every queue and wait for all senders to flush and exit. Every
-    /// handle must be dropped first.
-    pub async fn shutdown(self) {
+    /// Close every queue and wait for all senders to flush and exit, returning
+    /// the final dropped-series count. Every handle must be dropped first.
+    pub async fn shutdown(self) -> u64 {
+        let dropped = self.dropped;
         let mut tasks: Vec<TaskDone> = self.stopping.into_iter().map(|(_, task)| task).collect();
         for running in self.running {
             drop(running.queue);
@@ -427,6 +420,7 @@ impl RemoteWriteManager {
         for task in tasks {
             task.await;
         }
+        dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -816,133 +810,142 @@ impl Endpoint {
             Some(Arc::new(owned))
         }
     }
+}
+
+/// Stateful event loop for one remote-write endpoint task.
+struct EndpointRunner {
+    endpoint: Endpoint,
+    queue: ShardedQueue,
+    taken: Vec<(Arc<SeriesBatch>, Range<usize>)>,
+    scratch: SenderScratch,
+    in_flight: InFlight,
+    deadline_due: bool,
+    dropped: Arc<AtomicU64>,
+}
+
+impl EndpointRunner {
+    fn new(endpoint: Endpoint, queued: Arc<AtomicUsize>, dropped: Arc<AtomicU64>) -> Self {
+        let queue = ShardedQueue::new(endpoint.max_in_flight, queued);
+        Self {
+            endpoint,
+            queue,
+            taken: Vec::new(),
+            scratch: SenderScratch::default(),
+            in_flight: InFlight::default(),
+            deadline_due: false,
+            dropped,
+        }
+    }
 
     /// Start requests for every shard that is ready, while fewer than
     /// `max_in_flight` are running and no request is backing off.
-    fn dispatch_ready(
-        &self,
-        queue: &mut ShardedQueue,
-        taken: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
-        state: &mut SenderScratch,
-        in_flight: &mut InFlight,
-        deadline_due: &mut bool,
-    ) {
-        let shard_count = queue.shards.len();
+    fn dispatch_ready(&mut self, flush: bool) {
+        let shard_count = self.queue.shards.len();
         let mut idle_passes = 0;
-        while in_flight.tasks.len() < self.max_in_flight
-            && self.sender.retrying.load(Ordering::Relaxed) == 0
+        let deadline_due = flush || self.deadline_due;
+        while self.in_flight.tasks.len() < self.endpoint.max_in_flight
+            && self.endpoint.sender.retrying.load(Ordering::Relaxed) == 0
             && idle_passes < shard_count
         {
-            let index = queue.cursor;
-            queue.cursor = (queue.cursor + 1) % shard_count;
-            let Some(taken_series) =
-                queue.take_ready(index, self.max_samples_per_send, *deadline_due, taken)
-            else {
+            let index = self.queue.cursor;
+            self.queue.cursor = (self.queue.cursor + 1) % shard_count;
+            let Some(taken_series) = self.queue.take_ready(
+                index,
+                self.endpoint.max_samples_per_send,
+                deadline_due,
+                &mut self.taken,
+            ) else {
                 idle_passes += 1;
                 continue;
             };
             idle_passes = 0;
-            queue.release(taken_series);
-            let payload = self.encode_taken(taken, state);
-            taken.clear();
+            self.queue.release(taken_series);
+            let payload = self.endpoint.encode_taken(&self.taken, &mut self.scratch);
+            self.taken.clear();
             match payload {
                 Some(payload) => {
                     let series = payload.series_count;
-                    let sender = Arc::clone(&self.sender);
-                    let task = in_flight.tasks.spawn(async move {
+                    let sender = Arc::clone(&self.endpoint.sender);
+                    let task = self.in_flight.tasks.spawn(async move {
                         sender.deliver(payload).await;
                     });
-                    in_flight.shard_of.insert(task.id(), (index, series));
+                    self.in_flight.shard_of.insert(task.id(), (index, series));
                 }
                 // Nothing survived write relabeling: no request in flight.
-                None => queue.finish(index),
+                None => self.queue.finish(index),
             }
         }
-        if queue.is_empty() {
-            *deadline_due = false;
+        if self.queue.is_empty() {
+            self.deadline_due = false;
         }
     }
 
     /// Bookkeeping for a finished delivery task.
-    fn delivery_finished(
-        &self,
-        joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
-        queue: &mut ShardedQueue,
-        in_flight: &mut InFlight,
-    ) {
+    fn delivery_finished(&mut self, joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
         let id = match joined {
             Ok((id, ())) => id,
             Err(err) => {
                 error!(
-                    endpoint = self.sender.name,
+                    endpoint = self.endpoint.sender.name,
                     %err,
                     "remote-write delivery task panicked or was aborted"
                 );
                 err.id()
             }
         };
-        if let Some((shard, _)) = in_flight.shard_of.remove(&id) {
-            queue.finish(shard);
+        if let Some((shard, _)) = self.in_flight.shard_of.remove(&id) {
+            self.queue.finish(shard);
         }
     }
 
-    async fn run(self, mut rx: mpsc::UnboundedReceiver<QueuedBatch>, queued: Arc<AtomicUsize>) {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<QueuedBatch>) {
         info!(
-            endpoint = self.sender.name,
-            max_in_flight = self.max_in_flight,
+            endpoint = self.endpoint.sender.name,
+            max_in_flight = self.endpoint.max_in_flight,
             "remote-write sender started"
         );
-        let mut queue = ShardedQueue::new(self.max_in_flight, queued);
-        let mut state = SenderScratch::default();
-        let mut taken: Vec<(Arc<SeriesBatch>, Range<usize>)> = Vec::new();
-        let mut in_flight = InFlight::default();
         let mut deadline = tokio::time::interval_at(
-            tokio::time::Instant::now() + self.batch_send_deadline,
-            self.batch_send_deadline,
+            tokio::time::Instant::now() + self.endpoint.batch_send_deadline,
+            self.endpoint.batch_send_deadline,
         );
         deadline.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut deadline_due = false;
 
         loop {
             tokio::select! {
                 biased;
-                Some(joined) = in_flight.tasks.join_next_with_id(), if !in_flight.tasks.is_empty() => {
-                    self.delivery_finished(joined, &mut queue, &mut in_flight);
+                Some(joined) = self.in_flight.tasks.join_next_with_id(), if !self.in_flight.tasks.is_empty() => {
+                    self.delivery_finished(joined);
                 }
                 received = rx.recv() => match received {
                     Some(queued) => {
                         let series = queued.batch.len();
-                        match self.filter_for_endpoint(queued.batch) {
+                        match self.endpoint.filter_for_endpoint(queued.batch) {
                             Some(batch) => {
                                 // Dropped native histograms leave the queue now.
-                                queue.release(series - batch.len());
-                                queue.push(queued.key, batch);
+                                self.queue.release(series - batch.len());
+                                self.queue.push(queued.key, batch);
                             }
-                            None => queue.release(series),
+                            None => self.queue.release(series),
                         }
                     }
                     None => break,
                 },
                 _ = deadline.tick() => {
-                    if !queue.is_empty() {
-                        deadline_due = true;
+                    if !self.queue.is_empty() {
+                        self.deadline_due = true;
                     }
                 }
             }
-            self.dispatch_ready(
-                &mut queue,
-                &mut taken,
-                &mut state,
-                &mut in_flight,
-                &mut deadline_due,
-            );
+            self.dispatch_ready(false);
         }
 
         // Clean shutdown: flush every queued sample and wait for all in-flight
         // deliveries to finish before exiting (aborting if delivery stalls).
-        self.drain_on_shutdown(&mut queue, &mut taken, &mut state, &mut in_flight)
-            .await;
-        info!(endpoint = self.sender.name, "remote-write sender stopped");
+        self.drain_on_shutdown().await;
+        info!(
+            endpoint = self.endpoint.sender.name,
+            "remote-write sender stopped"
+        );
     }
 
     /// Flush queued batches and await in-flight deliveries on shutdown.
@@ -953,72 +956,63 @@ impl Endpoint {
     /// finish draining cleanly, while unreachable or persistently retrying
     /// endpoints that stop making progress are aborted instead of deadlocking
     /// shutdown or config reload.
-    async fn drain_on_shutdown(
-        &self,
-        queue: &mut ShardedQueue,
-        taken: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
-        state: &mut SenderScratch,
-        in_flight: &mut InFlight,
-    ) {
+    async fn drain_on_shutdown(&mut self) {
         const MIN_SHUTDOWN_STALL_TIMEOUT: Duration = Duration::from_secs(10);
-        let stall_timeout = self.remote_timeout.max(MIN_SHUTDOWN_STALL_TIMEOUT);
+        let stall_timeout = self.endpoint.remote_timeout.max(MIN_SHUTDOWN_STALL_TIMEOUT);
 
         loop {
-            let mut deadline_due = true;
-            self.dispatch_ready(queue, taken, state, in_flight, &mut deadline_due);
-            if in_flight.tasks.is_empty() {
+            self.dispatch_ready(true);
+            if self.in_flight.tasks.is_empty() {
                 break;
             }
-            match tokio::time::timeout(stall_timeout, in_flight.tasks.join_next_with_id()).await {
-                Ok(Some(joined)) => self.delivery_finished(joined, queue, in_flight),
+            match tokio::time::timeout(stall_timeout, self.in_flight.tasks.join_next_with_id())
+                .await
+            {
+                Ok(Some(joined)) => self.delivery_finished(joined),
                 Ok(None) => break,
                 Err(_) => {
-                    let pending = queue.len();
-                    let unsent = in_flight.series();
+                    let pending = self.queue.len();
+                    let unsent = self.in_flight.series();
                     warn!(
-                        endpoint = self.sender.name,
+                        endpoint = self.endpoint.sender.name,
                         pending_series = pending,
                         in_flight_series = unsent,
-                        in_flight = in_flight.tasks.len(),
+                        in_flight = self.in_flight.tasks.len(),
                         stall_timeout_secs = stall_timeout.as_secs(),
                         "remote-write shutdown drain stalled; aborting remaining deliveries"
                     );
-                    in_flight.tasks.abort_all();
+                    self.in_flight.tasks.abort_all();
                     // A request may still finish (delivered or given up on,
                     // and counted there) before the abort reaches it: only
                     // the aborted ones are dropped here.
                     let mut aborted = 0;
-                    while let Some(joined) = in_flight.tasks.join_next_with_id().await {
+                    while let Some(joined) = self.in_flight.tasks.join_next_with_id().await {
                         if let Err(err) = joined
                             && err.is_cancelled()
-                            && let Some((_, series)) = in_flight.shard_of.remove(&err.id())
+                            && let Some((_, series)) = self.in_flight.shard_of.remove(&err.id())
                         {
                             aborted += series;
                         }
                     }
+                    let dropped = (pending + aborted) as u64;
+                    self.dropped.fetch_add(dropped, Ordering::Relaxed);
                     crate::telemetry::METRICS
                         .remote_write_dropped_series_total
-                        .add((pending + aborted) as u64);
+                        .add(dropped);
                     return;
                 }
             }
         }
     }
+}
 
+impl Endpoint {
     fn encode_segments_proto(
         &self,
         segments: &[(&SeriesBatch, Range<usize>)],
         state: &mut SenderScratch,
     ) {
-        state.proto_buf.clear();
-        match self.sender.protocol {
-            ProtobufMessage::WriteRequestV1 => {
-                SeriesBatch::encode_v1_segments(segments, &mut state.proto_buf);
-            }
-            ProtobufMessage::WriteRequestV2 => {
-                SeriesBatch::encode_v2_segments(segments, &mut state.proto_buf, &mut state.v2);
-            }
-        }
+        encode_segments_proto_with(self.sender.protocol, segments, state);
     }
 
     fn encode_taken(
@@ -1026,53 +1020,36 @@ impl Endpoint {
         taken: &[(Arc<SeriesBatch>, Range<usize>)],
         state: &mut SenderScratch,
     ) -> Option<EncodedPayload> {
-        let (series_count, histogram_count) = if self.write_relabel_configs.is_empty() {
-            let series_count: usize = taken.iter().map(|(_, r)| r.len()).sum();
-            if series_count == 0 {
+        let counts = if self.write_relabel_configs.is_empty() {
+            let series: usize = taken.iter().map(|(_, r)| r.len()).sum();
+            if series == 0 {
                 return None;
             }
-            let histogram_count: u64 = taken
+            let histograms: u64 = taken
                 .iter()
                 .map(|(b, r)| b.histogram_count(r.clone()))
                 .sum();
-            let segs: Vec<(&SeriesBatch, Range<usize>)> =
-                taken.iter().map(|(b, r)| (b.as_ref(), r.clone())).collect();
-            self.encode_segments_proto(&segs, state);
-            (series_count, histogram_count)
-        } else if relabel::BatchRelabeler::is_filter_only(&self.write_relabel_configs) {
-            // Zero-copy fast path for keep/drop/keepequal/dropequal rules:
-            // evaluate directly on each segment's arena and encode surviving
-            // contiguous runs without re-interning strings, copying labels,
-            // cloning histograms, or re-sorting. Falls back to the general path
-            // only if a surviving series contains an empty-valued label that
-            // relabeling must strip.
-            let mut filtered: Vec<(&SeriesBatch, Range<usize>)> = Vec::with_capacity(taken.len());
-            let mut series_count = 0usize;
-            let mut histogram_count = 0u64;
-            let clean = filter_taken_segments(
+            if let [(batch, range)] = taken {
+                self.encode_segments_proto(&[(batch.as_ref(), range.clone())], state);
+            } else {
+                let segs: Vec<(&SeriesBatch, Range<usize>)> =
+                    taken.iter().map(|(b, r)| (b.as_ref(), r.clone())).collect();
+                self.encode_segments_proto(&segs, state);
+            }
+            FilterCounts { series, histograms }
+        } else {
+            encode_relabelled_segments(
+                self.sender.protocol,
                 taken,
                 &self.write_relabel_configs,
-                &mut state.relabel,
-                &mut filtered,
-                &mut series_count,
-                &mut histogram_count,
-            );
-            if clean {
-                if series_count == 0 {
-                    return None;
-                }
-                self.encode_segments_proto(&filtered, state);
-                (series_count, histogram_count)
-            } else {
-                self.encode_general_relabel(taken, state)?
-            }
-        } else {
-            self.encode_general_relabel(taken, state)?
+                state,
+                false,
+            )?
         };
 
         let written = Written {
-            samples: series_count as u64 - histogram_count,
-            histograms: histogram_count,
+            samples: counts.series as u64 - counts.histograms,
+            histograms: counts.histograms,
         };
         let compressed: bytes::Bytes = match compress_snappy(
             &mut state.encoder,
@@ -1095,37 +1072,74 @@ impl Endpoint {
         Some(EncodedPayload {
             compressed,
             written,
-            series_count,
+            series_count: counts.series,
         })
     }
-    fn encode_general_relabel(
-        &self,
-        taken: &[(Arc<SeriesBatch>, Range<usize>)],
-        state: &mut SenderScratch,
-    ) -> Option<(usize, u64)> {
-        relabel_taken_segments(taken, &self.write_relabel_configs, state);
-        let series_count = state.relabel_out.len();
-        if series_count == 0 {
-            return None;
+}
+
+fn encode_segments_proto_with(
+    protocol: ProtobufMessage,
+    segments: &[(&SeriesBatch, Range<usize>)],
+    state: &mut SenderScratch,
+) {
+    state.proto_buf.clear();
+    match protocol {
+        ProtobufMessage::WriteRequestV1 => {
+            SeriesBatch::encode_v1_segments(segments, &mut state.proto_buf);
         }
-        let histogram_count = state.relabel_out.histogram_count(0..series_count);
-        state.proto_buf.clear();
-        match self.sender.protocol {
-            ProtobufMessage::WriteRequestV1 => {
-                state
-                    .relabel_out
-                    .encode_v1_into(0..series_count, &mut state.proto_buf);
-            }
-            ProtobufMessage::WriteRequestV2 => {
-                state.relabel_out.encode_v2_into(
-                    0..series_count,
-                    &mut state.proto_buf,
-                    &mut state.v2,
-                );
-            }
+        ProtobufMessage::WriteRequestV2 => {
+            SeriesBatch::encode_v2_segments(segments, &mut state.proto_buf, &mut state.v2);
         }
-        Some((series_count, histogram_count))
     }
+}
+
+fn encode_relabelled_segments(
+    protocol: ProtobufMessage,
+    taken: &[(Arc<SeriesBatch>, Range<usize>)],
+    configs: &[RelabelConfig],
+    state: &mut SenderScratch,
+    force_general: bool,
+) -> Option<FilterCounts> {
+    if !force_general && relabel::BatchRelabeler::is_filter_only(configs) {
+        // Zero-copy fast path for keep/drop/keepequal/dropequal rules:
+        // evaluate directly on each segment's arena and encode surviving
+        // contiguous runs without re-interning strings, copying labels,
+        // cloning histograms, or re-sorting. Falls back to the general path
+        // only if a surviving series contains an empty-valued label that
+        // relabeling must strip.
+        let mut filtered: Vec<(&SeriesBatch, Range<usize>)> = Vec::with_capacity(taken.len());
+        if let Some(counts) =
+            filter_taken_segments(taken, configs, &mut state.relabel, &mut filtered)
+        {
+            if counts.series == 0 {
+                state.proto_buf.clear();
+                return None;
+            }
+            encode_segments_proto_with(protocol, &filtered, state);
+            return Some(counts);
+        }
+    }
+    relabel_taken_segments(taken, configs, state);
+    let series = state.relabel_out.len();
+    if series == 0 {
+        state.proto_buf.clear();
+        return None;
+    }
+    let histograms = state.relabel_out.histogram_count(0..series);
+    state.proto_buf.clear();
+    match protocol {
+        ProtobufMessage::WriteRequestV1 => {
+            state
+                .relabel_out
+                .encode_v1_into(0..series, &mut state.proto_buf);
+        }
+        ProtobufMessage::WriteRequestV2 => {
+            state
+                .relabel_out
+                .encode_v2_into(0..series, &mut state.proto_buf, &mut state.v2);
+        }
+    }
+    Some(FilterCounts { series, histograms })
 }
 
 impl HttpSender {
@@ -1413,23 +1427,26 @@ impl Default for SenderScratch {
     }
 }
 
+struct FilterCounts {
+    series: usize,
+    histograms: u64,
+}
+
 /// Zero-copy filter for filter-only `write_relabel_configs` (`Keep`, `Drop`,
 /// `KeepEqual`, `DropEqual`): evaluates rules directly against each segment's
 /// `SeriesBatch` and coalesces surviving series into contiguous ranges.
 ///
-/// Returns `false` if any surviving series contains an empty-valued label
+/// Returns `None` if any surviving series contains an empty-valued label
 /// (`label.value == 0`) that must be stripped by the general relabel path.
 fn filter_taken_segments<'a>(
     taken: &'a [(Arc<SeriesBatch>, Range<usize>)],
     configs: &[RelabelConfig],
     relabeler: &mut relabel::BatchRelabeler,
     out: &mut Vec<(&'a SeriesBatch, Range<usize>)>,
-    series_count: &mut usize,
-    histogram_count: &mut u64,
-) -> bool {
+) -> Option<FilterCounts> {
     out.clear();
-    *series_count = 0;
-    *histogram_count = 0;
+    let mut series = 0usize;
+    let mut histograms = 0u64;
     for (batch, range) in taken {
         if range.is_empty() {
             continue;
@@ -1444,11 +1461,11 @@ fn filter_taken_segments<'a>(
             let labels = batch.entry_labels(entry);
             if relabeler.keep_readonly(labels, &batch.arena, configs) {
                 if labels.is_empty() || labels.iter().any(|l| l.value == 0) {
-                    return false;
+                    return None;
                 }
-                *series_count += 1;
+                series += 1;
                 if entry.histogram_idx != 0 {
-                    *histogram_count += 1;
+                    histograms += 1;
                 }
                 if run_start.is_none() {
                     run_start = Some(idx);
@@ -1461,7 +1478,7 @@ fn filter_taken_segments<'a>(
             out.push((batch.as_ref(), start..range.end));
         }
     }
-    true
+    Some(FilterCounts { series, histograms })
 }
 
 fn relabel_taken_segments(
@@ -1498,7 +1515,7 @@ fn relabel_taken_segments(
         let entry = &state.relabel_out.series[read_idx];
         let start = entry.label_start as usize;
         let histogram_idx = entry.histogram_idx;
-        let sample = entry.sample.clone();
+        let sample = entry.sample;
         let identity_hash = entry.identity_hash;
         state.relabel_labels.clear();
         state
@@ -1513,8 +1530,8 @@ fn relabel_taken_segments(
         {
             continue;
         }
-        let label_start = u32::try_from(state.relabel_out.labels.len()).unwrap_or(u32::MAX);
-        let label_len = u32::try_from(state.relabel_labels.len()).unwrap_or(u32::MAX);
+        let label_start = crate::wire::to_u32(state.relabel_out.labels.len());
+        let label_len = crate::wire::to_u32(state.relabel_labels.len());
         if preserves_order {
             state
                 .relabel_out
@@ -1568,28 +1585,13 @@ pub fn bench_write_relabel_v2(
     force_general: bool,
 ) -> usize {
     let state = &mut scratch.0;
-    state.proto_buf.clear();
-    if !force_general && relabel::BatchRelabeler::is_filter_only(configs) {
-        let mut filtered = Vec::with_capacity(taken.len());
-        let mut series_count = 0usize;
-        let mut histogram_count = 0u64;
-        if filter_taken_segments(
-            taken,
-            configs,
-            &mut state.relabel,
-            &mut filtered,
-            &mut series_count,
-            &mut histogram_count,
-        ) {
-            SeriesBatch::encode_v2_segments(&filtered, &mut state.proto_buf, &mut state.v2);
-            return state.proto_buf.len();
-        }
-    }
-    relabel_taken_segments(taken, configs, state);
-    let count = state.relabel_out.len();
-    state
-        .relabel_out
-        .encode_v2_into(0..count, &mut state.proto_buf, &mut state.v2);
+    let _ = encode_relabelled_segments(
+        ProtobufMessage::WriteRequestV2,
+        taken,
+        configs,
+        state,
+        force_general,
+    );
     state.proto_buf.len()
 }
 
@@ -1609,42 +1611,16 @@ struct Written {
     histograms: u64,
 }
 
-/// One slot in the reusable open-addressed symbol interning table.
-///
-/// 8 bytes per slot (8 slots per cache line). `generation` lets [`V2Scratch`]
-/// clear the table in O(1) between batches without zeroing memory; `tag`
-/// filters hash collisions before dereferencing `symbols[sym_idx]`.
-#[derive(Debug, Clone, Copy, Default)]
-struct InternSlot {
-    generation: u16,
-    tag: u16,
-    sym_idx: u32,
-}
-
 /// Reusable open-addressed interning table stored inside [`V2Scratch`],
 /// avoiding a per-batch `HashMap` allocation/resize/deallocation.
 #[derive(Debug, Default)]
 struct InternTable {
-    slots: Vec<InternSlot>,
-    generation: u16,
-    len: usize,
+    table: crate::wire::ProbeTable,
 }
 
 impl InternTable {
-    const INITIAL_CAPACITY: usize = 2048;
-
     fn clear(&mut self) {
-        self.len = 0;
-        if self.slots.is_empty() {
-            self.slots = vec![InternSlot::default(); Self::INITIAL_CAPACITY];
-            self.generation = 1;
-            return;
-        }
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.slots.fill(InternSlot::default());
-            self.generation = 1;
-        }
+        self.table.clear();
     }
 
     #[inline]
@@ -1653,91 +1629,17 @@ impl InternTable {
             // symbols[0] MUST be the empty string per the 2.0 spec.
             return 0;
         }
-        let hash = crate::hash::hash_bytes(text.as_bytes());
-        let tag = (hash >> 48) as u16;
-        let mask = self.slots.len() - 1;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "masked to power-of-two table size"
-        )]
-        let mut idx = (hash as usize) & mask;
-        let generation = self.generation;
-        loop {
-            let slot = self.slots[idx];
-            if slot.generation != generation {
-                if (self.len + 1) * 2 > self.slots.len() {
-                    self.grow(symbols);
-                    return self.insert_new(symbols, text, hash, tag);
-                }
-                let reference = u32::try_from(symbols.len()).unwrap_or(0);
-                symbols.push(text);
-                self.slots[idx] = InternSlot {
-                    generation,
-                    tag,
-                    sym_idx: reference,
-                };
-                self.len += 1;
-                return reference;
-            }
-            if slot.tag == tag && symbols[slot.sym_idx as usize] == text {
-                return slot.sym_idx;
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    #[cold]
-    fn grow(&mut self, symbols: &[&str]) {
-        let new_cap = (self.slots.len() * 2).max(Self::INITIAL_CAPACITY);
-        self.slots = vec![InternSlot::default(); new_cap];
-        self.generation = 1;
-        let mask = new_cap - 1;
-        for (sym_idx, text) in symbols.iter().enumerate().skip(1) {
-            let hash = crate::hash::hash_bytes(text.as_bytes());
-            let tag = (hash >> 48) as u16;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "masked to power-of-two table size"
-            )]
-            let mut idx = (hash as usize) & mask;
-            while self.slots[idx].generation == 1 {
-                idx = (idx + 1) & mask;
-            }
-            self.slots[idx] = InternSlot {
-                generation: 1,
-                tag,
-                sym_idx: u32::try_from(sym_idx).unwrap_or(0),
-            };
-        }
-    }
-
-    #[cold]
-    fn insert_new<'a>(
-        &mut self,
-        symbols: &mut Vec<&'a str>,
-        text: &'a str,
-        hash: u64,
-        tag: u16,
-    ) -> u32 {
-        let mask = self.slots.len() - 1;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "masked to power-of-two table size"
-        )]
-        let mut idx = (hash as usize) & mask;
-        let generation = self.generation;
-        while self.slots[idx].generation == generation {
-            idx = (idx + 1) & mask;
-        }
-        let reference = u32::try_from(symbols.len()).unwrap_or(0);
-        symbols.push(text);
-        self.slots[idx] = InternSlot {
-            generation,
-            tag,
-            sym_idx: reference,
-        };
-        self.len += 1;
-        reference
+        self.table.intern(
+            symbols,
+            text.as_bytes(),
+            |syms, idx| syms[idx as usize].as_bytes(),
+            Vec::len,
+            |syms| {
+                let reference = crate::wire::to_u32(syms.len());
+                syms.push(text);
+                reference
+            },
+        )
     }
 }
 
@@ -1762,7 +1664,7 @@ fn varint_len_u32(value: u32) -> usize {
     if value < 0x4000 {
         1 + usize::from(value >= 0x80)
     } else {
-        crate::model::varint_len(u64::from(value))
+        crate::wire::varint_len(u64::from(value))
     }
 }
 
@@ -1909,9 +1811,9 @@ pub fn encode_v2_into(batch: &[TimeSeries], buf: &mut Vec<u8>, scratch: &mut V2S
 /// Write Field 4 (`repeated string symbols`) in interning order, pre-reserving
 /// `buf` when its spare capacity looks too small for symbols plus series.
 fn write_v2_symbols(symbols: &[&str], total_series_bytes: usize, buf: &mut Vec<u8>) {
-    use crate::model::{
-        put_varint,
+    use crate::wire::{
         varint_len,
+        write_v2_symbol_bytes,
     };
 
     if buf.capacity().saturating_sub(buf.len()) < symbols.len() * 24 + total_series_bytes {
@@ -1922,24 +1824,17 @@ fn write_v2_symbols(symbols: &[&str], total_series_bytes: usize, buf: &mut Vec<u
         buf.reserve(symbols_bytes + total_series_bytes);
     }
     for symbol in symbols {
-        let len = symbol.len();
-        if len < 0x80 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "len < 0x80 fits in a single varint byte"
-            )]
-            buf.extend_from_slice(&[0x22, len as u8]);
-        } else {
-            buf.push(0x22);
-            put_varint(len as u64, buf);
-        }
-        buf.extend_from_slice(symbol.as_bytes());
+        write_v2_symbol_bytes(symbol.as_bytes(), buf);
     }
 }
 
 #[cold]
 fn write_v2_series_general(series: &TimeSeries, refs: &[u32], packed: u32, buf: &mut Vec<u8>) {
-    use crate::model::{
+    use crate::wire::{
+        TAG1_LEN,
+        TAG2_LEN,
+        TAG3_LEN,
+        TAG5_LEN,
         put_varint,
         put_varint_u32,
         varint_len,
@@ -1951,12 +1846,12 @@ fn write_v2_series_general(series: &TimeSeries, refs: &[u32], packed: u32, buf: 
     }
     let value_len = series.value_wire_len();
     series_len += 1 + varint_len(value_len as u64) + value_len;
-    buf.push(0x2a);
+    buf.push(TAG5_LEN);
     put_varint(series_len as u64, buf);
     // Field 1: packed uint32 labels_refs (omitted when empty, matching
     // prost's packed-repeated encoding).
     if !refs.is_empty() {
-        buf.push(0x0a);
+        buf.push(TAG1_LEN);
         put_varint_u32(packed, buf);
         for &reference in refs {
             put_varint_u32(reference, buf);
@@ -1964,7 +1859,7 @@ fn write_v2_series_general(series: &TimeSeries, refs: &[u32], packed: u32, buf: 
     }
     // Field 2 (samples) or 3 (histograms): the series' single value,
     // as a repeated field of one.
-    series.put_value(0x12, 0x1a, value_len, buf);
+    series.put_value(TAG2_LEN, TAG3_LEN, value_len, buf);
 }
 
 /// Write a single float `TimeSeriesV2` (with `packed <= 200`) into a reusable
@@ -1987,7 +1882,16 @@ fn write_v2_float_series_framed(
     frame: &mut [u8; 256],
     buf: &mut Vec<u8>,
 ) {
-    use crate::model::varint_len;
+    use crate::wire::{
+        TAG1_DOUBLE,
+        TAG1_LEN,
+        TAG2_LEN,
+        TAG2_VARINT,
+        TAG5_LEN,
+        varint_len,
+        write_varint_u32,
+        write_varint_u64,
+    };
 
     let value_len = series.sample.wire_len();
     let mut series_len = 1 + varint_len(value_len as u64) + value_len;
@@ -1995,11 +1899,11 @@ fn write_v2_float_series_framed(
         series_len += 1 + varint_len_u32(packed) + packed as usize;
     }
     let mut pos = 0usize;
-    frame[pos] = 0x2a;
+    frame[pos] = TAG5_LEN;
     pos += 1;
     write_varint_u64(series_len as u64, frame, &mut pos);
     if !refs.is_empty() {
-        frame[pos] = 0x0a;
+        frame[pos] = TAG1_LEN;
         pos += 1;
         write_varint_u32(packed, frame, &mut pos);
         if max_sym <= 0x80 {
@@ -2022,78 +1926,22 @@ fn write_v2_float_series_framed(
             }
         }
     }
-    frame[pos] = 0x12;
+    frame[pos] = TAG2_LEN;
     pos += 1;
     frame[pos] = value_len as u8;
     pos += 1;
     if series.sample.value != 0.0 {
-        frame[pos] = 0x09;
+        frame[pos] = TAG1_DOUBLE;
         pos += 1;
         frame[pos..pos + 8].copy_from_slice(&series.sample.value.to_le_bytes());
         pos += 8;
     }
     if series.sample.timestamp != 0 {
-        frame[pos] = 0x10;
+        frame[pos] = TAG2_VARINT;
         pos += 1;
-        write_varint_u64(
-            u64::from_le_bytes(series.sample.timestamp.to_le_bytes()),
-            frame,
-            &mut pos,
-        );
+        write_varint_u64(series.sample.timestamp.cast_unsigned(), frame, &mut pos);
     }
     buf.extend_from_slice(&frame[..pos]);
-}
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bytes are masked to 7 bits before the cast"
-)]
-fn write_varint_u64(mut value: u64, dst: &mut [u8], pos: &mut usize) {
-    while value >= 0x80 {
-        dst[*pos] = (value & 0x7f) as u8 | 0x80;
-        *pos += 1;
-        value >>= 7;
-    }
-    dst[*pos] = value as u8;
-    *pos += 1;
-}
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bytes are masked to 7 bits before the cast"
-)]
-fn write_varint_u32(value: u32, dst: &mut [u8], pos: &mut usize) {
-    if value < 0x80 {
-        dst[*pos] = value as u8;
-        *pos += 1;
-    } else if value < 0x4000 {
-        dst[*pos] = (value & 0x7f) as u8 | 0x80;
-        dst[*pos + 1] = (value >> 7) as u8;
-        *pos += 2;
-    } else {
-        write_varint_u64(u64::from(value), dst, pos);
-    }
-}
-
-/// Remove native histogram samples, as Prometheus does for an endpoint
-/// without `send_native_histograms`. Stale markers of histogram series are
-/// float samples and stay.
-#[cfg(test)]
-fn drop_native_histograms(batch: &mut Vec<TimeSeries>) {
-    batch.retain(|series| series.histogram.is_none());
-}
-
-/// Split off up to `max_samples` worth of leading series from `pending`.
-/// Returns the chunk and the number of samples it holds (one per series).
-#[cfg(test)]
-fn split_batch(pending: &mut Vec<TimeSeries>, max_samples: usize) -> (Vec<TimeSeries>, usize) {
-    let cut = max_samples.min(pending.len());
-    let rest = pending.split_off(cut);
-    let chunk = std::mem::replace(pending, rest);
-    let samples = chunk.len();
-    (chunk, samples)
 }
 
 #[cfg(test)]
@@ -2276,28 +2124,9 @@ mod tests {
             histogram: Some(Box::default()),
             ..series("h", 1)
         };
-        let mut batch = vec![series("a", 1), histogram, series("b", 1)];
-        drop_native_histograms(&mut batch);
-        assert_eq!(batch, vec![series("a", 1), series("b", 1)]);
-    }
-
-    #[test]
-    fn split_batch_respects_sample_budget() {
-        let mut pending = vec![series("a", 3), series("b", 3), series("c", 3)];
-        let (chunk, samples) = split_batch(&mut pending, 2);
-        assert_eq!(chunk.len(), 2);
-        assert_eq!(samples, 2);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].labels[0].value, "c");
-    }
-
-    #[test]
-    fn split_batch_takes_all_when_under_budget() {
-        let mut pending = vec![series("a", 1), series("b", 1)];
-        let (chunk, samples) = split_batch(&mut pending, 100);
-        assert_eq!(chunk.len(), 2);
-        assert_eq!(samples, 2);
-        assert_eq!(pending, Vec::<TimeSeries>::new());
+        let mut batch = SeriesBatch::from_timeseries(&[series("a", 1), histogram, series("b", 1)]);
+        batch.drop_native_histograms();
+        assert_eq!(batch.to_timeseries(), vec![series("a", 1), series("b", 1)]);
     }
 
     #[test]
@@ -3121,16 +2950,10 @@ queue_config:
             ] {
                 let mut state_fast = SenderScratch::default();
                 let mut filtered = Vec::new();
-                let mut fast_count = 0usize;
-                let mut fast_hists = 0u64;
-                filter_taken_segments(
-                    &taken,
-                    &configs,
-                    &mut state_fast.relabel,
-                    &mut filtered,
-                    &mut fast_count,
-                    &mut fast_hists,
-                );
+                let counts =
+                    filter_taken_segments(&taken, &configs, &mut state_fast.relabel, &mut filtered)
+                        .expect("clean filter fast path");
+                let fast_count = counts.series;
                 let mut fast_v2 = Vec::new();
                 let mut fast_v1 = Vec::new();
                 if fast_count > 0 {
@@ -3243,17 +3066,8 @@ queue_config:
         let taken = vec![(batch, 0..1)];
         let mut state = SenderScratch::default();
         let mut filtered = Vec::new();
-        let mut count = 0usize;
-        let mut hists = 0u64;
         assert!(
-            !filter_taken_segments(
-                &taken,
-                &configs,
-                &mut state.relabel,
-                &mut filtered,
-                &mut count,
-                &mut hists,
-            ),
+            filter_taken_segments(&taken, &configs, &mut state.relabel, &mut filtered).is_none(),
             "0-label series must trigger fallback to general path so it is dropped"
         );
         relabel_taken_segments(&taken, &configs, &mut state);
