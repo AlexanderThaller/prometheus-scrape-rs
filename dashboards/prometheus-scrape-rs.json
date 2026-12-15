@@ -45,11 +45,11 @@
         "enable": true,
         "iconColor": "orange",
         "name": "Restarts",
-        "expr": "changes(process_start_time_seconds{job=\"$job\", instance=~\"$instance\"}[2m]) > 0",
+        "expr": "max by (job, instance) (process_start_time_seconds{job=\"$job\", instance=~\"$instance\"}) * 1000",
         "step": "1m",
-        "titleFormat": "Agent restarted",
+        "titleFormat": "Agent started",
         "textFormat": "{{instance}}",
-        "useValueForTime": false
+        "useValueForTime": true
       }
     ]
   },
@@ -112,8 +112,7 @@
         "current": {},
         "options": [],
         "regex": "",
-        "hide": 0,
-        "allValue": ".*"
+        "hide": 0
       },
       {
         "type": "query",
@@ -2352,14 +2351,14 @@
     {
       "type": "timeseries",
       "title": "Dropped by metric relabeling",
-      "description": "Samples per scrape removed by metric_relabel_configs.",
+      "description": "Samples per scrape removed by metric_relabel_configs, for successful scrapes only: a rejected scrape reports no samples after relabeling.",
       "targets": [
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (job) (scrape_samples_scraped{job=~\"$target_job\"} - scrape_samples_post_metric_relabeling{job=~\"$target_job\"})",
+          "expr": "sum by (job) ((scrape_samples_scraped{job=~\"$target_job\"} - scrape_samples_post_metric_relabeling{job=~\"$target_job\"}) and (up{job=~\"$target_job\"} == 1))",
           "legendFormat": "{{job}}",
           "refId": "A",
           "range": true,
