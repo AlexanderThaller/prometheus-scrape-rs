@@ -1006,4 +1006,24 @@ mod tests {
         }
         assert_eq!(interner.table_capacity(), cap_before);
     }
+
+    #[test]
+    fn fresh_interner_syncs_with_non_empty_arena_without_duplicating_symbols() {
+        let mut batch = SeriesBatch::from_timeseries(&[TimeSeries {
+            labels: vec![Label::new("__name__", "up")],
+            sample: Sample {
+                value: 1.0,
+                timestamp: 1_000,
+            },
+            identity_hash: 0,
+            histogram: None,
+        }]);
+        let before_len = batch.arena.len();
+        let existing_sym = batch.entry_labels(&batch.series[0])[0].value;
+
+        let mut interner = StringInterner::default();
+        assert_eq!(interner.intern(&mut batch.arena, "up"), existing_sym);
+        assert_eq!(batch.arena.len(), before_len);
+        assert_eq!(interner.lookup(&batch.arena, "up"), Some(existing_sym));
+    }
 }

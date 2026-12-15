@@ -312,6 +312,12 @@ fn check_prometheus_metadata(line: &[u8], line_no: usize) -> Result<(), ParseErr
             format!("expected metric name after {}", kind.as_str()),
         ));
     };
+    if !text.is_empty() && !is_space(text[0]) {
+        return Err(ParseError::new(
+            line_no,
+            format!("expected whitespace after {} metric name", kind.as_str()),
+        ));
+    }
     if kind == MetadataKind::Type {
         let metric_type = text.get(1..).unwrap_or_default();
         if !matches!(
@@ -353,15 +359,15 @@ fn skip_required_space(bytes: &[u8]) -> Option<&[u8]> {
     (skipped > 0).then(|| &bytes[skipped..])
 }
 
-/// `bytes` past the metric name a `# TYPE` line starts with: a quoted string
-/// (text format 1.0.0) or a run up to the next space or tab.
+/// `bytes` past the metric name a `# TYPE` line starts with: a non-empty
+/// quoted string (text format 1.0.0) or a run up to the next space or tab.
 fn skip_type_name(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.first() == Some(&b'"') {
         let mut i = 1;
         while i < bytes.len() {
             match bytes[i] {
                 b'\\' => i += 2,
-                b'"' => return Some(&bytes[i + 1..]),
+                b'"' => return (i > 1).then(|| &bytes[i + 1..]),
                 _ => i += 1,
             }
         }
@@ -4216,10 +4222,17 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
             "# TYPE m counter ",
             "# TYPE m  counter",
             "# TYPE m.x gauge",
+            "# TYPE m!counter",
+            "# TYPE m.counter",
+            "# TYPE \"m\"xcounter",
+            "# TYPE \"\" counter",
             "# TYPE 1m gauge",
             "# TYPE \"m gauge",
             "# HELP 1m help",
             "# HELP {m} help",
+            "# HELP m.x some help",
+            "# HELP \"m\"garbage",
+            "# HELP \"\" text",
         ] {
             let body = format!("{line}\nm 1\n");
             assert_eq!(parse_all_paths(&body, false), None, "{line:?}");

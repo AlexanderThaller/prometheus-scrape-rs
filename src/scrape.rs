@@ -370,6 +370,17 @@ pub fn spawn_jobs(
     let body_pool = Arc::new(BodyBufferPool::default());
     let parking = Arc::new(ParkingLot::default());
     let remote_write = watch::channel(remote_write.clone()).1;
+    // Close the parking lot as soon as shutdown is signalled so detached
+    // end-of-run staleness timers abort immediately instead of firing during
+    // shutdown or holding remote-write handles open past job exit.
+    {
+        let mut close_shutdown = shutdown.clone();
+        let close_parking = Arc::clone(&parking);
+        tokio::spawn(async move {
+            let _ = close_shutdown.wait_for(|stop| *stop).await;
+            close_parking.close();
+        });
+    }
 
     let mut handles = Vec::with_capacity(config.scrape_configs.len());
     for job in &config.scrape_configs {
@@ -390,6 +401,7 @@ pub fn spawn_jobs(
             shutdown: shutdown.clone(),
         };
         let discovery = crate::sd::watch(&prepared.job);
+        let job_parking = Arc::clone(&parking);
         let job_task = run_job(
             prepared.job,
             config.global.clone(),
@@ -401,6 +413,7 @@ pub fn spawn_jobs(
         );
         handles.push(tokio::spawn(async move {
             drop(job_task.await);
+            job_parking.close();
         }));
     }
     if !client_pool.is_empty() {
@@ -537,6 +550,10 @@ enum Slot {
         ticket: u64,
         state: Box<ParkedLoop>,
         timer: tokio::task::AbortHandle,
+        /// If an earlier slot for this key was already `Expiring`, a
+        /// successor claiming this parked state still waits for those
+        /// end-of-run markers to be queued first.
+        wait_for: Option<watch::Receiver<bool>>,
     },
     /// The timer is sending the end-of-run markers; a successor waits for
     /// them so its samples are queued after them.
@@ -588,10 +605,14 @@ impl ParkingLot {
     }
 
     /// Park a stopped loop's state and spawn its expiry timer while holding
-    /// the entries lock so the timer can never observe the slot missing (even
-    /// with a zero delay) and a concurrent `claim` always sees the timer's
-    /// abort handle. A second loop parking under the same key replaces the
-    /// first (cancelling its timer).
+    /// the `closed` read lock and `entries` lock so:
+    /// - if the lot is already closed (or closing), nothing is spawned or
+    ///   inserted and `state` is dropped immediately;
+    /// - the timer can never observe the slot missing (even with a zero delay)
+    ///   and a concurrent `claim` always sees the timer's abort handle.
+    ///
+    /// A second loop parking under the same key replaces the first (cancelling
+    /// its timer).
     fn park_with_timer(
         &self,
         job: &Arc<str>,
@@ -599,19 +620,34 @@ impl ParkingLot {
         state: ParkedLoop,
         spawn_timer: impl FnOnce(u64) -> tokio::task::AbortHandle,
     ) {
+        let closed = self
+            .closed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *closed {
+            return;
+        }
         let ticket = self.ticket();
         let previous = {
             let mut entries = self.lock();
+            let entry = (Arc::clone(job), key);
+            let wait_for = match entries.get(&entry) {
+                Some(Slot::Expiring { done, .. }) => Some(done.clone()),
+                Some(Slot::Parked { wait_for, .. }) => wait_for.clone(),
+                None => None,
+            };
             let timer = spawn_timer(ticket);
             entries.insert(
-                (Arc::clone(job), key),
+                entry,
                 Slot::Parked {
                     ticket,
                     state: Box::new(state),
                     timer,
+                    wait_for,
                 },
             )
         };
+        drop(closed);
         if let Some(Slot::Parked { timer, .. }) = previous {
             timer.abort();
         }
@@ -632,6 +668,7 @@ impl ParkingLot {
                 ticket,
                 state: Box::new(state),
                 timer,
+                wait_for: None,
             },
         );
         if let Some(Slot::Parked { timer, .. }) = previous {
@@ -644,12 +681,17 @@ impl ParkingLot {
     /// state is gone then).
     async fn claim(&self, job: &Arc<str>, key: u64) -> Option<ParkedLoop> {
         let entry = (Arc::clone(job), key);
-        let mut done = {
+        let (state, mut done) = {
             let mut entries = self.lock();
             match entries.remove(&entry) {
-                Some(Slot::Parked { state, timer, .. }) => {
+                Some(Slot::Parked {
+                    state,
+                    timer,
+                    wait_for,
+                    ..
+                }) => {
                     timer.abort();
-                    return Some(*state);
+                    (Some(*state), wait_for)
                 }
                 Some(Slot::Expiring { ticket, done }) => {
                     entries.insert(
@@ -659,14 +701,16 @@ impl ParkingLot {
                             done: done.clone(),
                         },
                     );
-                    done
+                    (None, Some(done))
                 }
                 None => return None,
             }
         };
-        // An error means the timer task is gone, which is done as well.
-        let _ = done.wait_for(|done| *done).await;
-        None
+        if let Some(ref mut done) = done {
+            // An error means the timer task is gone, which is done as well.
+            let _ = done.wait_for(|done| *done).await;
+        }
+        state
     }
 
     /// Start sending the end-of-run markers, unless the state was claimed
@@ -2410,7 +2454,14 @@ fn rederive_markers(
     // canonical post-relabel, sorted `identity_hash` values match even when
     // `metric_relabel_configs` drops/rewrites labels or exporters reorder
     // labels across scrapes.
-    let _ = finalize_batch(&mut parsed, target, scratch);
+    if let Err(err) = finalize_batch(&mut parsed, target, scratch) {
+        warn!(
+            url = target.url,
+            err, "retained scrape body failed to finalize; staleness markers skipped"
+        );
+        scratch.interner.clear();
+        return SeriesBatch::default();
+    }
     parsed.histograms.clear();
 
     let mut consumed = vec![false; vanished.len()];
@@ -2510,7 +2561,8 @@ impl BenchFinalize {
             raw_labels,
         )
         .expect("benchmark body parses");
-        finalize_batch(&mut batch, &self.target, &mut self.scratch);
+        finalize_batch(&mut batch, &self.target, &mut self.scratch)
+            .expect("benchmark batch finalizes");
         batch.len()
     }
 }
@@ -2686,29 +2738,37 @@ async fn scrape_once(
                     crate::telemetry::METRICS
                         .samples_scraped_total
                         .add(scraped as u64);
-                    let status = finalize_batch(&mut parsed, target, scratch);
-                    let final_len = parsed.len();
-                    if let Some(message) = post_relabel_error(&mut parsed, target, status) {
-                        parsed.labels.clear();
-                        scratch.raw_labels = parsed.labels;
-                        scratch.interner.clear();
-                        // Prometheus keeps counting past sample_limit, so
-                        // `scrape_samples_post_metric_relabeling` still
-                        // reports every sample relabeling kept.
-                        if target.sample_limit > 0 && final_len as u64 > target.sample_limit {
-                            kept = final_len;
+                    match finalize_batch(&mut parsed, target, scratch) {
+                        Ok(status) => {
+                            let final_len = parsed.len();
+                            if let Some(message) = post_relabel_error(&mut parsed, target, status) {
+                                parsed.labels.clear();
+                                scratch.raw_labels = parsed.labels;
+                                scratch.interner.clear();
+                                // Prometheus keeps counting past sample_limit,
+                                // so `scrape_samples_post_metric_relabeling`
+                                // still reports every sample relabeling kept.
+                                if target.sample_limit > 0 && final_len as u64 > target.sample_limit
+                                {
+                                    kept = final_len;
+                                }
+                                error = Some(message);
+                            } else {
+                                up = 1.0;
+                                kept = final_len;
+                                batch = parsed;
+                                // Like Prometheus, an empty body does not flush
+                                // the series cache (but a body whose series
+                                // were all dropped by relabeling does).
+                                flush_cache = !body.bytes.is_empty();
+                                if target.track_staleness {
+                                    retained_body = Some(body);
+                                }
+                            }
                         }
-                        error = Some(message);
-                    } else {
-                        up = 1.0;
-                        kept = final_len;
-                        batch = parsed;
-                        // Like Prometheus, an empty body does not flush the
-                        // series cache (but a body whose series were all
-                        // dropped by relabeling does).
-                        flush_cache = !body.bytes.is_empty();
-                        if target.track_staleness {
-                            retained_body = Some(body);
+                        Err(message) => {
+                            scratch.interner.clear();
+                            error = Some(message);
                         }
                     }
                 }
@@ -2809,6 +2869,12 @@ fn needs_legacy_name_check(batch: &SeriesBatch, target: &Target) -> bool {
 /// Append the 5 synthetic report series (`up`, `scrape_duration_seconds`, ...)
 /// directly into `batch`, using `target.report_labels` pre-sorted with
 /// `__name__` spliced at `target.report_name_pos`.
+///
+/// If the target itself exposed a series with the exact same final label set
+/// and timestamp (e.g., bare `up` or `scrape_duration_seconds`), the colliding
+/// synthetic report series is skipped (matching Prometheus's
+/// `ErrDuplicateSampleForTimestamp` on report append) so the remote-write
+/// request never carries duplicate timestamps for one series.
 fn append_report_series(
     batch: &mut SeriesBatch,
     target: &Target,
@@ -2817,6 +2883,7 @@ fn append_report_series(
     interner: &mut StringInterner,
     line_labels: &mut Vec<LabelRef>,
 ) {
+    let existing_len = batch.series.len();
     let name_sym = interner.intern(&mut batch.arena, METRIC_NAME_LABEL);
     let pos = target.report_name_pos;
     line_labels.clear();
@@ -2838,7 +2905,25 @@ fn append_report_series(
         });
     }
     for (metric_name, value) in REPORT_METRIC_NAMES.into_iter().zip(report.values()) {
+        // Fast path: if `metric_name` was never interned by the scraped
+        // payload, no scraped series can collide with this report series.
+        let maybe_collides =
+            existing_len > 0 && interner.lookup(&batch.arena, metric_name).is_some();
         line_labels[pos].value = interner.intern(&mut batch.arena, metric_name);
+        if maybe_collides {
+            let mut hasher = crate::hash::LabelSetHasher::default();
+            for label in line_labels.iter() {
+                let name_h = crate::hash::hash_bytes(batch.arena.get_bytes(label.name));
+                let val_h = crate::hash::hash_bytes(batch.arena.get_bytes(label.value));
+                hasher.write_label(name_h, val_h);
+            }
+            let report_hash = hasher.finish();
+            if batch.series[..existing_len].iter().any(|entry| {
+                entry.identity_hash == report_hash && entry.sample.timestamp == timestamp
+            }) {
+                continue;
+            }
+        }
         batch.push_series(line_labels, Sample { value, timestamp }, 0, None);
     }
 }
@@ -3003,7 +3088,7 @@ fn finalize_batch(
     batch: &mut SeriesBatch,
     target: &Target,
     scratch: &mut ScrapeScratch,
-) -> FinalizeStatus {
+) -> Result<FinalizeStatus, String> {
     let (target_conflict_free, external_conflict_free) =
         intern_target_and_external_labels(target, &mut batch.arena, scratch);
     let check_names = needs_legacy_name_check(batch, target);
@@ -3045,8 +3130,19 @@ fn finalize_batch(
             continue;
         }
         let sorted_start = batch.labels.len();
-        let label_start = crate::wire::to_u32(sorted_start);
-        let label_len = crate::wire::to_u32(scratch.line_labels.len());
+        let (Ok(label_start), Ok(label_len)) = (
+            u32::try_from(sorted_start),
+            u32::try_from(scratch.line_labels.len()),
+        ) else {
+            batch.series.clear();
+            batch.labels.clear();
+            old_labels.clear();
+            scratch.raw_labels = old_labels;
+            return Err(
+                "finalized batch label offset or count exceeds u32::MAX; scrape discarded"
+                    .to_owned(),
+            );
+        };
         scratch
             .sort
             .push_sorted(&batch.arena, &scratch.line_labels, &mut batch.labels);
@@ -3076,7 +3172,7 @@ fn finalize_batch(
     scratch.last_final_labels = batch.labels.len();
     old_labels.clear();
     scratch.raw_labels = old_labels;
-    status
+    Ok(status)
 }
 
 impl ScrapeScratch {
@@ -3290,7 +3386,7 @@ pub(crate) fn finalize_for_test(
         name_validation: NameValidationScheme::default(),
         track_staleness: true,
     };
-    finalize_batch(&mut parsed, &target, &mut scratch);
+    finalize_batch(&mut parsed, &target, &mut scratch).expect("finalize succeeds");
     parsed.to_timeseries()
 }
 
@@ -3346,7 +3442,7 @@ pub(crate) fn run_staleness_sequence_for_test(
             raw_labels,
         )
         .expect("test scrape parses");
-        finalize_batch(&mut parsed, &target, &mut scratch);
+        finalize_batch(&mut parsed, &target, &mut scratch).expect("finalize succeeds");
         let retained = ScrapeBody {
             bytes: buf,
             format: BodyFormat::Text,
@@ -3605,7 +3701,7 @@ mod tests {
             &mut scratch.interner,
         )
         .expect("body parses");
-        finalize_batch(&mut parsed, target, &mut scratch);
+        finalize_batch(&mut parsed, target, &mut scratch).expect("finalize succeeds");
         parsed
     }
 
@@ -3622,7 +3718,9 @@ mod tests {
             Vec::new(),
         )
         .expect("body parses");
-        finalize_batch(&mut parsed, target, &mut scratch).invalid_legacy_name
+        finalize_batch(&mut parsed, target, &mut scratch)
+            .expect("finalize succeeds")
+            .invalid_legacy_name
     }
 
     fn legacy_target() -> Target {
@@ -4184,6 +4282,12 @@ mod tests {
         lot.close();
         lot.send_unless_closed(&remote_write, 1, markers());
         assert_eq!(captured.drain().len(), 1);
+
+        let job: Arc<str> = Arc::from("job");
+        lot.park_with_timer(&job, 1, ParkedLoop::new(true), |_| {
+            panic!("timer must not be spawned after close");
+        });
+        assert_eq!(lot.len(), 0);
     }
 
     #[test]
@@ -4614,7 +4718,7 @@ relabel_configs:
                 Vec::new(),
             )
             .expect("only the span/bucket consistency is checked at parse time");
-            let status = finalize_batch(&mut parsed, target, &mut scratch);
+            let status = finalize_batch(&mut parsed, target, &mut scratch)?;
             post_relabel_error(&mut parsed, target, status).map_or(Ok(parsed), Err)
         };
         let drop_bad: Vec<RelabelConfig> = serde_saphyr::from_str(
@@ -4667,7 +4771,7 @@ relabel_configs:
             Vec::new(),
         )
         .expect("body parses");
-        finalize_batch(&mut parsed, target, &mut scratch);
+        finalize_batch(&mut parsed, target, &mut scratch).expect("finalize succeeds");
         parsed
     }
 
@@ -4959,7 +5063,7 @@ relabel_configs:
             track_staleness: false,
         };
 
-        finalize_batch(&mut parsed, &target, &mut scratch);
+        finalize_batch(&mut parsed, &target, &mut scratch).expect("finalize succeeds");
         let series = parsed.to_timeseries();
         assert_eq!(series.len(), 1);
         let exported_count = series[0]
@@ -5141,7 +5245,7 @@ relabel_configs:
             Vec::new(),
         )
         .expect("parse");
-        let status = finalize_batch(&mut batch, &target, &mut scratch);
+        let status = finalize_batch(&mut batch, &target, &mut scratch).expect("finalize succeeds");
         assert!(batch.is_empty(), "0-label series must be dropped");
         assert!(!status.missing_metric_name);
 
@@ -5163,7 +5267,7 @@ relabel_configs:
             Vec::new(),
         )
         .expect("parse");
-        let status = finalize_batch(&mut batch, &target, &mut scratch);
+        let status = finalize_batch(&mut batch, &target, &mut scratch).expect("finalize succeeds");
         assert!(
             status.missing_metric_name,
             "removing __name__ while other labels remain must flag missing_metric_name"
@@ -5727,5 +5831,77 @@ scrape_configs:
         );
         let added: Vec<usize> = steps.iter().map(|step| step.2).collect();
         assert_eq!(added, [1, 0, 0]);
+    }
+
+    #[test]
+    fn append_report_series_skips_series_colliding_with_scraped_metrics() {
+        let target = test_target();
+        let mut scratch = ScrapeScratch::default();
+        let mut batch = parse_body(
+            &target,
+            b"up 0\nhttp_requests_total 5\n",
+            BodyFormat::Text,
+            1_000,
+            &mut scratch.interner,
+            Vec::new(),
+        )
+        .expect("parses");
+        finalize_batch(&mut batch, &target, &mut scratch).expect("finalizes");
+        append_report_series(
+            &mut batch,
+            &target,
+            1_000,
+            ScrapeReport {
+                up: 1.0,
+                duration_seconds: 0.01,
+                samples_scraped: 2.0,
+                samples_post_metric_relabeling: 2.0,
+                series_added: 2.0,
+            },
+            &mut scratch.interner,
+            &mut scratch.line_labels,
+        );
+        let all = batch.to_timeseries();
+        // 2 scraped + 4 non-colliding report series (`up` is not duplicated).
+        assert_eq!(all.len(), 6);
+        let up_samples: Vec<f64> = all
+            .iter()
+            .filter(|s| get_label(&s.labels, METRIC_NAME_LABEL) == "up")
+            .map(|s| s.sample.value)
+            .collect();
+        assert_eq!(up_samples, [0.0]);
+    }
+
+    #[tokio::test]
+    async fn parking_over_expiring_still_waits_for_markers_on_claim() {
+        let lot = Arc::new(ParkingLot::default());
+        let job: Arc<str> = Arc::from("job");
+        let ticket1 = lot.ticket();
+        lot.park(
+            &job,
+            7,
+            ticket1,
+            ParkedLoop::new(true),
+            tokio::spawn(async {}).abort_handle(),
+        );
+        let (_state1, done1) = lot.expire(&job, 7, ticket1).expect("expiring");
+
+        // Second loop parks over the expiring slot.
+        lot.park_with_timer(&job, 7, ParkedLoop::new(true), |_| {
+            tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await }).abort_handle()
+        });
+
+        let claim = tokio::spawn({
+            let lot = Arc::clone(&lot);
+            let job = Arc::clone(&job);
+            async move { lot.claim(&job, 7).await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !claim.is_finished(),
+            "successor must wait for previous expiring slot's markers"
+        );
+        lot.finish(&job, 7, ticket1, &done1);
+        assert!(claim.await.expect("claim task"));
     }
 }

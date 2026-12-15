@@ -372,6 +372,29 @@ impl std::fmt::Debug for DirWatcher {
     }
 }
 
+/// Reverse `glob::Pattern::escape`'s literal metacharacter escapes (`[[]`,
+/// `[]]`, `[*]`, `[?]`) applied to the config directory prefix by
+/// [`crate::config::Config::resolve_paths`], so `notify::Watcher` watches the
+/// real filesystem directory.
+fn unescape_glob_literals(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(idx) = rest.find('[') {
+        out.push_str(&rest[..idx]);
+        rest = &rest[idx..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && matches!(bytes[1], b'[' | b']' | b'*' | b'?') && bytes[2] == b']' {
+            out.push(char::from(bytes[1]));
+            rest = &rest[3..];
+        } else {
+            out.push('[');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The parent directory of each `file_sd` pattern, deduplicated (`.` for a
 /// bare file name).
 fn watch_dirs(configs: &[crate::config::FileSdConfig]) -> Vec<PathBuf> {
@@ -379,11 +402,11 @@ fn watch_dirs(configs: &[crate::config::FileSdConfig]) -> Vec<PathBuf> {
         .iter()
         .flat_map(|config| &config.files)
         .map(|pattern| {
-            Path::new(pattern)
+            let parent = Path::new(pattern)
                 .parent()
                 .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf()
+                .unwrap_or_else(|| Path::new("."));
+            PathBuf::from(unescape_glob_literals(&parent.to_string_lossy()))
         })
         .collect();
     dirs.into_iter().collect()
@@ -781,6 +804,18 @@ mod tests {
                 PathBuf::from("/srv/sd"),
                 PathBuf::from("."),
             ]
+        );
+    }
+
+    #[test]
+    fn watch_dirs_unescapes_resolved_config_dir_metacharacters() {
+        let configs = vec![crate::config::FileSdConfig {
+            files: vec!["/tmp/agent[[]prod[]]/targets/*.json".to_owned()],
+            ..crate::config::FileSdConfig::default()
+        }];
+        assert_eq!(
+            watch_dirs(&configs),
+            [PathBuf::from("/tmp/agent[prod]/targets")]
         );
     }
 }

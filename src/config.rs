@@ -356,6 +356,10 @@ pub struct GlobalConfig {
     /// How targets are asked to escape names; unset follows the validation
     /// scheme (see [`GlobalConfig::name_escaping`]).
     pub metric_name_escaping_scheme: Option<NameEscapingScheme>,
+    /// Invalid `external_labels` names dropped during env-var expansion
+    /// (empty value), retained solely so [`Self::validate`] still rejects
+    /// them. Always empty for valid configs.
+    dropped_invalid_external_labels: Vec<String>,
 }
 
 /// Deserialization wire view of [`GlobalConfig`] that tracks whether
@@ -420,25 +424,32 @@ impl From<RawGlobalConfig> for GlobalConfig {
             .unwrap_or_else(|| {
                 PromDuration::from_duration(scrape_interval.as_duration().min(default_timeout))
             });
+        let scheme = raw.metric_name_validation_scheme.unwrap_or_default();
+        let mut external_labels = BTreeMap::new();
+        let mut dropped_invalid_external_labels = Vec::new();
+        // Prometheus expands env vars in external label values; a label whose
+        // value ends up empty is the same as no label at all (its remote-write
+        // label builder deletes it), but invalid names must still fail
+        // `validate()`.
+        for (name, value) in raw.external_labels {
+            let value = expand_external_label_value(&value, |var| std::env::var(var).ok());
+            if !value.is_empty() {
+                external_labels.insert(name, value);
+            } else if !scheme.is_valid_label_name(&name) || name == crate::model::METRIC_NAME_LABEL
+            {
+                dropped_invalid_external_labels.push(name);
+            }
+        }
         Self {
             scrape_interval,
             scrape_timeout,
-            // Prometheus expands env vars in external label values; a label
-            // whose value ends up empty is the same as no label at all (its
-            // remote-write label builder deletes it).
-            external_labels: raw
-                .external_labels
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    let value = expand_external_label_value(&value, |var| std::env::var(var).ok());
-                    (!value.is_empty()).then_some((name, value))
-                })
-                .collect(),
+            external_labels,
             scrape_protocols: raw.scrape_protocols,
             scrape_native_histograms: raw.scrape_native_histograms,
             always_scrape_classic_histograms: raw.always_scrape_classic_histograms,
             metric_name_validation_scheme: raw.metric_name_validation_scheme,
             metric_name_escaping_scheme: raw.metric_name_escaping_scheme,
+            dropped_invalid_external_labels,
         }
     }
 }
@@ -454,6 +465,7 @@ impl Default for GlobalConfig {
             always_scrape_classic_histograms: false,
             metric_name_validation_scheme: None,
             metric_name_escaping_scheme: None,
+            dropped_invalid_external_labels: Vec::new(),
         }
     }
 }
@@ -567,7 +579,11 @@ impl GlobalConfig {
             );
         }
         let scheme = self.name_validation();
-        for name in self.external_labels.keys() {
+        for name in self
+            .external_labels
+            .keys()
+            .chain(&self.dropped_invalid_external_labels)
+        {
             if !scheme.is_valid_label_name(name) || name == crate::model::METRIC_NAME_LABEL {
                 anyhow::bail!("global.external_labels: invalid label name {name:?}");
             }
@@ -600,7 +616,9 @@ pub struct ScrapeConfig {
     pub honor_timestamps: bool,
     pub basic_auth: Option<BasicAuth>,
     pub authorization: Option<Authorization>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub bearer_token: Option<String>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub bearer_token_file: Option<PathBuf>,
     #[serde(deserialize_with = "null_as_default")]
     pub tls_config: TlsConfig,
@@ -914,6 +932,7 @@ impl Default for FileSdConfig {
 pub struct BasicAuth {
     pub username: String,
     pub password: Option<String>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub password_file: Option<PathBuf>,
 }
 
@@ -921,7 +940,9 @@ pub struct BasicAuth {
 #[serde(deny_unknown_fields, default)]
 pub struct Authorization {
     pub r#type: String,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub credentials: Option<String>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub credentials_file: Option<PathBuf>,
 }
 
@@ -939,8 +960,11 @@ impl Default for Authorization {
 #[serde(deny_unknown_fields, default)]
 pub struct TlsConfig {
     pub insecure_skip_verify: bool,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub ca_file: Option<PathBuf>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub cert_file: Option<PathBuf>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub key_file: Option<PathBuf>,
 }
 
@@ -999,6 +1023,7 @@ pub struct RemoteWriteConfig {
     pub headers: HashMap<String, String>,
     pub basic_auth: Option<BasicAuth>,
     pub authorization: Option<Authorization>,
+    #[serde(deserialize_with = "empty_as_unset")]
     pub bearer_token: Option<String>,
     #[serde(deserialize_with = "null_as_default")]
     pub tls_config: TlsConfig,
@@ -2924,5 +2949,55 @@ remote_write:
         .expect_err("zero remote_timeout is invalid")
         .to_string();
         assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn empty_auth_and_tls_fields_are_treated_as_unset() {
+        let cfg = parse_yaml(
+            r#"
+scrape_configs:
+  - job_name: app
+    bearer_token: ""
+    bearer_token_file: /var/run/secrets/token
+    tls_config:
+      ca_file: ""
+      cert_file: ""
+      key_file: ""
+    static_configs:
+      - targets: ["127.0.0.1:9100"]
+remote_write:
+  - url: https://mimir.example/api/v1/push
+    authorization:
+      credentials: ""
+      credentials_file: /var/run/secrets/cred
+"#,
+        )
+        .expect("empty string path/token fields mean unset");
+        let job = &cfg.scrape_configs[0];
+        assert!(job.bearer_token.is_none());
+        assert_eq!(
+            job.bearer_token_file.as_deref(),
+            Some(Path::new("/var/run/secrets/token"))
+        );
+        assert!(job.tls_config.ca_file.is_none());
+        assert!(job.tls_config.cert_file.is_none());
+        assert!(job.tls_config.key_file.is_none());
+        let auth = cfg.remote_write[0].authorization.as_ref().expect("auth");
+        assert!(auth.credentials.is_none());
+        assert_eq!(
+            auth.credentials_file.as_deref(),
+            Some(Path::new("/var/run/secrets/cred"))
+        );
+    }
+
+    #[test]
+    fn empty_valued_external_labels_still_validate_names() {
+        for bad in [
+            "global:\n  external_labels:\n    __name__: \"\"\n",
+            "global:\n  metric_name_validation_scheme: legacy\n  external_labels:\n    \
+             invalid-name: \"$PROMETHEUS_SCRAPE_RS_UNSET_VAR_FOR_TEST\"\n",
+        ] {
+            assert!(parse_yaml(bad).is_err(), "expected error for:\n{bad}");
+        }
     }
 }
