@@ -222,6 +222,7 @@ the series.
 The agent also
 exposes its own self-monitoring metrics on `GET /metrics` and pushes them
 via remote-write; see [docs/metrics.md](docs/metrics.md) for the full list.
+A Grafana dashboard for them is in [dashboards/](dashboards/README.md).
 
 ### Kubernetes service discovery
 
