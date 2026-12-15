@@ -1,0 +1,19 @@
+# Workloads for `run.sh scaling` (see docs/scaling.adoc).
+#
+#   targets    scrape targets per agent
+#   series     series per target (a multiple of 100: avalanche serves 40
+#              gauges, 40 counters and 2 classic histograms with 7 buckets,
+#              times --series-count)
+#   interval   scrape interval in seconds
+#   churn      seconds after which avalanche replaces every series (0: never)
+#   pods       avalanche pods serving the targets (targets must divide evenly)
+#
+# name       targets  series  interval  churn  pods
+small        10       1000    15        0      1
+medium       100      1000    15        0      2
+large        500      1000    15        0      10
+xlarge       1000     1000    15        0      20
+few-big      20       25000   15        0      10
+many-small   5000     100     15        0      10
+churn        100      1000    15        300    2
+fast         100      1000    5         0      2

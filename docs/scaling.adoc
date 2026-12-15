@@ -1,0 +1,293 @@
+= Scaling: prometheus-scrape-rs vs. Prometheus agent
+:toc:
+
+How CPU and memory grow with the scrape workload, for prometheus-scrape-rs
+and Prometheus in agent mode, from 10 targets with 10k series to 1,000
+targets with 1M series, plus differently shaped workloads of the same size.
+Measured on 2026-12-14 with `integration/run.sh scaling`
+(see `integration/README.md`).
+
+== Summary
+
+* *CPU:* prometheus-scrape-rs uses about a third of Prometheus' CPU in every
+  workload, roughly 9 millicores per 10k samples/s against 29.
+* *Memory:* with a CPU limit of 4 cores, Prometheus grows by about 2 KiB per
+  active series, prometheus-scrape-rs by about 0.4 KiB. At 1M series that is
+  1.9 GiB against 0.45 GiB. Below about 20k series Prometheus is smaller:
+  rs has a fixed baseline of about 80 MiB with 4 worker threads.
+* *Without a CPU limit*, rs's memory grows with the machine's core count
+  (one tokio worker and one allocator heap per core). On the 32-thread test
+  machine its baseline rises to about 155 MiB and medium uses 485 MiB instead
+  of 142 MiB. Prometheus barely changes. Give rs a CPU limit, or see
+  <<threads>>.
+* *Many small targets* cost both agents more than the same series in fewer
+  targets: per-target state dominates (≈115 KiB per target for rs,
+  ≈290 KiB for Prometheus).
+* *Series churn* doubles Prometheus' memory within 20 minutes: replaced
+  series stay in its memory until the next WAL truncation. rs holds steady,
+  with or without staleness tracking.
+* *Staleness tracking* (`--staleness.enable-tracking`, which Prometheus
+  always does) costs rs 2–30% more memory, most with many targets, and no
+  measurable CPU.
+* All agents did the same work in every run: the same samples/s in, the same
+  compressed remote-write bytes out (within 0.3%), no failed or dropped
+  samples. The one exception is `churn`, where `rs` without staleness
+  tracking sends no staleness markers (5% fewer samples); `rs-stale` matches
+  Prometheus there too.
+
+== Setup
+
+[cols="1,3"]
+|===
+| Machine | AMD Ryzen 9 5950X (16 cores, 32 threads), 62 GiB RAM, Linux 7.3
+| Cluster | single-node k3s v1.37.1 in rootless podman (`integration/run.sh`)
+| prometheus-scrape-rs | `ghcr.io/alexanderthaller/prometheus-scrape-rs:main` at `d810e4b` (the PGO release build)
+| Prometheus | `quay.io/prometheus/prometheus:v3.16.0 --agent`, WAL on an `emptyDir`
+| Targets | https://github.com/prometheus-community/avalanche[avalanche] v0.7.0
+| Receiver | nginx answering `204` to every request
+|===
+
+Three agents run side by side with one shared config and are measured at the
+same time:
+
+[cols="1,3"]
+|===
+| `rs` | prometheus-scrape-rs with its defaults (staleness tracking off)
+| `rs-stale` | prometheus-scrape-rs with `--staleness.enable-tracking`
+| `prom` | Prometheus `--agent`
+|===
+
+Every workload starts from fresh avalanche pods and fresh agents (so
+Prometheus starts with an empty WAL). Measuring starts once the agents have
+run for 10 minutes and lasts 10 minutes, with a reading of each container's
+cgroup from the kubelet's cAdvisor every 30 seconds. The main runs give each
+agent a CPU limit of 4 cores: Prometheus sizes `GOMAXPROCS` from it and rs
+its tokio worker pool, as they would in a typical Kubernetes deployment.
+None of the agents came close to the limit (the highest peak was 256
+millicores).
+
+The scrape config is one static job. Each avalanche pod is listed as several
+targets, told apart by a `copy` label, so 1,000 targets need only 20 pods.
+Each target serves 40 gauges, 40 counters and 2 classic histograms (7
+buckets) times `--series-count`, with 4 extra labels, values changing once
+per scrape interval. Scrape protocols, remote-write queue settings and
+everything else are the defaults. The remote-write protocol is 1.0.
+
+The sink keeps the receiver out of the measurement: it takes no CPU from the
+agents' machine worth mentioning and never pushes back. That also means
+nothing checks what was sent. Instead, each agent's own counters are read at
+the start and end of the measurement:
+
+Samples/s in::
+  scraped samples plus the five report series per scrape (`up`,
+  `scrape_duration_seconds`, ...) plus staleness markers.
+  Prometheus: `prometheus_agent_samples_appended_total`.
+  rs: `samples_scraped_total + 5 × scrapes_total + staleness_markers_total`.
+Remote write KiB/s::
+  compressed bytes accepted by the sink
+  (`prometheus_remote_storage_bytes_total`,
+  `prometheus_scrape_rs_remote_write_sent_bytes_total`).
+Errors::
+  samples (Prometheus) or batches and series (rs) dropped or failed.
+  Zero in every run.
+
+"Working set" is the container's cgroup working set, which for Prometheus
+includes the WAL's active page cache. RSS max is close to it for every agent
+here.
+
+== Workloads
+
+Defined in `integration/config/scaling.tsv`.
+
+[cols="2,1,1,1,1,4",options="header"]
+|===
+| Workload | Targets | Series/target | Interval | Series | What it shows
+
+| `small` | 10 | 1,000 | 15s | 10k | the baseline
+| `medium` | 100 | 1,000 | 15s | 100k | a typical cluster
+| `large` | 500 | 1,000 | 15s | 500k | a large cluster
+| `xlarge` | 1,000 | 1,000 | 15s | 1M | the largest here
+| `few-big` | 20 | 25,000 | 15s | 500k | `large`'s series in few huge targets (several MB per body)
+| `many-small` | 5,000 | 100 | 15s | 500k | `large`'s series in many tiny targets
+| `churn` | 100 | 1,000 | 15s | 100k | `medium`, every series replaced every 5 minutes
+| `fast` | 100 | 1,000 | 5s | 100k | `medium` at three times the sample rate
+|===
+
+== Results (CPU limit 4)
+
+CPU in millicores, averaged over the 10 minutes. Memory is the average
+working set in MiB.
+
+[cols="2,1,1,1,1,1,1,1",options="header"]
+|===
+| Workload | Samples/s | CPU `rs` | CPU `rs-stale` | CPU `prom` | Mem `rs` | Mem `rs-stale` | Mem `prom`
+
+| `small` | 670 | 1 | 1 | 4 | 81 | 83 | 62
+| `medium` | 6,700 | 6 | 6 | 20 | 142 | 151 | 224
+| `large` | 33,500 | 30 | 30 | 99 | 278 | 302 | 983
+| `xlarge` | 67,000 | 58 | 60 | 192 | 446 | 507 | 1,963
+| `few-big` | 33,340 | 20 | 20 | 62 | 208 | 256 | 899
+| `many-small` | 35,000 | 68 | 68 | 191 | 797 | 1,034 | 2,294
+| `churn` | 6,700 / 7,033 | 6 | 6 | 21 | 151 | 162 | 485
+| `fast` | 20,100 | 17 | 18 | 50 | 154 | 154 | 283
+|===
+
+`churn` takes in 7,033 samples/s with staleness markers (`rs-stale`, `prom`)
+and 6,700 without (`rs`).
+
+=== Detail
+
+Peak CPU is the highest rate between two readings 30s apart; working set
+max and RSS max are the highest readings.
+
+[cols="2,1,1,1,1,1,1,1",options="header"]
+|===
+| Workload / agent | CPU avg | CPU peak | WS avg | WS max | RSS max | Samples/s in | RW KiB/s
+
+| `small` / `rs` | 1 | 1 | 80.9 | 83.1 | 78.8 | 670 | 16
+| `small` / `rs-stale` | 1 | 1 | 82.8 | 84.3 | 80.8 | 670 | 16
+| `small` / `prom` | 4 | 5 | 61.7 | 65.0 | 62.8 | 670 | 16
+| `medium` / `rs` | 6 | 9 | 142.0 | 151.0 | 139.7 | 6,700 | 158
+| `medium` / `rs-stale` | 6 | 8 | 150.6 | 155.2 | 146.4 | 6,700 | 158
+| `medium` / `prom` | 20 | 28 | 223.6 | 224.8 | 221.0 | 6,700 | 158
+| `large` / `rs` | 30 | 37 | 277.8 | 287.3 | 265.4 | 33,500 | 792
+| `large` / `rs-stale` | 30 | 45 | 302.0 | 308.5 | 286.1 | 33,501 | 792
+| `large` / `prom` | 99 | 158 | 983.1 | 984.7 | 978.5 | 33,500 | 790
+| `xlarge` / `rs` | 58 | 91 | 446.4 | 457.8 | 433.6 | 66,999 | 1,586
+| `xlarge` / `rs-stale` | 60 | 78 | 507.0 | 518.6 | 489.4 | 66,999 | 1,586
+| `xlarge` / `prom` | 192 | 237 | 1,963.0 | 1,964.1 | 1,956.0 | 67,000 | 1,583
+| `few-big` / `rs` | 20 | 26 | 207.5 | 214.6 | 203.4 | 33,340 | 802
+| `few-big` / `rs-stale` | 20 | 27 | 256.0 | 272.7 | 253.4 | 33,340 | 802
+| `few-big` / `prom` | 62 | 80 | 898.5 | 909.0 | 904.3 | 33,340 | 802
+| `many-small` / `rs` | 68 | 101 | 797.2 | 808.6 | 715.2 | 34,999 | 841
+| `many-small` / `rs-stale` | 68 | 95 | 1,033.7 | 1,049.5 | 948.4 | 34,999 | 841
+| `many-small` / `prom` | 191 | 256 | 2,293.6 | 2,311.8 | 2,303.1 | 35,000 | 843
+| `churn` / `rs` | 6 | 9 | 151.1 | 155.9 | 146.0 | 6,700 | 157
+| `churn` / `rs-stale` | 6 | 10 | 161.5 | 177.2 | 157.5 | 7,033 | 165
+| `churn` / `prom` | 21 | 34 | 484.8 | 544.4 | 539.4 | 7,033 | 165
+| `fast` / `rs` | 17 | 23 | 154.1 | 159.2 | 146.2 | 20,100 | 478
+| `fast` / `rs-stale` | 18 | 24 | 153.8 | 160.4 | 146.2 | 20,100 | 478
+| `fast` / `prom` | 50 | 65 | 283.4 | 286.5 | 281.8 | 20,100 | 477
+|===
+
+== Observations
+
+=== Growth with series count
+
+From `small` to `xlarge` (10k to 1M series, same target size):
+
+[cols="2,1,1",options="header"]
+|===
+| | `rs` | `prom`
+
+| CPU per 10k samples/s | ≈ 8.7 millicores | ≈ 28.7 millicores
+| Memory per 1k series | ≈ 0.37 MiB | ≈ 1.92 MiB
+| Memory at 10k series | 81 MiB | 62 MiB
+| Memory at 1M series | 446 MiB | 1,963 MiB
+|===
+
+Both grow linearly. rs's CPU stays at about 30% of Prometheus' throughout,
+its memory falls from 130% of Prometheus' at 10k series to 23% at 1M. The
+lines cross at about 20k series.
+
+=== Target shape
+
+`large`, `few-big` and `many-small` all carry about 500k series at 15s:
+
+[cols="2,1,1,1,1",options="header"]
+|===
+| Workload | CPU `rs` | CPU `prom` | Mem `rs` | Mem `prom`
+
+| `few-big` (20 × 25,000) | 20 | 62 | 208 | 899
+| `large` (500 × 1,000) | 30 | 99 | 278 | 983
+| `many-small` (5,000 × 100) | 68 | 191 | 797 | 2,294
+|===
+
+The number of targets matters more than the number of series for both: each
+scrape has a fixed cost (a request, a scrape loop, report series, a
+remote-write label set per target). Going from 500 to 5,000 targets adds
+about 115 KiB of memory per target for rs and about 290 KiB for
+Prometheus, and more than doubles both agents' CPU. With staleness tracking,
+rs keeps one more compressed body per target, which shows here most
+(+30%).
+
+=== Series churn
+
+In `churn` avalanche replaces all 100k series every 5 minutes. Prometheus'
+memory goes from 224 MiB (`medium`) to 485 MiB on average, peaking at
+544 MiB: the agent keeps the series it has seen in memory until its WAL is
+truncated (every two hours by default), so 20 minutes of churn leaves four
+generations of series behind. rs only keeps state for each target's latest
+scrape: `rs` uses 6% more than in `medium`, `rs-stale`
+7%. Only `rs-stale` emits the staleness markers Prometheus does (7,033
+samples/s in, against 6,700 for `rs`, which has tracking off).
+
+=== Scrape interval
+
+`fast` scrapes `medium`'s targets every 5s instead of 15s. CPU triples for
+all agents, as expected with three times the samples. rs's memory stays the
+same (154 against 142 MiB). Prometheus' rises by about a quarter (283
+against 224 MiB); this run does not show which part of it grows.
+
+[[threads]]
+=== Without a CPU limit
+
+The same `small`, `medium` and `large` runs with no CPU limit, so every agent
+sees all 32 hardware threads:
+
+[cols="2,1,1,1,1,1,1",options="header"]
+|===
+| Workload | Mem `rs` | Mem `rs-stale` | Mem `prom` | Mem `rs`, limit 4 | Mem `prom`, limit 4 | CPU `rs` / `prom`
+
+| `small` | 157 | 164 | 63 | 81 | 62 | 1 / 4
+| `medium` | 485 | 503 | 236 | 142 | 224 | 6 / 19
+| `large` | 682 | 740 | 971 | 278 | 983 | 32 / 87
+|===
+
+CPU is unchanged, but rs's memory more than doubles. It starts one tokio
+worker per hardware thread, and the extra memory is anonymous heap growing
+with the number of workers: in a quick check with the `small` workload, a
+2-core limit (2 workers) brought `rs-stale` down to 46 MiB of anonymous
+memory against 182 MiB with 32 workers. That points at per-thread allocator heaps (`mimalloc`)
+that each keep freed memory around for reuse. Prometheus' Go runtime shares
+its heap between threads, so its memory barely changes.
+
+Until rs caps its worker count or returns more memory to the system, set a
+CPU limit (or run on a node with few cores): rs then needs the least memory
+of the three from about 20k series up. Possible fixes, not measured here:
+cap the tokio worker count independently of the core count (rs needs at
+most a few hundred millicores even at 1M series), or tune `mimalloc` to
+release memory sooner (`MIMALLOC_PURGE_DELAY=0` alone took 171 MiB down to
+137 MiB in the same check).
+
+== Limits of this benchmark
+
+* One machine, one run per workload, 10 minutes each after 10 minutes of
+  warmup. The CPU figures are small, so differences of a few millicores are
+  noise. Prometheus' memory is not fully settled after 20 minutes (its first
+  WAL truncation comes after two hours), and `churn` would keep growing.
+* All three agents and the avalanche pods share the machine's CPU. None of
+  them came close to saturating it.
+* Synthetic targets: avalanche's metric and label names are regular and
+  short, its values change once per interval. Real exporters compress
+  differently and vary in body size. The integration suite's resource usage
+  section in the main `README.md` measures real exporters.
+* The sink accepts everything immediately. A slow or failing receiver makes
+  both agents buffer, which is not measured here, and rs has no WAL
+  (buffering happens in memory).
+* Remote-write 1.0 only, static targets only (no service discovery), no
+  native histograms.
+
+== Reproducing
+
+[source,sh]
+----
+export PRS_IMAGE=ghcr.io/alexanderthaller/prometheus-scrape-rs:main
+integration/run.sh scaling                                    # all, CPU limit 4
+SCALING_CPU_LIMIT= integration/run.sh scaling small medium large  # no limit
+integration/run.sh down
+----
+
+The full matrix takes about four hours. Results are written to
+`integration/.scaling/`: one Markdown table per workload and
+`results.jsonl` with one object per agent and workload.
