@@ -115,3 +115,41 @@ WARMUP=1800 integration/run.sh usage 1800
 Memory keeps rising for about the first 20 minutes, so a longer `WARMUP`
 gives steady-state numbers. The latest results are in the main
 [README](../README.md#resource-usage).
+
+The table also has each agent's own view of its work, read from its
+`/metrics` at the start and end: samples taken in per second (scraped samples,
+report series and staleness markers), compressed remote-write KiB/s, and
+samples or batches it failed to deliver.
+
+## Scaling benchmark
+
+`run.sh scaling [workload...]` compares resource usage across the synthetic
+workloads in [`config/scaling.tsv`](config/scaling.tsv), from 10 targets with
+1,000 series each up to 1,000 targets (1M series), plus few-huge-targets,
+many-tiny-targets, series churn and a 5s interval. It deploys into its own
+`scaling` namespace, with only these parts:
+
+- [avalanche](https://github.com/prometheus-community/avalanche) pods
+  serving the targets, as static targets (each pod is scraped as several
+  targets, told apart by a `copy` label),
+- `rs` (defaults), `rs-stale` (`--staleness.enable-tracking`) and `prom`
+  (Prometheus `--agent`), all with one shared config,
+- a sink: nginx answering 204 to every remote write, so no receiver takes
+  CPU or pushes back.
+
+Every workload gets fresh avalanche pods and fresh agents, then `usage` runs
+once the agents have been up `SCALING_WARMUP` seconds (default 600), for
+`SCALING_DURATION` seconds (default 600). Each agent gets a CPU limit of
+`SCALING_CPU_LIMIT` cores (default 4; empty for none). Both runtimes size
+their thread pools to it, and rs's memory depends on its worker count. The
+results go to `integration/.scaling/` as one Markdown table per workload and
+`results.jsonl`. The latest run is written up in
+[`docs/scaling.adoc`](../docs/scaling.adoc).
+
+```sh
+PRS_IMAGE=ghcr.io/alexanderthaller/prometheus-scrape-rs:main integration/run.sh scaling
+SCALING_CPU_LIMIT= integration/run.sh scaling small medium   # no CPU limit
+```
+
+Use a cluster without the integration suite's namespace deployed, or it
+shares the CPU.

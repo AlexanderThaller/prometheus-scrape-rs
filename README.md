@@ -302,6 +302,9 @@ The rs agents ran the PGO image CI published for commit `9d9bf1b`
 rises over the first 20 minutes or so and then holds steady. For
 Prometheus, the working set includes the WAL's page cache.
 
+How usage grows from 10k to 1M series, with many small or few huge targets,
+series churn and faster intervals, is in [docs/scaling.adoc](docs/scaling.adoc).
+
 ## Known gaps vs. Prometheus agent mode
 
 - No WAL: samples buffered in memory only; a long remote-storage outage

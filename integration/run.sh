@@ -16,6 +16,9 @@
 #   integration/run.sh all     up, test, and down unless KEEP=1
 #   integration/run.sh usage [seconds]
 #                              measure each agent's CPU and memory (default 1800s)
+#   integration/run.sh scaling [workload...]
+#                              resource usage of rs vs Prometheus per workload
+#                              in config/scaling.tsv (default: all of them)
 #   integration/run.sh reload  rebuild + reload only the agent image
 #   integration/run.sh down    delete the cluster container
 #   integration/run.sh kubectl ...   kubectl against the test cluster
@@ -29,6 +32,11 @@
 #                      uptime before `usage` starts measuring (default 180)
 #   USAGE=<seconds>    `all` also measures CPU and memory for that long,
 #                      after the tests
+#   SCALING_WARMUP     `scaling`: agent uptime before measuring (default 600)
+#   SCALING_DURATION   `scaling`: seconds to measure each workload (default 600)
+#   SCALING_OUT        `scaling`: results directory (default integration/.scaling)
+#   SCALING_CPU_LIMIT  `scaling`: CPU limit for every agent (default 4; empty
+#                      for none). Both size their thread pools to it.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -181,6 +189,124 @@ measure_usage() {
     cargo run --quiet --manifest-path "$here/Cargo.toml" --bin usage
 }
 
+# The scaling benchmark: per workload, fresh avalanche pods and fresh agents,
+# then `usage` once the agents have run SCALING_WARMUP seconds.
+scaling() {
+  local out=${SCALING_OUT:-$here/.scaling}
+  mkdir -p "$out"
+  if kc get namespace integration >/dev/null 2>&1; then
+    log "warning: the integration namespace is deployed too and shares the CPU"
+  fi
+  kc apply -f "$here/k8s/scaling.yaml" >/dev/null
+  kc -n scaling rollout status deploy/sink --timeout=300s
+
+  local ran=0 name targets series interval churn pods
+  while read -r name targets series interval churn pods; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    if (($# > 0)) && [[ " $* " != *" $name "* ]]; then continue; fi
+    scaling_workload "$name" "$targets" "$series" "$interval" "$churn" "$pods" "$out"
+    ran=$((ran + 1))
+  done < "$here/config/scaling.tsv"
+  if ((ran == 0)); then
+    log "no workload in config/scaling.tsv matches: $*"
+    exit 2
+  fi
+  log "results in $out (results.jsonl and one Markdown table per workload)"
+}
+
+scaling_workload() {
+  local name=$1 targets=$2 series=$3 interval=$4 churn=$5 pods=$6 out=$7
+  if ((targets % pods != 0 || series % 100 != 0)); then
+    log "workload $name: targets must divide by pods, series by 100"
+    exit 2
+  fi
+  local copies=$((targets / pods)) timeout=$((interval < 10 ? interval : 10))
+  local cpu_limit=${SCALING_CPU_LIMIT-4}
+  local label="$name, cpu ${cpu_limit:-unlimited}"
+  log "workload $label: $targets targets x $series series every ${interval}s" \
+    "(churn ${churn}s, $pods avalanche pods)"
+
+  kc -n scaling delete deploy/rs deploy/rs-stale deploy/prom sts/avalanche \
+    --ignore-not-found --wait >/dev/null
+  kc -n scaling wait --for=delete pod -l 'app in (rs,rs-stale,prom,avalanche)' \
+    --timeout=300s >/dev/null 2>&1 || :
+
+  kc apply -f - >/dev/null <<EOF
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: avalanche
+  namespace: scaling
+spec:
+  serviceName: avalanche
+  replicas: $pods
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: avalanche}
+  template:
+    metadata:
+      labels: {app: avalanche}
+    spec:
+      containers:
+        - name: avalanche
+          image: quay.io/prometheuscommunity/avalanche:v0.7.0
+          args:
+            - --gauge-metric-count=40
+            - --counter-metric-count=40
+            - --histogram-metric-count=2
+            - --histogram-metric-bucket-count=7
+            - --series-count=$((series / 100))
+            - --label-count=4
+            - --value-interval=$interval
+            - --series-interval=$churn
+            - --metric-interval=0
+          ports:
+            - {name: metrics, containerPort: 9001}
+          readinessProbe:
+            tcpSocket: {port: metrics}
+            periodSeconds: 5
+EOF
+  kc -n scaling rollout status sts/avalanche --timeout=600s
+
+  # One static group per copy, listing every avalanche pod: the copy label
+  # makes each (pod, copy) pair its own target.
+  local config="$state/scaling-agent.yml" pod_list i
+  pod_list=$(for ((i = 0; i < pods; i++)); do
+    printf ', avalanche-%d.avalanche.scaling.svc:9001' "$i"
+  done)
+  pod_list=${pod_list#, }
+  {
+    printf 'global:\n  scrape_interval: %ds\n  scrape_timeout: %ds\n' "$interval" "$timeout"
+    printf 'scrape_configs:\n  - job_name: avalanche\n    static_configs:\n'
+    for ((i = 0; i < copies; i++)); do
+      printf '      - targets: [%s]\n        labels: {copy: "%d"}\n' "$pod_list" "$i"
+    done
+    printf 'remote_write:\n  - url: http://sink.scaling.svc:8080/api/v1/write\n'
+  } > "$config"
+  kc -n scaling create configmap scaling-config --from-file=agent.yml="$config" \
+    --dry-run=client -o yaml | kc apply -f - >/dev/null
+  kc apply -f "$here/k8s/scaling.yaml" >/dev/null
+  if [[ -n "$cpu_limit" ]]; then
+    kc -n scaling set resources deploy/rs deploy/rs-stale deploy/prom \
+      --limits="cpu=$cpu_limit" >/dev/null
+  fi
+  for d in rs rs-stale prom; do
+    kc -n scaling rollout status "deploy/$d" --timeout=300s
+  done
+
+  local expected=$(((series + 5) * targets / interval))
+  log "measuring $label (expect about $expected samples/s per agent)"
+  {
+    printf '## %s\n\n%s targets x %s series, %ss interval, churn %ss;' \
+      "$label" "$targets" "$series" "$interval" "$churn"
+    printf ' about %s samples/s expected\n\n' "$expected"
+    WORKLOAD="$label" NAMESPACE=scaling AGENTS=rs,rs-stale,prom \
+      WARMUP="${SCALING_WARMUP:-600}" DURATION="${SCALING_DURATION:-600}" \
+      JSON_OUT="$out/results.jsonl" \
+      cargo run --quiet --manifest-path "$here/Cargo.toml" --bin usage
+  } | tee "$out/$name-cpu${cpu_limit:-unlimited}.md"
+}
+
 cluster_down() {
   log "removing $name"
   "$runtime" rm -f -v "$name" >/dev/null 2>&1 || :
@@ -202,6 +328,11 @@ case "$cmd" in
     ;;
   test) run_tests "$@" ;;
   usage) measure_usage "$@" ;;
+  scaling)
+    cluster_up
+    image_up
+    scaling "$@"
+    ;;
   all)
     cluster_up
     image_up
@@ -215,7 +346,7 @@ case "$cmd" in
   down) cluster_down ;;
   kubectl) kc "$@" ;;
   *)
-    sed -n '2,31p' "$0" >&2
+    sed -n '2,37p' "$0" >&2
     exit 2
     ;;
 esac

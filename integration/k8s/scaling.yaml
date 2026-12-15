@@ -1,0 +1,171 @@
+# Scaling benchmark (run.sh scaling): three agents scrape the same avalanche
+# targets and remote-write to a sink that accepts and discards every request,
+# so only the agents' own cost is measured. run.sh renders the avalanche
+# StatefulSet and the agent-config ConfigMap per workload.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: scaling
+---
+# The sink: nginx reads each remote-write body and answers 204. Nothing is
+# stored, so the receiver never pushes back and never competes for memory.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sink-nginx
+  namespace: scaling
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      client_max_body_size 0;
+      access_log off;
+      location / { return 204; }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sink
+  namespace: scaling
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: sink}
+  template:
+    metadata:
+      labels: {app: sink}
+    spec:
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx:1.29-alpine
+          ports:
+            - {name: http, containerPort: 8080}
+          volumeMounts:
+            - {name: conf, mountPath: /etc/nginx/conf.d}
+      volumes:
+        - name: conf
+          configMap: {name: sink-nginx}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sink
+  namespace: scaling
+spec:
+  selector: {app: sink}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+# Headless, so every avalanche pod has its own DNS name
+# (avalanche-0.avalanche.scaling.svc) to use as a static target.
+apiVersion: v1
+kind: Service
+metadata:
+  name: avalanche
+  namespace: scaling
+spec:
+  clusterIP: None
+  selector: {app: avalanche}
+  ports:
+    - {name: metrics, port: 9001, targetPort: metrics}
+---
+# The agents. rs runs with its defaults; rs-stale also tracks series for
+# staleness markers, which Prometheus always does.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rs
+  namespace: scaling
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: rs}
+  template:
+    metadata:
+      labels: {app: rs}
+    spec:
+      containers:
+        - name: agent
+          image: localhost/prometheus-scrape-rs:integration
+          imagePullPolicy: Never
+          args: [--config.file=/etc/agent/agent.yml, --log.level=info]
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+      volumes:
+        - name: config
+          configMap: {name: scaling-config}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rs-stale
+  namespace: scaling
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: rs-stale}
+  template:
+    metadata:
+      labels: {app: rs-stale}
+    spec:
+      containers:
+        - name: agent
+          image: localhost/prometheus-scrape-rs:integration
+          imagePullPolicy: Never
+          args:
+            - --config.file=/etc/agent/agent.yml
+            - --log.level=info
+            - --staleness.enable-tracking
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+      volumes:
+        - name: config
+          configMap: {name: scaling-config}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prom
+  namespace: scaling
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: prom}
+  template:
+    metadata:
+      labels: {app: prom}
+    spec:
+      containers:
+        - name: agent
+          image: quay.io/prometheus/prometheus:v3.16.0
+          args:
+            - --agent
+            - --config.file=/etc/agent/agent.yml
+            - --storage.agent.path=/data
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: metrics}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/agent}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: config
+          configMap: {name: scaling-config}
+        - name: data
+          emptyDir: {}
