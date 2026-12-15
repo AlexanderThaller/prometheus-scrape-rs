@@ -31,7 +31,9 @@ Measured on 2026-12-14 with `integration/run.sh scaling`
   measurable CPU.
 * All agents did the same work in every run: the same samples/s in, the same
   compressed remote-write bytes out (within 0.3%), no failed or dropped
-  samples.
+  samples. The one exception is `churn`, where `rs` without staleness
+  tracking sends no staleness markers (5% fewer samples); `rs-stale` matches
+  Prometheus there too.
 
 == Setup
 
@@ -217,8 +219,8 @@ memory goes from 224 MiB (`medium`) to 485 MiB on average, peaking at
 truncated (every two hours by default), so 20 minutes of churn leaves four
 generations of series behind. rs only keeps state for each target's latest
 scrape: `rs` uses 6% more than in `medium`, `rs-stale`
-7%, and both emit the same staleness markers Prometheus does (7,033
-samples/s in instead of 6,700).
+7%. Only `rs-stale` emits the staleness markers Prometheus does (7,033
+samples/s in, against 6,700 for `rs`, which has tracking off).
 
 === Scrape interval
 

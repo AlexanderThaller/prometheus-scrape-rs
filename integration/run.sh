@@ -286,9 +286,11 @@ EOF
   kc -n scaling create configmap scaling-config --from-file=agent.yml="$config" \
     --dry-run=client -o yaml | kc apply -f - >/dev/null
   kc apply -f "$here/k8s/scaling.yaml" >/dev/null
+  # An omitted request defaults to the limit: three agents requesting 4 CPUs
+  # each would not fit on a small node. The limit alone sizes the runtimes.
   if [[ -n "$cpu_limit" ]]; then
     kc -n scaling set resources deploy/rs deploy/rs-stale deploy/prom \
-      --limits="cpu=$cpu_limit" >/dev/null
+      --requests=cpu=100m --limits="cpu=$cpu_limit" >/dev/null
   fi
   for d in rs rs-stale prom; do
     kc -n scaling rollout status "deploy/$d" --timeout=300s

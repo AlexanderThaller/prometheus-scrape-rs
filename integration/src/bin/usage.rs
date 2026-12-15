@@ -72,13 +72,14 @@ struct Counters {
     /// Samples (Prometheus) or batches and series (rs) that never reached the
     /// endpoint.
     errors: f64,
+    /// `process_start_time_seconds`: which process the counters came from.
+    process_start: Option<f64>,
 }
 
-/// [`Counters`] at a point in time, from one process.
+/// [`Counters`] at a point in time.
 #[derive(Debug, Clone, Copy)]
 struct CounterReading {
     at: Instant,
-    pod_start: f64,
     counters: Counters,
 }
 
@@ -148,7 +149,7 @@ fn main() {
                     }
                     s.readings.push((elapsed, *reading));
                     if s.first_counters.is_none() {
-                        s.first_counters = read_counters(&setup, agent, reading.start_time);
+                        s.first_counters = read_counters(&setup, agent);
                     }
                 }
             }
@@ -163,8 +164,8 @@ fn main() {
         }
     }
     for (agent, s) in &mut samples {
-        if let Some((_, last)) = s.readings.last() {
-            s.last_counters = read_counters(&setup, agent, last.start_time);
+        if !s.readings.is_empty() {
+            s.last_counters = read_counters(&setup, agent);
         }
     }
 
@@ -265,9 +266,8 @@ fn cadvisor(node: &str) -> Result<String, String> {
 }
 
 /// The agent's counters, read through the API server's pod proxy. `None`
-/// (with a message) if the pod cannot be read; `pod_start` ties the reading
-/// to the container run cAdvisor reported.
-fn read_counters(setup: &Setup, agent: &str, pod_start: f64) -> Option<CounterReading> {
+/// (with a message) if the pod cannot be read.
+fn read_counters(setup: &Setup, agent: &str) -> Option<CounterReading> {
     let ns = &setup.namespace;
     let result = kubectl(&[
         "-n",
@@ -297,7 +297,6 @@ fn read_counters(setup: &Setup, agent: &str, pod_start: f64) -> Option<CounterRe
     match result {
         Ok(body) => Some(CounterReading {
             at: Instant::now(),
-            pod_start,
             counters: parse_counters(agent, &body),
         }),
         Err(e) => {
@@ -326,7 +325,9 @@ fn parse_counters(agent: &str, body: &str) -> Counters {
         let Some(Ok(value)) = rest.split_whitespace().next().map(str::parse::<f64>) else {
             continue;
         };
-        if is_prometheus(agent) {
+        if name == "process_start_time_seconds" {
+            c.process_start = Some(value);
+        } else if is_prometheus(agent) {
             match name {
                 "prometheus_agent_samples_appended_total" => c.samples += value,
                 "prometheus_remote_storage_bytes_total" => c.sent_bytes += value,
@@ -478,11 +479,12 @@ impl Row {
             .fold(0.0, f64::max));
         row.rss_max_mib = mib(s.readings.iter().map(|(_, r)| r.rss).fold(0.0, f64::max));
         if let (Some(a), Some(b)) = (s.first_counters, s.last_counters) {
-            #[expect(
-                clippy::float_cmp,
-                reason = "both start times are parsed from cAdvisor's exact text"
-            )]
-            let same_process = a.pod_start == b.pod_start;
+            // A restart between the two reads resets every counter.
+            let same_process = a.counters.process_start.is_some()
+                && a.counters.process_start == b.counters.process_start;
+            if !same_process {
+                row.restarted = true;
+            }
             let secs = b.at.duration_since(a.at).as_secs_f64();
             if same_process && secs > 0.0 {
                 let (a, b) = (a.counters, b.counters);
@@ -601,13 +603,15 @@ prometheus_scrape_rs_remote_write_sent_bytes_total 4096
 prometheus_scrape_rs_remote_write_failed_batches_total 1
 prometheus_scrape_rs_remote_write_dropped_series_total 2
 prometheus_agent_samples_appended_total{type=\"float\"} 99
+process_start_time_seconds 1700000000
 ";
         assert_eq!(
             parse_counters("rs", rs),
             Counters {
                 samples: 1057.0,
                 sent_bytes: 4096.0,
-                errors: 3.0
+                errors: 3.0,
+                process_start: Some(1.7e9),
             }
         );
         let prom = "prometheus_agent_samples_appended_total{type=\"float\"} 1000
@@ -624,7 +628,8 @@ prometheus_scrape_rs_scrapes_total 10
             Counters {
                 samples: 1050.0,
                 sent_bytes: 2048.0,
-                errors: 4.0
+                errors: 4.0,
+                process_start: None,
             }
         );
     }
@@ -677,22 +682,21 @@ prometheus_scrape_rs_scrapes_total 10
     #[test]
     fn counter_rates_need_one_process() {
         let at = Instant::now();
-        let counters = |samples| Counters {
+        let counters = |samples, process_start| Counters {
             samples,
             sent_bytes: samples * 1024.0,
             errors: 0.0,
+            process_start: Some(process_start),
         };
         let mut s = Samples {
             readings: vec![(0.0, reading(100.0, 1.0)), (10.0, reading(100.0, 2.0))],
             first_counters: Some(CounterReading {
                 at,
-                pod_start: 100.0,
-                counters: counters(0.0),
+                counters: counters(0.0, 100.0),
             }),
             last_counters: Some(CounterReading {
                 at: at + Duration::from_secs(10),
-                pod_start: 100.0,
-                counters: counters(500.0),
+                counters: counters(500.0, 100.0),
             }),
             ..Samples::default()
         };
@@ -700,9 +704,17 @@ prometheus_scrape_rs_scrapes_total 10
         assert_eq!(row.samples_per_sec, Some(50.0));
         assert_eq!(row.sent_kib_per_sec, Some(50.0));
         assert_eq!(row.errors, Some(0.0));
+        assert!(!row.restarted);
 
-        s.last_counters.as_mut().expect("set").pod_start = 200.0;
-        assert_eq!(Row::new("prom", &s).samples_per_sec, None);
+        // Restarted after the last cAdvisor reading, before the last read.
+        s.last_counters
+            .as_mut()
+            .expect("set")
+            .counters
+            .process_start = Some(200.0);
+        let row = Row::new("prom", &s);
+        assert_eq!(row.samples_per_sec, None);
+        assert!(row.restarted);
     }
 
     #[test]
