@@ -1,6 +1,6 @@
 //! A lightweight Prometheus scraping agent: scrapes Prometheus exposition
-//! endpoints and forwards samples via the remote-write 1.0 protocol, driven
-//! by a standard `prometheus.yml` (agent-mode subset).
+//! endpoints and forwards samples via the remote-write 1.0 and 2.0 protocols,
+//! driven by a standard `prometheus.yml` (agent-mode subset).
 
 pub mod auth;
 pub mod batch;
@@ -19,6 +19,7 @@ pub mod sd;
 pub mod sd_k8s;
 pub mod telemetry;
 pub mod web;
+mod wire;
 
 #[cfg(test)]
 mod prop_tests;

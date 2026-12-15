@@ -1,4 +1,5 @@
-//! Target discovery: `static_configs` and `file_sd_configs`.
+//! Target discovery: `static_configs`, `file_sd_configs`, and
+//! `kubernetes_sd_configs`.
 
 use std::{
     collections::{
@@ -42,7 +43,7 @@ pub struct TargetGroup {
     pub labels: BTreeMap<String, String>,
 }
 
-/// Guard owning the background tasks spawned by [`watch`]; dropping it aborts
+/// Guard owning the background tasks spawned by [`watch()`]; dropping it aborts
 /// all discovery tasks so config reloads never leak pollers or K8s watches.
 #[derive(Debug)]
 pub struct DiscoveryGuard {
@@ -102,8 +103,8 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
 
     let job = config.job_name.clone();
     let slot_count = usize::from(has_files) + kubernetes_count;
-    let (update_tx, mut update_rx) =
-        tokio::sync::mpsc::channel::<(usize, Arc<[TargetGroup]>)>(slot_count.max(1) * 2);
+    let (update_tx, update_rx) =
+        tokio::sync::mpsc::channel::<(usize, Arc<[TargetGroup]>)>(slot_count * 2);
     let mut tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut slot = 0;
 
@@ -127,62 +128,79 @@ pub fn watch(config: &ScrapeConfig) -> (watch::Receiver<Arc<[TargetGroup]>>, Dis
     }
     drop(update_tx);
 
-    let single_dynamic_only = static_groups.is_empty() && slot_count == 1;
     let (tx, rx) = watch::channel(Arc::from(static_groups.clone()));
     let (synced_tx, synced) = watch::channel(false);
-    tasks.push(tokio::spawn(async move {
+    tasks.push(tokio::spawn(run_merger(
+        job,
+        static_groups,
+        slot_count,
+        update_rx,
+        tx,
+        synced_tx,
+    )));
+    (rx, DiscoveryGuard { tasks, synced })
+}
+
+fn publish_if_changed(
+    tx: &watch::Sender<Arc<[TargetGroup]>>,
+    job: &str,
+    groups: Arc<[TargetGroup]>,
+) {
+    tx.send_if_modified(|current| {
+        if Arc::ptr_eq(current, &groups) || **current == *groups {
+            false
+        } else {
+            debug!(job, groups = groups.len(), "discovered targets changed");
+            *current = groups;
+            true
+        }
+    });
+}
+
+async fn run_merger(
+    job: String,
+    static_groups: Vec<TargetGroup>,
+    slot_count: usize,
+    mut update_rx: tokio::sync::mpsc::Receiver<(usize, Arc<[TargetGroup]>)>,
+    tx: watch::Sender<Arc<[TargetGroup]>>,
+    synced_tx: watch::Sender<bool>,
+) {
+    let single_dynamic_only = static_groups.is_empty() && slot_count == 1;
+    let mut slots: Vec<Arc<[TargetGroup]>> = if single_dynamic_only {
+        Vec::new()
+    } else {
+        vec![Arc::from([]); slot_count]
+    };
+    let mut reported = if single_dynamic_only {
+        Vec::new()
+    } else {
+        vec![false; slot_count]
+    };
+    loop {
+        let next = tokio::select! {
+            () = tx.closed() => return,
+            msg = update_rx.recv() => msg,
+        };
+        let Some((index, groups)) = next else { return };
         if single_dynamic_only {
             // Fast path for single-source discovery (every ServiceMonitor /
             // PodMonitor job): forward the shared `Arc<[TargetGroup]>` with
             // zero cloning.
-            loop {
-                let next = tokio::select! {
-                    () = tx.closed() => return,
-                    msg = update_rx.recv() => msg,
-                };
-                let Some((_, groups)) = next else { return };
-                synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
-                tx.send_if_modified(|current| {
-                    if Arc::ptr_eq(current, &groups) || **current == *groups {
-                        false
-                    } else {
-                        debug!(job, groups = groups.len(), "discovered targets changed");
-                        *current = groups;
-                        true
-                    }
-                });
-            }
+            synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
+            publish_if_changed(&tx, &job, groups);
+            continue;
         }
-        let mut slots: Vec<Arc<[TargetGroup]>> = vec![Arc::from([]); slot_count];
-        let mut reported = vec![false; slot_count];
-        loop {
-            let next = tokio::select! {
-                () = tx.closed() => return,
-                msg = update_rx.recv() => msg,
-            };
-            let Some((index, groups)) = next else { return };
-            slots[index] = groups;
-            reported[index] = true;
-            if reported.iter().all(|&reported| reported) {
-                synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
-            }
-            let mut merged = static_groups.clone();
-            for source in &slots {
-                merged.extend(source.iter().cloned());
-            }
-            let merged: Arc<[TargetGroup]> = Arc::from(merged);
-            tx.send_if_modified(|current| {
-                if **current == *merged {
-                    false
-                } else {
-                    debug!(job, groups = merged.len(), "discovered targets changed");
-                    *current = merged;
-                    true
-                }
-            });
+        slots[index] = groups;
+        reported[index] = true;
+        if reported.iter().all(|&seen| seen) {
+            synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
         }
-    }));
-    (rx, DiscoveryGuard { tasks, synced })
+        let mut merged = static_groups.clone();
+        for source in &slots {
+            merged.extend(source.iter().cloned());
+        }
+        publish_if_changed(&tx, &job, Arc::from(merged));
+    }
 }
 
 /// How long to wait after a filesystem event before re-reading, so a burst of
@@ -209,12 +227,22 @@ fn spawn_file_sd_poller(
         let mut ticker = tokio::time::interval(refresh);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut dir_watcher = DirWatcher::new(&file_sd_configs, &job);
+        let file_sd_configs = Arc::new(file_sd_configs);
         let mut file_cache: HashMap<PathBuf, Vec<TargetGroup>> = HashMap::new();
         // The first tick completes immediately: the initial read.
         ticker.tick().await;
         loop {
-            let groups: Arc<[TargetGroup]> =
-                Arc::from(read_file_sd(&file_sd_configs, &job, &mut file_cache));
+            let configs_for_read = Arc::clone(&file_sd_configs);
+            let job_for_read = job.clone();
+            let Ok((groups, returned_cache)) = tokio::task::spawn_blocking(move || {
+                let groups = read_file_sd(&configs_for_read, &job_for_read, &mut file_cache);
+                (Arc::<[TargetGroup]>::from(groups), file_cache)
+            })
+            .await
+            else {
+                return;
+            };
+            file_cache = returned_cache;
             if update.send((file_slot, groups)).await.is_err() {
                 return;
             }
@@ -233,6 +261,12 @@ fn spawn_file_sd_poller(
     })
 }
 
+#[derive(Debug)]
+struct WatchedDir {
+    path: PathBuf,
+    failing: bool,
+}
+
 /// Watches the parent directory of every `file_sd` glob pattern.
 ///
 /// Directories rather than files are watched so atomic rename-replace (and
@@ -246,7 +280,7 @@ struct DirWatcher {
     events: tokio::sync::mpsc::Receiver<()>,
     /// Every directory to watch, and whether watching it last failed (it is
     /// missing, say). All are registered again after every refresh.
-    dirs: Vec<(PathBuf, bool)>,
+    dirs: Vec<WatchedDir>,
 }
 
 impl DirWatcher {
@@ -268,7 +302,10 @@ impl DirWatcher {
             events,
             dirs: watch_dirs(configs)
                 .into_iter()
-                .map(|dir| (dir, false))
+                .map(|path| WatchedDir {
+                    path,
+                    failing: false,
+                })
                 .collect(),
         };
         match watcher {
@@ -291,18 +328,18 @@ impl DirWatcher {
         let Some(watcher) = self.watcher.as_mut() else {
             return;
         };
-        for (dir, failing) in &mut self.dirs {
-            match notify::Watcher::watch(watcher, dir, notify::RecursiveMode::NonRecursive) {
+        for dir in &mut self.dirs {
+            match notify::Watcher::watch(watcher, &dir.path, notify::RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    if std::mem::take(failing) {
-                        debug!(job, dir = %dir.display(), "watching file_sd directory");
+                    if std::mem::take(&mut dir.failing) {
+                        debug!(job, dir = %dir.path.display(), "watching file_sd directory");
                     }
                 }
                 Err(err) => {
-                    if std::mem::replace(failing, true) {
-                        debug!(job, dir = %dir.display(), %err, "watching file_sd directory still failing");
+                    if std::mem::replace(&mut dir.failing, true) {
+                        debug!(job, dir = %dir.path.display(), %err, "watching file_sd directory still failing");
                     } else {
-                        warn!(job, dir = %dir.display(), %err, "watching file_sd directory failed, relying on refresh_interval polling until it succeeds");
+                        warn!(job, dir = %dir.path.display(), %err, "watching file_sd directory failed, relying on refresh_interval polling until it succeeds");
                     }
                 }
             }
@@ -383,29 +420,13 @@ fn read_file_sd(
                 if !seen_paths.insert(path.clone()) {
                     continue;
                 }
-                let contents = match std::fs::read_to_string(&path) {
-                    Ok(contents) => contents,
-                    Err(err) => {
-                        warn!(job, path = %path.display(), %err, "reading file_sd file");
-                        if let Some(prev) = cache.get(&path) {
-                            groups.extend(prev.iter().cloned());
-                        }
-                        continue;
-                    }
-                };
-                match parse_file_sd(&contents) {
-                    Ok(mut parsed) => {
-                        let filepath = path.display().to_string();
-                        for group in &mut parsed {
-                            group
-                                .labels
-                                .insert("__meta_filepath".to_owned(), filepath.clone());
-                        }
+                match load_file_sd_file(&path) {
+                    Ok(parsed) => {
                         cache.insert(path, parsed.clone());
                         groups.extend(parsed);
                     }
                     Err(err) => {
-                        warn!(job, path = %path.display(), %err, "parsing file_sd file");
+                        warn!(job, path = %path.display(), err = %format!("{err:#}"), "loading file_sd file");
                         if let Some(prev) = cache.get(&path) {
                             groups.extend(prev.iter().cloned());
                         }
@@ -416,6 +437,20 @@ fn read_file_sd(
     }
     cache.retain(|path, _| seen_paths.contains(path));
     groups
+}
+
+fn load_file_sd_file(path: &Path) -> anyhow::Result<Vec<TargetGroup>> {
+    use anyhow::Context as _;
+
+    let contents = std::fs::read_to_string(path).context("reading file_sd file")?;
+    let mut parsed = parse_file_sd(&contents).context("parsing file_sd file")?;
+    let filepath = path.display().to_string();
+    for group in &mut parsed {
+        group
+            .labels
+            .insert("__meta_filepath".to_owned(), filepath.clone());
+    }
+    Ok(parsed)
 }
 
 /// Adapt a `file_sd` pattern for the `glob` crate: Go's `filepath.Glob`
@@ -680,11 +715,11 @@ mod tests {
         watcher.drain();
         // Still missing: the watch fails and is retried later.
         watcher.rewatch("test");
-        assert!(watcher.dirs[0].1);
+        assert!(watcher.dirs[0].failing);
 
         std::fs::create_dir_all(&dir)?;
         watcher.rewatch("test");
-        assert!(!watcher.dirs[0].1);
+        assert!(!watcher.dirs[0].failing);
         std::fs::write(dir.join("targets.json"), r#"[{"targets": ["a:9100"]}]"#)?;
         watcher_changed(&mut watcher).await?;
 

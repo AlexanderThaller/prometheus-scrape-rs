@@ -1,12 +1,31 @@
-//! Prometheus remote-write wire types.
+//! Prometheus domain types, naming schemes, and remote-write 1.0 / 2.0 wire
+//! views.
 //!
-//! Hand-written `prost` messages matching `prompb/remote.proto` and
-//! `prompb/types.proto` from the Prometheus repository (remote-write 1.0
-//! protocol). Only the fields required for writing samples and native
-//! histograms are included; metadata and exemplars are intentionally omitted
-//! to keep payloads small.
+//! Includes the internal single-sample [`TimeSeries`] / [`Histogram`] types,
+//! prost-derived wire-decode views matching `prompb/remote.proto`,
+//! `prompb/types.proto`, and `io.prometheus.write.v2.Request`, and the
+//! [`WriteRequest::encode_into`] reference encoder. Metadata and exemplars are
+//! intentionally omitted to keep payloads small.
 
 use compact_str::CompactString;
+
+use crate::wire::{
+    TAG1_LEN,
+    TAG2_LEN,
+    TAG4_LEN,
+    WIRE_FIXED64,
+    WIRE_LEN,
+    WIRE_VARINT,
+    bytes_field_len,
+    packed_field_len,
+    put_entry_value,
+    put_v1_label,
+    put_varint,
+    v1_label_len,
+    varint_len,
+    wire_tag,
+    zigzag,
+};
 
 /// Reserved label name carrying the metric name.
 pub const METRIC_NAME_LABEL: &str = "__name__";
@@ -89,10 +108,8 @@ pub const fn is_stale_nan(value: f64) -> bool {
 }
 
 /// A label pair backed by [`CompactString`]: strings up to 24 bytes live
-/// inline (no allocation, no refcount), longer ones on the heap like a
-/// `String`. Clones are plain memcpys — unlike the reverted shared-`Bytes`
-/// labels there is no atomic refcount to contend on across scrape tasks.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// inline (no heap allocation), longer ones on the heap like a `String`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Label {
     pub name: CompactString,
     pub value: CompactString,
@@ -153,7 +170,7 @@ impl prost::Message for Label {
     }
 
     fn encoded_len(&self) -> usize {
-        string_field_len(&self.name) + string_field_len(&self.value)
+        bytes_field_len(self.name.as_bytes()) + bytes_field_len(self.value.as_bytes())
     }
 
     fn clear(&mut self) {
@@ -162,7 +179,7 @@ impl prost::Message for Label {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, Copy, PartialEq, prost::Message)]
 pub struct Sample {
     #[prost(double, tag = "1")]
     pub value: f64,
@@ -171,27 +188,21 @@ pub struct Sample {
     pub timestamp: i64,
 }
 
-/// One series carrying one sample — the pipeline's unit of work.
+/// One series carrying one sample — the owned representation of a scraped
+/// series (production hot paths use the flat arena-backed
+/// [`crate::batch::SeriesBatch`]).
 ///
-/// This is the *internal* series type, not a prost message: every series
-/// in this agent holds exactly one sample by construction (the parser
-/// emits one series per sample line, staleness markers are single-sample),
-/// so the wire protocols' `repeated samples` is a repeated-of-one written
-/// by the hand-rolled encoders. Dropping the per-series `Vec<Sample>`
-/// removed one heap allocation per series per scrape (~20% of live
-/// allocation calls).
+/// Every series in this agent holds exactly one sample by construction, so the
+/// wire protocols' `repeated samples` is written as a repeated-of-one by the
+/// hand-rolled encoders.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimeSeries {
     /// Must be sorted by label name and contain no duplicates when sent.
     pub labels: Vec<Label>,
     pub sample: Sample,
-    /// Staleness identity: `FxHash` of the series' raw exposition bytes
-    /// (metric name through the closing label brace), computed by the
-    /// parser while the line is cache-hot and consumed by the staleness
-    /// tracker. Deterministic across re-parses of the same body; keyed on
-    /// the textual form like Prometheus' scrape cache, so a formatting
-    /// change is a new identity. Zero for synthetic series (report series,
-    /// staleness markers — never tracked); never on the wire.
+    /// Series identity hash over the final sorted label set, used for
+    /// `scrape_series_added` and optional staleness tracking. Zero for
+    /// synthetic series (report series, staleness markers); never on the wire.
     pub identity_hash: u64,
     /// A native histogram sample. When set, the series carries this
     /// histogram *instead of* `sample.value`; `sample.timestamp` still holds
@@ -226,6 +237,7 @@ pub struct BucketSpan {
 }
 
 /// Counter-reset hint of a native histogram (`prompb.Histogram.ResetHint`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ResetHint {
     /// Receiver must detect counter resets itself (scraped counters).
@@ -273,8 +285,9 @@ pub struct WriteRequest {
 /// MUST be the empty string per spec. Exemplars and metadata are
 /// intentionally omitted (we forward samples and histograms only).
 ///
-/// Production encoding is hand-rolled (`remote_write::encode_v2_into`);
-/// this prost view pins that wire format and decodes it in tests.
+/// Production encoding is hand-rolled (`SeriesBatch::encode_v2_into` /
+/// `encode_v2_segments`); this prost view pins that wire format and decodes it
+/// in tests.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct WriteRequestV2 {
     #[prost(string, repeated, tag = "4")]
@@ -404,130 +417,35 @@ pub fn sort_labels(labels: &mut [Label]) {
 // the encoder below computes each length once, bottom-up, and is
 // byte-identical to the derived implementation (verified by test).
 
-/// Wire tag for a length-delimited field 1 (`labels`, `name`, `timeseries`).
-const TAG1_LEN: u8 = 0x0a;
-/// Wire tag for a length-delimited field 2 (`samples`, `value`).
-const TAG2_LEN: u8 = 0x12;
-/// Wire tag for the `double` field 1 of `Sample`.
-const TAG1_DOUBLE: u8 = 0x09;
-/// Wire tag for the `int64` field 2 of `Sample`.
-const TAG2_VARINT: u8 = 0x10;
+const TAG_SPAN_OFFSET: u8 = wire_tag(1, WIRE_VARINT);
+const TAG_SPAN_LENGTH: u8 = wire_tag(2, WIRE_VARINT);
 
-/// Encoded size of `value` as a protobuf varint (prost's branch-free form).
-#[inline]
-pub(crate) fn varint_len(value: u64) -> usize {
-    (((value | 1).leading_zeros() as usize ^ 63) * 9 + 73) / 64
-}
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bytes are masked to 7 bits before the cast"
-)]
-pub(crate) fn put_varint(mut value: u64, buf: &mut Vec<u8>) {
-    if value < 0x80 {
-        buf.push(value as u8);
-        return;
-    }
-    if value < 0x4000 {
-        buf.extend_from_slice(&[(value & 0x7f) as u8 | 0x80, (value >> 7) as u8]);
-        return;
-    }
-    let mut tmp = [0u8; 10];
-    let mut i = 0;
-    while value >= 0x80 {
-        tmp[i] = (value & 0x7f) as u8 | 0x80;
-        value >>= 7;
-        i += 1;
-    }
-    tmp[i] = value as u8;
-    buf.extend_from_slice(&tmp[..=i]);
-}
-
-/// Fast varint write for `u32` (symbol indices, packed lengths): avoids the
-/// loop for the 1-byte and 2-byte cases that cover >99% of remote-write 2.0
-/// symbol references.
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "bytes are masked to 7 bits before the cast"
-)]
-pub(crate) fn put_varint_u32(value: u32, buf: &mut Vec<u8>) {
-    if value < 0x80 {
-        buf.push(value as u8);
-    } else if value < 0x4000 {
-        buf.extend_from_slice(&[(value & 0x7f) as u8 | 0x80, (value >> 7) as u8]);
-    } else {
-        put_varint(u64::from(value), buf);
-    }
-}
-
-/// Encoded size of a string field, 0 when empty — protobuf proto3 semantics
-/// (matched by prost) skip fields holding their default value.
-#[inline]
-fn string_field_len(value: &str) -> usize {
-    if value.is_empty() {
-        0
-    } else {
-        1 + varint_len(value.len() as u64) + value.len()
-    }
-}
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "fast path checks len < 0x80 before casting to u8"
-)]
-fn put_string_field(tag: u8, value: &str, buf: &mut Vec<u8>) {
-    let len = value.len();
-    if len == 0 {
-        return;
-    }
-    if len < 0x80 {
-        buf.extend_from_slice(&[tag, len as u8]);
-    } else {
-        buf.push(tag);
-        put_varint(len as u64, buf);
-    }
-    buf.extend_from_slice(value.as_bytes());
-}
-
-/// Reinterpret an `int64` as the `u64` protobuf varints are built from
-/// (two's complement; negative values encode as 10 bytes).
-fn int64_bits(value: i64) -> u64 {
-    u64::from_le_bytes(value.to_le_bytes())
-}
-
-impl Label {
-    fn wire_len(&self) -> usize {
-        string_field_len(&self.name) + string_field_len(&self.value)
-    }
-}
+const TAG_HIST_COUNT_INT: u8 = wire_tag(1, WIRE_VARINT);
+const TAG_HIST_COUNT_FLOAT: u8 = wire_tag(2, WIRE_FIXED64);
+const TAG_HIST_SUM: u8 = wire_tag(3, WIRE_FIXED64);
+const TAG_HIST_SCHEMA: u8 = wire_tag(4, WIRE_VARINT);
+const TAG_HIST_ZERO_THRESHOLD: u8 = wire_tag(5, WIRE_FIXED64);
+const TAG_HIST_ZERO_COUNT_INT: u8 = wire_tag(6, WIRE_VARINT);
+const TAG_HIST_ZERO_COUNT_FLOAT: u8 = wire_tag(7, WIRE_FIXED64);
+const TAG_HIST_NEG_SPANS: u8 = wire_tag(8, WIRE_LEN);
+const TAG_HIST_NEG_DELTAS: u8 = wire_tag(9, WIRE_LEN);
+const TAG_HIST_NEG_COUNTS: u8 = wire_tag(10, WIRE_LEN);
+const TAG_HIST_POS_SPANS: u8 = wire_tag(11, WIRE_LEN);
+const TAG_HIST_POS_DELTAS: u8 = wire_tag(12, WIRE_LEN);
+const TAG_HIST_POS_COUNTS: u8 = wire_tag(13, WIRE_LEN);
+const TAG_HIST_RESET_HINT: u8 = wire_tag(14, WIRE_VARINT);
+const TAG_HIST_TIMESTAMP: u8 = wire_tag(15, WIRE_VARINT);
 
 impl Sample {
-    pub(crate) fn wire_len(&self) -> usize {
+    pub(crate) fn wire_len(self) -> usize {
         let mut len = 0;
         if self.value != 0.0 {
             len += 9;
         }
         if self.timestamp != 0 {
-            len += 1 + varint_len(int64_bits(self.timestamp));
+            len += 1 + varint_len(self.timestamp.cast_unsigned());
         }
         len
-    }
-}
-
-/// Zigzag encoding of `sint32`/`sint64` fields.
-fn zigzag(value: i64) -> u64 {
-    int64_bits((value << 1) ^ (value >> 63))
-}
-
-/// Encoded size of a packed repeated field's payload, 0 when empty.
-fn packed_field_len(payload: usize) -> usize {
-    if payload == 0 {
-        0
-    } else {
-        1 + varint_len(payload as u64) + payload
     }
 }
 
@@ -569,11 +487,11 @@ impl BucketSpan {
 
     fn put_fields(self, buf: &mut Vec<u8>) {
         if self.offset != 0 {
-            buf.push(0x08);
+            buf.push(TAG_SPAN_OFFSET);
             put_varint(zigzag(i64::from(self.offset)), buf);
         }
         if self.length != 0 {
-            buf.push(0x10);
+            buf.push(TAG_SPAN_LENGTH);
             put_varint(u64::from(self.length), buf);
         }
     }
@@ -647,7 +565,7 @@ impl Histogram {
             len += 2;
         }
         if timestamp != 0 {
-            len += 1 + varint_len(int64_bits(timestamp));
+            len += 1 + varint_len(timestamp.cast_unsigned());
         }
         len
     }
@@ -656,39 +574,38 @@ impl Histogram {
     /// shared by the v1 and v2 encoders, whose `Histogram` messages are
     /// wire-identical.
     pub(crate) fn put_fields(&self, timestamp: i64, buf: &mut Vec<u8>) {
-        self.count.put(0x08, 0x11, buf);
+        self.count
+            .put(TAG_HIST_COUNT_INT, TAG_HIST_COUNT_FLOAT, buf);
         if self.sum != 0.0 {
-            buf.push(0x19);
+            buf.push(TAG_HIST_SUM);
             buf.extend_from_slice(&self.sum.to_le_bytes());
         }
         if self.schema != 0 {
-            buf.push(0x20);
+            buf.push(TAG_HIST_SCHEMA);
             put_varint(zigzag(i64::from(self.schema)), buf);
         }
         if self.zero_threshold != 0.0 {
-            buf.push(0x29);
+            buf.push(TAG_HIST_ZERO_THRESHOLD);
             buf.extend_from_slice(&self.zero_threshold.to_le_bytes());
         }
-        self.zero_count.put(0x30, 0x39, buf);
-        put_spans(0x42, &self.negative_spans, buf);
-        put_deltas(0x4a, &self.negative_deltas, buf);
-        put_counts(0x52, &self.negative_counts, buf);
-        put_spans(0x5a, &self.positive_spans, buf);
-        put_deltas(0x62, &self.positive_deltas, buf);
-        put_counts(0x6a, &self.positive_counts, buf);
+        self.zero_count
+            .put(TAG_HIST_ZERO_COUNT_INT, TAG_HIST_ZERO_COUNT_FLOAT, buf);
+        put_spans(TAG_HIST_NEG_SPANS, &self.negative_spans, buf);
+        put_deltas(TAG_HIST_NEG_DELTAS, &self.negative_deltas, buf);
+        put_counts(TAG_HIST_NEG_COUNTS, &self.negative_counts, buf);
+        put_spans(TAG_HIST_POS_SPANS, &self.positive_spans, buf);
+        put_deltas(TAG_HIST_POS_DELTAS, &self.positive_deltas, buf);
+        put_counts(TAG_HIST_POS_COUNTS, &self.positive_counts, buf);
         if self.reset_hint != ResetHint::Unknown {
-            buf.push(0x70);
+            buf.push(TAG_HIST_RESET_HINT);
             buf.push(self.reset_hint as u8);
         }
         if timestamp != 0 {
-            buf.push(0x78);
-            put_varint(int64_bits(timestamp), buf);
+            buf.push(TAG_HIST_TIMESTAMP);
+            put_varint(timestamp.cast_unsigned(), buf);
         }
     }
 }
-
-/// Wire tag of `prompb.TimeSeries.histograms` (field 4, length-delimited).
-const TAG4_LEN: u8 = 0x22;
 
 impl TimeSeries {
     /// Encoded size of the series' one value message: its `Sample`, or its
@@ -712,45 +629,14 @@ impl TimeSeries {
         value_len: usize,
         buf: &mut Vec<u8>,
     ) {
-        if let Some(histogram) = &self.histogram {
-            buf.push(histogram_tag);
-            put_varint(value_len as u64, buf);
-            histogram.put_fields(self.sample.timestamp, buf);
-        } else {
-            let mut tmp = [0u8; 24];
-            tmp[0] = sample_tag;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "Sample wire_len is at most 20 bytes (< 0x80)"
-            )]
-            let vlen_byte = value_len as u8;
-            tmp[1] = vlen_byte;
-            let mut pos = 2usize;
-            if self.sample.value != 0.0 {
-                tmp[pos] = TAG1_DOUBLE;
-                pos += 1;
-                tmp[pos..pos + 8].copy_from_slice(&self.sample.value.to_le_bytes());
-                pos += 8;
-            }
-            if self.sample.timestamp != 0 {
-                tmp[pos] = TAG2_VARINT;
-                pos += 1;
-                let mut v = int64_bits(self.sample.timestamp);
-                while v >= 0x80 {
-                    tmp[pos] = (v & 0x7f) as u8 | 0x80;
-                    pos += 1;
-                    v >>= 7;
-                }
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "final varint byte is < 0x80"
-                )]
-                let b = v as u8;
-                tmp[pos] = b;
-                pos += 1;
-            }
-            buf.extend_from_slice(&tmp[..pos]);
-        }
+        put_entry_value(
+            self.sample,
+            self.histogram.as_deref(),
+            sample_tag,
+            histogram_tag,
+            value_len,
+            buf,
+        );
     }
 }
 
@@ -774,7 +660,7 @@ impl WriteRequest {
             let mut series_len = 1 + varint_len(value_len as u64) + value_len;
             if series.labels.len() <= label_lens.len() {
                 for (slot, label) in label_lens.iter_mut().zip(&series.labels) {
-                    let len = label.wire_len();
+                    let len = v1_label_len(label.name.as_bytes(), label.value.as_bytes());
                     *slot = len;
                     series_len += 1 + varint_len(len as u64) + len;
                 }
@@ -782,41 +668,23 @@ impl WriteRequest {
                 buf.push(TAG1_LEN);
                 put_varint(series_len as u64, buf);
                 for (label, &len) in series.labels.iter().zip(&label_lens) {
-                    put_label_field(label, len, buf);
+                    put_v1_label(label.name.as_bytes(), label.value.as_bytes(), len, buf);
                 }
             } else {
                 for label in &series.labels {
-                    let len = label.wire_len();
+                    let len = v1_label_len(label.name.as_bytes(), label.value.as_bytes());
                     series_len += 1 + varint_len(len as u64) + len;
                 }
                 buf.reserve(1 + varint_len(series_len as u64) + series_len);
                 buf.push(TAG1_LEN);
                 put_varint(series_len as u64, buf);
                 for label in &series.labels {
-                    put_label_field(label, label.wire_len(), buf);
+                    let len = v1_label_len(label.name.as_bytes(), label.value.as_bytes());
+                    put_v1_label(label.name.as_bytes(), label.value.as_bytes(), len, buf);
                 }
             }
             series.put_value(TAG2_LEN, TAG4_LEN, value_len, buf);
         }
-    }
-}
-
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "fast path checks lengths < 0x80 before casting to u8"
-)]
-fn put_label_field(label: &Label, len: usize, buf: &mut Vec<u8>) {
-    let nlen = label.name.len();
-    if len < 0x80 && nlen > 0 && nlen < 0x80 {
-        buf.extend_from_slice(&[TAG1_LEN, len as u8, TAG1_LEN, nlen as u8]);
-        buf.extend_from_slice(label.name.as_bytes());
-        put_string_field(TAG2_LEN, &label.value, buf);
-    } else {
-        buf.push(TAG1_LEN);
-        put_varint(len as u64, buf);
-        put_string_field(TAG1_LEN, &label.name, buf);
-        put_string_field(TAG2_LEN, &label.value, buf);
     }
 }
 
@@ -863,7 +731,7 @@ pub(crate) mod tests {
                     },
                     None => PbTimeSeries {
                         labels: series.labels.clone(),
-                        samples: vec![series.sample.clone()],
+                        samples: vec![series.sample],
                         histograms: Vec::new(),
                     },
                 })
@@ -1023,9 +891,8 @@ pub(crate) mod tests {
         assert_eq!(decoded.timeseries[6].samples, Vec::<Sample>::new());
     }
 
-    /// The bytes-labels experiment showed `Label` size directly moves the
-    /// hot paths (48 → 64 bytes was part of its regression). `CompactString`
-    /// keeps parity with the two former `String`s.
+    /// Guard against accidental growth of `Label` (two `CompactString`s = 48
+    /// B).
     #[test]
     fn label_stays_48_bytes() {
         assert_eq!(std::mem::size_of::<Label>(), 48);

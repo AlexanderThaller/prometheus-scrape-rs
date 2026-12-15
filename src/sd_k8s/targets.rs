@@ -138,17 +138,51 @@ fn join_host_port(host: &str, port: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InsertMode {
+    Overwrite,
+    KeepExisting,
+}
+
 #[inline]
 fn insert_label(
     labels: &mut BTreeMap<String, String>,
     key: String,
     value: String,
-    overwrite: bool,
+    mode: InsertMode,
 ) {
-    if overwrite {
-        labels.insert(key, value);
-    } else {
-        labels.entry(key).or_insert(value);
+    match mode {
+        InsertMode::Overwrite => {
+            labels.insert(key, value);
+        }
+        InsertMode::KeepExisting => {
+            labels.entry(key).or_insert(value);
+        }
+    }
+}
+
+fn add_sanitized_kv_labels(
+    labels: &mut BTreeMap<String, String>,
+    entries: &BTreeMap<String, String>,
+    role: &str,
+    value_mid: &str,
+    present_mid: &str,
+    mode: InsertMode,
+) {
+    for (key, value) in entries {
+        let sanitized = sanitize_label_name(key);
+        insert_label(
+            labels,
+            prefixed_key(META_PREFIX, role, value_mid, &sanitized),
+            value.clone(),
+            mode,
+        );
+        insert_label(
+            labels,
+            prefixed_key(META_PREFIX, role, present_mid, &sanitized),
+            "true".to_owned(),
+            mode,
+        );
     }
 }
 
@@ -159,41 +193,27 @@ fn add_object_annotations_and_labels(
     labels: &mut BTreeMap<String, String>,
     meta: &ObjectMeta,
     role: &str,
-    overwrite: bool,
+    mode: InsertMode,
 ) {
     if let Some(object_labels) = &meta.labels {
-        for (key, value) in object_labels {
-            let sanitized = sanitize_label_name(key);
-            insert_label(
-                labels,
-                prefixed_key(META_PREFIX, role, "_label_", &sanitized),
-                value.clone(),
-                overwrite,
-            );
-            insert_label(
-                labels,
-                prefixed_key(META_PREFIX, role, "_labelpresent_", &sanitized),
-                "true".to_owned(),
-                overwrite,
-            );
-        }
+        add_sanitized_kv_labels(
+            labels,
+            object_labels,
+            role,
+            "_label_",
+            "_labelpresent_",
+            mode,
+        );
     }
     if let Some(annotations) = &meta.annotations {
-        for (key, value) in annotations {
-            let sanitized = sanitize_label_name(key);
-            insert_label(
-                labels,
-                prefixed_key(META_PREFIX, role, "_annotation_", &sanitized),
-                value.clone(),
-                overwrite,
-            );
-            insert_label(
-                labels,
-                prefixed_key(META_PREFIX, role, "_annotationpresent_", &sanitized),
-                "true".to_owned(),
-                overwrite,
-            );
-        }
+        add_sanitized_kv_labels(
+            labels,
+            annotations,
+            role,
+            "_annotation_",
+            "_annotationpresent_",
+            mode,
+        );
     }
 }
 
@@ -203,15 +223,15 @@ fn add_object_meta_labels(
     labels: &mut BTreeMap<String, String>,
     meta: &ObjectMeta,
     role: &str,
-    overwrite: bool,
+    mode: InsertMode,
 ) {
     insert_label(
         labels,
         prefixed_key(META_PREFIX, role, "_name", ""),
         meta.name.clone().unwrap_or_default(),
-        overwrite,
+        mode,
     );
-    add_object_annotations_and_labels(labels, meta, role, overwrite);
+    add_object_annotations_and_labels(labels, meta, role, mode);
 }
 
 /// Merge the node's `RoleNode` object-meta labels into `labels`, if the node
@@ -229,28 +249,27 @@ fn add_node_labels<S: BuildHasher>(
         return;
     }
     if let Some(node) = nodes.get(node_name) {
-        add_object_meta_labels(labels, &node.metadata, "node", true);
+        add_object_meta_labels(labels, &node.metadata, "node", InsertMode::Overwrite);
     }
 }
 
 /// `__meta_kubernetes_pod_ready`: lower-cased status of the `Ready`
 /// condition, or `unknown` when absent. Port of `podReady`.
-fn pod_ready(pod: &Pod) -> String {
-    if let Some(status) = &pod.status
-        && let Some(conditions) = &status.conditions
-    {
-        for cond in conditions {
-            if cond.type_ == "Ready" {
-                return match cond.status.as_str() {
-                    "True" | "true" => "true".to_owned(),
-                    "False" | "false" => "false".to_owned(),
-                    "Unknown" | "unknown" => "unknown".to_owned(),
-                    other => other.to_lowercase(),
-                };
-            }
-        }
+fn pod_ready(pod: &Pod) -> Cow<'static, str> {
+    let status = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.as_deref())
+        .into_iter()
+        .flatten()
+        .find(|cond| cond.type_ == "Ready")
+        .map(|cond| cond.status.as_str());
+    match status {
+        Some("True" | "true") => Cow::Borrowed("true"),
+        Some("False" | "false") => Cow::Borrowed("false"),
+        Some("Unknown" | "unknown") | None => Cow::Borrowed("unknown"),
+        Some(other) => Cow::Owned(other.to_lowercase()),
     }
-    "unknown".to_owned()
 }
 
 /// The controlling owner reference (the one with `controller: true`), if any.
@@ -264,23 +283,29 @@ fn controller_of(
         .find(|owner| owner.controller == Some(true))
 }
 
-/// Insert the group-level pod label set directly into `labels`. When
-/// `overwrite` is `false`, existing entries win (matching `target.Merge`).
-fn insert_pod_labels(labels: &mut BTreeMap<String, String>, pod: &Pod, overwrite: bool) {
+/// Insert the group-level pod label set directly into `labels`. With
+/// [`InsertMode::KeepExisting`], existing entries win (matching
+/// `target.Merge`).
+fn insert_pod_labels(labels: &mut BTreeMap<String, String>, pod: &Pod, mode: InsertMode) {
     let status = pod.status.as_ref();
 
     insert_label(
         labels,
         LBL_POD_IP.to_owned(),
         status.and_then(|s| s.pod_ip.clone()).unwrap_or_default(),
-        overwrite,
+        mode,
     );
-    insert_label(labels, LBL_POD_READY.to_owned(), pod_ready(pod), overwrite);
+    insert_label(
+        labels,
+        LBL_POD_READY.to_owned(),
+        pod_ready(pod).into_owned(),
+        mode,
+    );
     insert_label(
         labels,
         LBL_POD_PHASE.to_owned(),
         status.and_then(|s| s.phase.clone()).unwrap_or_default(),
-        overwrite,
+        mode,
     );
     insert_label(
         labels,
@@ -289,22 +314,22 @@ fn insert_pod_labels(labels: &mut BTreeMap<String, String>, pod: &Pod, overwrite
             .as_ref()
             .and_then(|s| s.node_name.clone())
             .unwrap_or_default(),
-        overwrite,
+        mode,
     );
     insert_label(
         labels,
         LBL_POD_HOST_IP.to_owned(),
         status.and_then(|s| s.host_ip.clone()).unwrap_or_default(),
-        overwrite,
+        mode,
     );
     insert_label(
         labels,
         LBL_POD_UID.to_owned(),
         pod.metadata.uid.clone().unwrap_or_default(),
-        overwrite,
+        mode,
     );
 
-    add_object_meta_labels(labels, &pod.metadata, "pod", overwrite);
+    add_object_meta_labels(labels, &pod.metadata, "pod", mode);
 
     if let Some(owner) = controller_of(&pod.metadata) {
         if !owner.kind.is_empty() {
@@ -312,7 +337,7 @@ fn insert_pod_labels(labels: &mut BTreeMap<String, String>, pod: &Pod, overwrite
                 labels,
                 LBL_POD_CONTROLLER_KIND.to_owned(),
                 owner.kind.clone(),
-                overwrite,
+                mode,
             );
         }
         if !owner.name.is_empty() {
@@ -320,7 +345,7 @@ fn insert_pod_labels(labels: &mut BTreeMap<String, String>, pod: &Pod, overwrite
                 labels,
                 LBL_POD_CONTROLLER_NAME.to_owned(),
                 owner.name.clone(),
-                overwrite,
+                mode,
             );
         }
     }
@@ -330,8 +355,16 @@ fn insert_pod_labels(labels: &mut BTreeMap<String, String>, pod: &Pod, overwrite
 /// deployment/job/cronjob metadata, which our config does not enable).
 fn pod_labels(pod: &Pod) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
-    insert_pod_labels(&mut labels, pod, true);
+    insert_pod_labels(&mut labels, pod, InsertMode::Overwrite);
     labels
+}
+
+fn sort_target_groups(groups: &mut [TargetGroup]) {
+    groups.sort_by(|a, b| {
+        a.targets
+            .cmp(&b.targets)
+            .then_with(|| a.labels.cmp(&b.labels))
+    });
 }
 
 /// Container id from the matching status entry, empty when not found. Port of
@@ -410,20 +443,21 @@ pub fn pod_target_groups<S: BuildHasher>(
             let container_id = find_container_id(statuses, &container.name);
             let image = container.image.as_deref().unwrap_or("");
 
+            let mut container_base = base.clone();
+            container_base.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
+            container_base.insert(LBL_POD_CONTAINER_ID.to_owned(), container_id.to_owned());
+            container_base.insert(LBL_POD_CONTAINER_IMAGE.to_owned(), image.to_owned());
+            container_base.insert(
+                LBL_POD_CONTAINER_INIT.to_owned(),
+                bool_str(is_init).to_owned(),
+            );
+
             let ports = container.ports.as_deref().unwrap_or_default();
             if ports.is_empty() {
                 // No port: anonymous target at the pod IP, no port labels.
-                let mut labels = base.clone();
-                labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
-                labels.insert(LBL_POD_CONTAINER_ID.to_owned(), container_id.to_owned());
-                labels.insert(LBL_POD_CONTAINER_IMAGE.to_owned(), image.to_owned());
-                labels.insert(
-                    LBL_POD_CONTAINER_INIT.to_owned(),
-                    bool_str(is_init).to_owned(),
-                );
                 groups.push(TargetGroup {
                     targets: vec![pod_ip.to_owned()],
-                    labels,
+                    labels: container_base,
                 });
                 continue;
             }
@@ -432,10 +466,7 @@ pub fn pod_target_groups<S: BuildHasher>(
                 let port_number = port.container_port.to_string();
                 let addr = join_host_port(pod_ip, &port_number);
 
-                let mut labels = base.clone();
-                labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
-                labels.insert(LBL_POD_CONTAINER_ID.to_owned(), container_id.to_owned());
-                labels.insert(LBL_POD_CONTAINER_IMAGE.to_owned(), image.to_owned());
+                let mut labels = container_base.clone();
                 labels.insert(LBL_POD_CONTAINER_PORT_NUMBER.to_owned(), port_number);
                 labels.insert(
                     LBL_POD_CONTAINER_PORT_NAME.to_owned(),
@@ -445,10 +476,6 @@ pub fn pod_target_groups<S: BuildHasher>(
                     LBL_POD_CONTAINER_PORT_PROTOCOL.to_owned(),
                     port.protocol.clone().unwrap_or_default(),
                 );
-                labels.insert(
-                    LBL_POD_CONTAINER_INIT.to_owned(),
-                    bool_str(is_init).to_owned(),
-                );
                 groups.push(TargetGroup {
                     targets: vec![addr],
                     labels,
@@ -457,11 +484,7 @@ pub fn pod_target_groups<S: BuildHasher>(
         }
     }
 
-    groups.sort_by(|a, b| {
-        a.targets
-            .cmp(&b.targets)
-            .then_with(|| a.labels.cmp(&b.labels))
-    });
+    sort_target_groups(&mut groups);
     groups
 }
 
@@ -479,11 +502,6 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
     for slice in slices {
         let namespace = slice.metadata.namespace.as_deref().unwrap_or("");
 
-        let mut slice_labels = BTreeMap::new();
-        slice_labels.insert(LBL_NAMESPACE.to_owned(), namespace.to_owned());
-        slice_labels.insert(LBL_ES_ADDRESS_TYPE.to_owned(), slice.address_type.clone());
-        add_object_meta_labels(&mut slice_labels, &slice.metadata, "endpointslice", true);
-
         // Owning service via the service-name slice label.
         let service = slice
             .metadata
@@ -491,13 +509,6 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
             .as_ref()
             .and_then(|labels| labels.get(SERVICE_NAME_LABEL))
             .and_then(|service_name| services.get(&(namespace, service_name.as_str())));
-        if let Some(service) = service {
-            slice_labels.insert(
-                LBL_NAMESPACE.to_owned(),
-                service.metadata.namespace.clone().unwrap_or_default(),
-            );
-            add_object_meta_labels(&mut slice_labels, &service.metadata, "service", true);
-        }
 
         // The secondary slice of a dual-stack service would duplicate the
         // primary slice's targets; like Prometheus, it yields an empty group.
@@ -505,11 +516,32 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
             continue;
         }
 
+        let mut slice_labels = BTreeMap::new();
+        slice_labels.insert(LBL_NAMESPACE.to_owned(), namespace.to_owned());
+        slice_labels.insert(LBL_ES_ADDRESS_TYPE.to_owned(), slice.address_type.clone());
+        add_object_meta_labels(
+            &mut slice_labels,
+            &slice.metadata,
+            "endpointslice",
+            InsertMode::Overwrite,
+        );
+        if let Some(service) = service {
+            slice_labels.insert(
+                LBL_NAMESPACE.to_owned(),
+                service.metadata.namespace.clone().unwrap_or_default(),
+            );
+            add_object_meta_labels(
+                &mut slice_labels,
+                &service.metadata,
+                "service",
+                InsertMode::Overwrite,
+            );
+        }
+
         // Tracks, per referenced pod, the container ports already emitted so
         // additional pod ports can be added afterwards. Borrowed keys avoid
         // cloning (namespace, name) on every endpoint × port.
-        let mut seen_pods: HashMap<(&str, &str), Vec<i32>, _> =
-            HashMap::with_hasher(std::hash::BuildHasherDefault::<crate::hash::FxHasher>::default());
+        let mut seen_pods: super::FxHashMap<(&str, &str), Vec<i32>> = super::FxHashMap::default();
 
         let ports = slice.ports.as_deref().unwrap_or_default();
         for endpoint in slice.endpoints.as_deref().unwrap_or_default() {
@@ -533,59 +565,58 @@ pub fn endpointslice_target_groups<S1: BuildHasher, S2: BuildHasher, S3: BuildHa
             }
         }
 
-        // Additional targets for pod container ports the slice did not cover.
-        for (&pod_key, service_ports) in &seen_pods {
-            let Some(pod) = pods.get(&pod_key) else {
-                continue;
-            };
-            let pod_ip = pod
-                .status
-                .as_ref()
-                .and_then(|s| s.pod_ip.as_deref())
-                .unwrap_or("");
-            if pod_ip.is_empty() {
-                continue;
-            }
+        append_uncovered_pod_ports(&mut groups, &slice_labels, &seen_pods, pods);
+    }
 
-            // Build `slice_labels + full_pod_labels` once per pod that actually
-            // has at least one uncovered container port.
-            let mut merged_base: Option<BTreeMap<String, String>> = None;
-            for (container, is_init) in all_containers(pod) {
-                for cport in container.ports.as_deref().unwrap_or_default() {
-                    if service_ports.contains(&cport.container_port) {
-                        continue;
-                    }
-                    let base = merged_base.get_or_insert_with(|| {
-                        let mut base = slice_labels.clone();
-                        insert_pod_labels(&mut base, pod, true);
-                        base
-                    });
-                    let port_number = cport.container_port.to_string();
-                    let addr = join_host_port(pod_ip, &port_number);
+    sort_target_groups(&mut groups);
+    groups
+}
 
-                    let mut labels = base.clone();
-                    insert_container_port_labels(
-                        &mut labels,
-                        container,
-                        is_init,
-                        cport,
-                        port_number,
-                    );
-                    groups.push(TargetGroup {
-                        targets: vec![addr],
-                        labels,
-                    });
+/// Append targets for pod container ports that the slice did not cover.
+fn append_uncovered_pod_ports<S: BuildHasher>(
+    groups: &mut Vec<TargetGroup>,
+    slice_labels: &BTreeMap<String, String>,
+    seen_pods: &super::FxHashMap<(&str, &str), Vec<i32>>,
+    pods: &HashMap<(&str, &str), &Arc<Pod>, S>,
+) {
+    for (&pod_key, service_ports) in seen_pods {
+        let Some(pod) = pods.get(&pod_key) else {
+            continue;
+        };
+        let pod_ip = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.pod_ip.as_deref())
+            .unwrap_or("");
+        if pod_ip.is_empty() {
+            continue;
+        }
+
+        // Build `slice_labels + full_pod_labels` once per pod that actually
+        // has at least one uncovered container port.
+        let mut merged_base: Option<BTreeMap<String, String>> = None;
+        for (container, is_init) in all_containers(pod) {
+            for cport in container.ports.as_deref().unwrap_or_default() {
+                if service_ports.contains(&cport.container_port) {
+                    continue;
                 }
+                let base = merged_base.get_or_insert_with(|| {
+                    let mut base = slice_labels.clone();
+                    insert_pod_labels(&mut base, pod, InsertMode::Overwrite);
+                    base
+                });
+                let port_number = cport.container_port.to_string();
+                let addr = join_host_port(pod_ip, &port_number);
+
+                let mut labels = base.clone();
+                insert_container_port_labels(&mut labels, container, is_init, cport, port_number);
+                groups.push(TargetGroup {
+                    targets: vec![addr],
+                    labels,
+                });
             }
         }
     }
-
-    groups.sort_by(|a, b| {
-        a.targets
-            .cmp(&b.targets)
-            .then_with(|| a.labels.cmp(&b.labels))
-    });
-    groups
 }
 
 /// Whether `slice` is the secondary slice of a dual-stack service: its
@@ -638,10 +669,6 @@ fn insert_container_port_labels(
 /// targetRefs) pod/container labels; records the port against the pod in
 /// `seen_pods` and returns the resolved target address. Port of the `add`
 /// closure in `buildEndpointSlice`.
-#[expect(
-    clippy::too_many_lines,
-    reason = "faithful port of the Go `add` closure; splitting it would obscure the mapping"
-)]
 fn build_endpoint_target<'a, S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
     labels: &mut BTreeMap<String, String>,
     addr: &str,
@@ -708,42 +735,41 @@ fn build_endpoint_target<'a, S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
     }
 
     if let Some(topology) = &endpoint.deprecated_topology {
-        for (key, value) in topology {
-            let sanitized = sanitize_label_name(key);
-            labels.insert(
-                prefixed_key(
-                    META_PREFIX,
-                    "endpointslice_endpoint_topology_",
-                    "",
-                    &sanitized,
-                ),
-                value.clone(),
-            );
-            labels.insert(
-                prefixed_key(
-                    META_PREFIX,
-                    "endpointslice_endpoint_topology_present_",
-                    "",
-                    &sanitized,
-                ),
-                "true".to_owned(),
-            );
-        }
+        add_sanitized_kv_labels(
+            labels,
+            topology,
+            "endpointslice_endpoint_topology",
+            "_",
+            "_present_",
+            InsertMode::Overwrite,
+        );
     }
 
     // Node metadata: from the targetRef when it is a Node, otherwise from the
     // endpoint's node name.
-    if nodes.is_some() {
-        match &endpoint.target_ref {
-            Some(target_ref) if target_ref.kind.as_deref() == Some("Node") => {
-                add_node_labels(labels, nodes, target_ref.name.as_deref());
-            }
-            _ => add_node_labels(labels, nodes, endpoint.node_name.as_deref()),
+    let node_name = match &endpoint.target_ref {
+        Some(target_ref) if target_ref.kind.as_deref() == Some("Node") => {
+            target_ref.name.as_deref()
         }
-    }
+        _ => endpoint.node_name.as_deref(),
+    };
+    add_node_labels(labels, nodes, node_name);
 
-    // Pod join: only for Pod targetRefs found in the store, keyed by
-    // (namespace, name) as `resolvePodRef` does via `namespacedName`.
+    join_endpoint_pod(labels, endpoint, port, port_str.as_deref(), pods, seen_pods);
+    address
+}
+
+/// Join backing pod and matching container/port labels for an endpoint whose
+/// `targetRef` points to a `Pod` present in `pods`, recording the port in
+/// `seen_pods`.
+fn join_endpoint_pod<'a, S1: BuildHasher, S2: BuildHasher>(
+    labels: &mut BTreeMap<String, String>,
+    endpoint: &Endpoint,
+    port: &EndpointPort,
+    port_str: Option<&str>,
+    pods: &HashMap<(&'a str, &'a str), &'a Arc<Pod>, S1>,
+    seen_pods: &mut HashMap<(&'a str, &'a str), Vec<i32>, S2>,
+) {
     let pod = endpoint.target_ref.as_ref().and_then(|target_ref| {
         if target_ref.kind.as_deref() != Some("Pod") {
             return None;
@@ -752,16 +778,15 @@ fn build_endpoint_target<'a, S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
         let name = target_ref.name.as_deref()?;
         pods.get(&(ns, name)).copied()
     });
-
     let Some(pod) = pod else {
-        return address;
+        return;
     };
     let ns = pod.metadata.namespace.as_deref().unwrap_or("");
     let name = pod.metadata.name.as_deref().unwrap_or("");
 
     // Merge the full pod label set (target labels win on conflict, matching
     // `target.Merge(podLabels(...))` where the receiver takes precedence).
-    insert_pod_labels(labels, pod, false);
+    insert_pod_labels(labels, pod, InsertMode::KeepExisting);
 
     // Container/port labels: the container whose port matches this endpoint
     // port number. Like Prometheus, the last matching container wins (init
@@ -780,31 +805,17 @@ fn build_endpoint_target<'a, S1: BuildHasher, S2: BuildHasher, S3: BuildHasher>(
             .last()
     });
     if let Some((container, is_init, cport)) = matched {
-        labels.insert(LBL_POD_CONTAINER_NAME.to_owned(), container.name.clone());
-        labels.insert(
-            LBL_POD_CONTAINER_IMAGE.to_owned(),
-            container.image.clone().unwrap_or_default(),
-        );
-        labels.insert(
-            LBL_POD_CONTAINER_PORT_NAME.to_owned(),
-            cport.name.clone().unwrap_or_default(),
-        );
-        if let Some(number) = &port_str {
-            labels.insert(LBL_POD_CONTAINER_PORT_NUMBER.to_owned(), number.clone());
-        }
-        labels.insert(
-            LBL_POD_CONTAINER_PORT_PROTOCOL.to_owned(),
-            cport.protocol.clone().unwrap_or_default(),
-        );
-        labels.insert(
-            LBL_POD_CONTAINER_INIT.to_owned(),
-            bool_str(is_init).to_owned(),
+        insert_container_port_labels(
+            labels,
+            container,
+            is_init,
+            cport,
+            port_str.unwrap_or_default().to_owned(),
         );
     }
 
     // Record the port so additional (uncovered) ports can be added later.
     seen_pods.entry((ns, name)).or_default().extend(port.port);
-    address
 }
 
 #[cfg(test)]

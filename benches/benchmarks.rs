@@ -603,7 +603,7 @@ fn run_batch_cilium_relabel(
         let entry = &batch.series[read_idx];
         let start = entry.label_start as usize;
         let histogram_idx = entry.histogram_idx;
-        let sample = entry.sample.clone();
+        let sample = entry.sample;
         let identity_hash = entry.identity_hash;
         s.line_labels.clear();
         s.line_labels

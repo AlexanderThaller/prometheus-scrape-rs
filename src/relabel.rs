@@ -68,17 +68,19 @@ struct RawRelabelConfig {
     action: Action,
 }
 
+const DEFAULT_SEPARATOR: &str = ";";
+const DEFAULT_REPLACEMENT: &str = "$1";
+
 impl Default for RawRelabelConfig {
     fn default() -> Self {
-        let defaults = RelabelConfig::default();
         Self {
             source_labels: None,
-            separator: defaults.separator,
-            target_label: defaults.target_label,
-            regex: defaults.regex,
-            modulus: defaults.modulus,
-            replacement: defaults.replacement,
-            action: defaults.action,
+            separator: DEFAULT_SEPARATOR.to_owned(),
+            target_label: String::new(),
+            regex: AnchoredRegex::default(),
+            modulus: 0,
+            replacement: DEFAULT_REPLACEMENT.to_owned(),
+            action: Action::Replace,
         }
     }
 }
@@ -112,11 +114,11 @@ impl Default for RelabelConfig {
     fn default() -> Self {
         Self {
             source_labels: Vec::new(),
-            separator: ";".to_owned(),
+            separator: DEFAULT_SEPARATOR.to_owned(),
             target_label: String::new(),
             regex: AnchoredRegex::default(),
             modulus: 0,
-            replacement: "$1".to_owned(),
+            replacement: DEFAULT_REPLACEMENT.to_owned(),
             action: Action::Replace,
             name_validation: NameValidationScheme::default(),
         }
@@ -266,21 +268,25 @@ fn classify(pattern: &str) -> PatternKind {
     }
     // `([^d]+)d.*` where `d` is a single non-meta ASCII byte (and not `\n`,
     // `-`, `]`, `^`, `\` which have special meaning inside `[...]`).
-    let bytes = pattern.as_bytes();
-    if bytes.len() == 10
-        && bytes.starts_with(b"([^")
-        && &bytes[4..7] == b"]+)"
-        && &bytes[8..10] == b".*"
-        && bytes[3] == bytes[7]
+    if let &[
+        b'(',
+        b'[',
+        b'^',
+        delim,
+        b']',
+        b'+',
+        b')',
+        delim2,
+        b'.',
+        b'*',
+    ] = pattern.as_bytes()
+        && delim == delim2
+        && delim.is_ascii()
+        && delim != b'\n'
+        && delim != b'-'
+        && !REGEX_META.contains(&(delim as char))
     {
-        let delim = bytes[3];
-        if delim.is_ascii()
-            && delim != b'\n'
-            && delim != b'-'
-            && !REGEX_META.contains(&(delim as char))
-        {
-            return PatternKind::DelimCapture(delim);
-        }
+        return PatternKind::DelimCapture(delim);
     }
     let alt_body = pattern
         .strip_prefix('(')
@@ -630,8 +636,7 @@ impl RelabelConfig {
         // Fields an action ignores must be left at their defaults, so a rule
         // that silently does something other than what it says is rejected
         // at load time, as in Prometheus.
-        let defaults = Self::default();
-        let replacement_set = self.replacement != defaults.replacement;
+        let replacement_set = self.replacement != DEFAULT_REPLACEMENT;
         match self.action {
             Action::Lowercase | Action::Uppercase if replacement_set => {
                 return Err(format!(
@@ -641,8 +646,8 @@ impl RelabelConfig {
             }
             Action::KeepEqual | Action::DropEqual
                 if !self.regex.implicit
-                    || self.modulus != defaults.modulus
-                    || self.separator != defaults.separator
+                    || self.modulus != 0
+                    || self.separator != DEFAULT_SEPARATOR
                     || replacement_set =>
             {
                 return Err(format!(
@@ -653,9 +658,9 @@ impl RelabelConfig {
             }
             Action::LabelDrop | Action::LabelKeep
                 if !self.source_labels.is_empty()
-                    || self.target_label != defaults.target_label
-                    || self.modulus != defaults.modulus
-                    || self.separator != defaults.separator
+                    || !self.target_label.is_empty()
+                    || self.modulus != 0
+                    || self.separator != DEFAULT_SEPARATOR
                     || replacement_set =>
             {
                 return Err(format!(
@@ -671,7 +676,7 @@ impl RelabelConfig {
         let scheme = self.name_validation;
         let valid_template = |template: &str| match scheme {
             NameValidationScheme::Utf8 => !template.is_empty(),
-            NameValidationScheme::Legacy => LEGACY_TEMPLATE_NAME.is_match(template),
+            NameValidationScheme::Legacy => is_valid_legacy_template_name(template),
         };
         let target_ok = match self.action {
             Action::Replace if self.target_label.contains('$') => {
@@ -706,13 +711,56 @@ impl RelabelConfig {
     }
 }
 
-/// A legacy label name that may contain `$1` / `${name}` references:
-/// Prometheus' `relabelTargetLegacy`, with `\w` spelled out as ASCII.
-static LEGACY_TEMPLATE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-    regex::Regex::new(r"^(?:(?:[a-zA-Z_]|\$(?:\{[a-zA-Z0-9_]+\}|[a-zA-Z0-9_]+))+[a-zA-Z0-9_]*)+$")
-        .unwrap()
-});
+/// Whether `s` is a valid legacy label name template that may contain `$1` /
+/// `${name}` references: equivalent to Prometheus' `relabelTargetLegacy`
+/// (`^(?:(?:[a-zA-Z_]|\$(?:\{[a-zA-Z0-9_]+\}|[a-zA-Z0-9_]+))+[a-zA-Z0-9_]*
+/// )+$`).
+fn is_valid_legacy_template_name(s: &str) -> bool {
+    fn is_ident(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' {
+            i += 1;
+            if bytes.get(i) == Some(&b'{') {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                if i == start || bytes.get(i) != Some(&b'}') {
+                    return false;
+                }
+                i += 1;
+            } else {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                if i == start {
+                    return false;
+                }
+            }
+        } else if i == 0 {
+            if !b.is_ascii_alphabetic() && b != b'_' {
+                return false;
+            }
+            i += 1;
+        } else if is_ident(b) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
 
 impl Action {
     /// The action's name as written in the configuration.
@@ -735,10 +783,12 @@ impl Action {
 
 impl Default for AnchoredRegex {
     fn default() -> Self {
-        #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-        let mut regex = Self::new("(.*)").unwrap();
-        regex.implicit = true;
-        regex
+        static DEFAULT_REGEX: std::sync::LazyLock<AnchoredRegex> = std::sync::LazyLock::new(|| {
+            let mut regex = AnchoredRegex::new("(.*)").expect("static pattern is valid");
+            regex.implicit = true;
+            regex
+        });
+        DEFAULT_REGEX.clone()
     }
 }
 
@@ -758,9 +808,8 @@ impl<'de> Deserialize<'de> for AnchoredRegex {
 /// regex capture expansions do not allocate per series. `val` is a
 /// [`CompactString`] so single-call `process()` joins ≤24 bytes stay inline
 /// on the stack with zero heap allocations.
-#[doc(hidden)]
 #[derive(Debug, Default)]
-pub struct Scratch {
+pub(crate) struct Scratch {
     val: CompactString,
     target: String,
     replacement: String,
@@ -775,12 +824,21 @@ const SYM_CACHE_NOMATCH: u32 = u32::MAX - 1;
 const PAIR_CACHE_LEN: usize = 64;
 const PAIR_CACHE_MASK: usize = PAIR_CACHE_LEN - 1;
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Decision {
+    #[default]
+    Unknown = 0,
+    Keep = 1,
+    Drop = 2,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PairCacheEntry {
     s0: u32,
     s1: u32,
     /// `SYM_CACHE_UNKNOWN` = empty, `SYM_CACHE_NOMATCH` = no match, else
-    /// cached output symbol ID.
+    /// cached output symbol ID (or `Decision` discriminant for keep/drop).
     out: u32,
 }
 
@@ -791,6 +849,38 @@ impl Default for PairCacheEntry {
             s1: CACHE_EMPTY,
             out: SYM_CACHE_UNKNOWN,
         }
+    }
+}
+
+/// 64-entry direct-mapped cache for 2-source `Replace`/`Keep`/`Drop` rules
+/// (e.g. `[__name__, le]`), allocated lazily on rules that use it.
+#[derive(Debug, Default)]
+struct PairCache(Vec<PairCacheEntry>);
+
+impl PairCache {
+    fn reset_enabled(&mut self) {
+        if self.0.len() == PAIR_CACHE_LEN {
+            self.0.fill(PairCacheEntry::default());
+        } else {
+            self.0.clear();
+            self.0.resize(PAIR_CACHE_LEN, PairCacheEntry::default());
+        }
+    }
+
+    #[inline]
+    const fn slot(s0: u32, s1: u32) -> usize {
+        ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK
+    }
+
+    #[inline]
+    fn get(&self, s0: u32, s1: u32) -> Option<u32> {
+        let entry = self.0[Self::slot(s0, s1)];
+        (entry.s0 == s0 && entry.s1 == s1 && entry.out != SYM_CACHE_UNKNOWN).then_some(entry.out)
+    }
+
+    #[inline]
+    fn insert(&mut self, s0: u32, s1: u32, out: u32) {
+        self.0[Self::slot(s0, s1)] = PairCacheEntry { s0, s1, out };
     }
 }
 
@@ -845,18 +935,15 @@ struct PlannedRule {
     mode: RuleMode,
     target_kind: TargetKind,
     repl_kind: ReplKind,
-    /// Per-symbol boolean match cache (`0`=unknown, `1`=keep, `2`=drop) for
-    /// `LabelDrop`/`LabelKeep` (indexed by label name) and 1-source
-    /// `Keep`/`Drop` (indexed by source value).
-    decision: Vec<u8>,
+    /// Per-symbol match cache for `LabelDrop`/`LabelKeep` (indexed by label
+    /// name) and 1-source `Keep`/`Drop` (indexed by source value).
+    decision: Vec<Decision>,
     /// Per-symbol output cache (`SYM_CACHE_UNKNOWN`, `SYM_CACHE_NOMATCH`, or
     /// output symbol ID) for 1-source `Replace`/`HashMod`/`Lowercase`/
     /// `Uppercase` (indexed by source value) and `LabelMap` (indexed by label
     /// name).
     sym_out: Vec<u32>,
-    /// 64-entry direct-mapped cache for 2-source `Replace`/`Keep`/`Drop` rules
-    /// (e.g. `[__name__, le]`), allocated only on rules that use it.
-    pair_cache: Vec<PairCacheEntry>,
+    pair_cache: PairCache,
 }
 
 /// Pre-resolved, per-batch relabeling plan operating in place on interned
@@ -964,13 +1051,7 @@ impl BatchRelabeler {
                     || matches!(config.action, Action::Keep | Action::Drop))
                     && config.source_labels.len() == 2
                 {
-                    if rule.pair_cache.len() == PAIR_CACHE_LEN {
-                        rule.pair_cache.fill(PairCacheEntry::default());
-                    } else {
-                        rule.pair_cache.clear();
-                        rule.pair_cache
-                            .resize(PAIR_CACHE_LEN, PairCacheEntry::default());
-                    }
+                    rule.pair_cache.reset_enabled();
                 }
             }
             if rule.mode == RuleMode::Active
@@ -1055,13 +1136,7 @@ impl BatchRelabeler {
             {
                 rule.decision.clear();
                 if config.source_labels.len() == 2 {
-                    if rule.pair_cache.len() == PAIR_CACHE_LEN {
-                        rule.pair_cache.fill(PairCacheEntry::default());
-                    } else {
-                        rule.pair_cache.clear();
-                        rule.pair_cache
-                            .resize(PAIR_CACHE_LEN, PairCacheEntry::default());
-                    }
+                    rule.pair_cache.reset_enabled();
                 }
             }
         }
@@ -1297,9 +1372,9 @@ fn apply_planned(
             labels.retain(|label| {
                 let idx = label.name as usize;
                 if let Some(&cached) = decision.get(idx)
-                    && cached != 0
+                    && cached != Decision::Unknown
                 {
-                    return cached == 1;
+                    return cached == Decision::Keep;
                 }
                 eval_decision_miss(decision, idx, label.name, arena, config, keep_on_match)
             });
@@ -1315,7 +1390,7 @@ fn apply_planned(
 #[cold]
 #[inline(never)]
 fn eval_decision_miss(
-    decision: &mut Vec<u8>,
+    decision: &mut Vec<Decision>,
     idx: usize,
     sym: u32,
     arena: &StringArena,
@@ -1323,10 +1398,10 @@ fn eval_decision_miss(
     keep_on_match: bool,
 ) -> bool {
     if idx >= decision.len() {
-        decision.resize(arena.len().max(idx + 1), 0);
+        decision.resize(arena.len().max(idx + 1), Decision::Unknown);
     }
     let keep = config.regex.matches(arena.get(sym)) == keep_on_match;
-    decision[idx] = if keep { 1 } else { 2 };
+    decision[idx] = if keep { Decision::Keep } else { Decision::Drop };
     keep
 }
 
@@ -1350,9 +1425,9 @@ fn apply_planned_keep_drop(
         );
         let idx = val_sym as usize;
         if let Some(&cached) = rule.decision.get(idx)
-            && cached != 0
+            && cached != Decision::Unknown
         {
-            return cached == 1;
+            return cached == Decision::Keep;
         }
         return eval_decision_miss(
             &mut rule.decision,
@@ -1378,21 +1453,20 @@ fn apply_planned_keep_drop(
             &mut rule.sources[1],
             &config.source_labels[1],
         );
-        let slot = ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK;
-        let entry = rule.pair_cache[slot];
-        if entry.s0 == s0 && entry.s1 == s1 && entry.out != SYM_CACHE_UNKNOWN {
-            return entry.out == 1;
+        if let Some(cached) = rule.pair_cache.get(s0, s1) {
+            return cached == u32::from(Decision::Keep as u8);
         }
         scratch.val.clear();
         scratch.val.push_str(arena.get(s0));
         scratch.val.push_str(&config.separator);
         scratch.val.push_str(arena.get(s1));
         let keep = config.regex.matches(&scratch.val) == keep_on_match;
-        rule.pair_cache[slot] = PairCacheEntry {
-            s0,
-            s1,
-            out: if keep { 1 } else { 2 },
-        };
+        let encoded = u32::from(if keep {
+            Decision::Keep as u8
+        } else {
+            Decision::Drop as u8
+        });
+        rule.pair_cache.insert(s0, s1, encoded);
         return keep;
     }
     let joined = join_planned(
@@ -1470,7 +1544,7 @@ fn apply_planned_transform(
         }
         let cached = rule.sym_out[idx];
         let out_sym = if cached == SYM_CACHE_UNKNOWN {
-            let computed = eval_transform(arena, interner, config, val_sym);
+            let computed = eval_transform_sym(arena, interner, config, val_sym);
             rule.sym_out[idx] = computed;
             computed
         } else {
@@ -1488,7 +1562,7 @@ fn apply_planned_transform(
         return;
     }
     let out_sym = {
-        let joined = join_planned(
+        let _ = join_planned(
             labels,
             arena,
             Some(interner),
@@ -1497,18 +1571,12 @@ fn apply_planned_transform(
             &config.separator,
             &mut scratch.val,
         );
-        scratch.replacement.clear();
-        match config.action {
-            Action::HashMod => {
-                scratch
-                    .replacement
-                    .push_str(&hash_mod(joined, config.modulus).to_compact_string());
-            }
-            Action::Lowercase => scratch.replacement.push_str(&go_to_lower(joined)),
-            Action::Uppercase => scratch.replacement.push_str(&go_to_upper(joined)),
-            _ => {}
-        }
-        interner.intern(arena, &scratch.replacement)
+        let input = if config.source_labels.is_empty() {
+            ""
+        } else {
+            scratch.val.as_str()
+        };
+        eval_transform_str(input, arena, interner, config)
     };
     set_cached_target(
         labels,
@@ -1521,7 +1589,7 @@ fn apply_planned_transform(
     );
 }
 
-fn eval_transform(
+fn eval_transform_sym(
     arena: &mut StringArena,
     interner: &mut StringInterner,
     config: &RelabelConfig,
@@ -1544,6 +1612,29 @@ fn eval_transform(
     }
 }
 
+fn eval_transform_str(
+    input: &str,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    config: &RelabelConfig,
+) -> u32 {
+    match config.action {
+        Action::HashMod => {
+            let s = hash_mod(input, config.modulus).to_compact_string();
+            interner.intern(arena, &s)
+        }
+        Action::Lowercase => {
+            let s = go_to_lower(input);
+            interner.intern(arena, &s)
+        }
+        Action::Uppercase => {
+            let s = go_to_upper(input);
+            interner.intern(arena, &s)
+        }
+        _ => 0,
+    }
+}
+
 enum FastReplaceSpan {
     NoMatch,
     WholeInput,
@@ -1558,9 +1649,10 @@ enum FastReplaceSpan {
 fn try_replace_fast_span(
     joined: &str,
     config: &RelabelConfig,
-    repl_is_g1: bool,
-    repl_plain: bool,
+    repl_kind: ReplKind,
 ) -> FastReplaceSpan {
+    let repl_is_g1 = repl_kind == ReplKind::Group1;
+    let repl_plain = repl_kind == ReplKind::Plain;
     match &config.regex.kind {
         PatternKind::Any { captures } if *captures || repl_plain => {
             if repl_is_g1 {
@@ -1616,6 +1708,20 @@ fn try_replace_fast_span(
     }
 }
 
+#[inline]
+fn eval_regex_replace(
+    joined: &str,
+    arena: &mut StringArena,
+    interner: &mut StringInterner,
+    config: &RelabelConfig,
+    replacement_buf: &mut String,
+) -> Option<u32> {
+    let caps = config.regex.regex.captures(joined)?;
+    replacement_buf.clear();
+    go_expand(&caps, &config.replacement, replacement_buf);
+    Some(interner.intern(arena, replacement_buf))
+}
+
 /// Evaluate a `target_plain` replace rule on `joined` (whose `whole_sym` is
 /// `Some(sym)` when `joined` is already interned in `arena`), returning
 /// `Some(out_sym)` on match or `None` on no-match.
@@ -1630,9 +1736,7 @@ fn eval_plain_replace(
     replacement_buf: &mut String,
 ) -> Option<u32> {
     if rule.repl_kind != ReplKind::Dynamic {
-        let repl_is_g1 = rule.repl_kind == ReplKind::Group1;
-        let repl_plain = rule.repl_kind == ReplKind::Plain;
-        match try_replace_fast_span(joined, config, repl_is_g1, repl_plain) {
+        match try_replace_fast_span(joined, config, rule.repl_kind) {
             FastReplaceSpan::NoMatch => return None,
             FastReplaceSpan::WholeInput => {
                 return Some(whole_sym.unwrap_or_else(|| interner.intern(arena, joined)));
@@ -1646,10 +1750,7 @@ fn eval_plain_replace(
             FastReplaceSpan::Fallback => {}
         }
     }
-    let caps = config.regex.regex.captures(joined)?;
-    replacement_buf.clear();
-    go_expand(&caps, &config.replacement, replacement_buf);
-    Some(interner.intern(arena, replacement_buf))
+    eval_regex_replace(joined, arena, interner, config, replacement_buf)
 }
 
 fn apply_planned_replace(
@@ -1673,8 +1774,9 @@ fn apply_planned_replace(
         TargetKind::Dynamic => {}
     }
 
-    // Dynamic `target_label` (contains `$` capture reference).
-    let matched = {
+    // Dynamic `target_label` (contains `$` capture reference). Scope drops
+    // the immutable borrow of `arena` before interning below.
+    {
         let joined = join_planned(
             labels,
             arena,
@@ -1694,21 +1796,18 @@ fn apply_planned_replace(
         }
         scratch.replacement.clear();
         go_expand(&caps, &config.replacement, &mut scratch.replacement);
-        true
-    };
-    if matched {
-        let mut target_sym = interner.lookup(arena, &scratch.target).unwrap_or(0);
-        let out_sym = interner.intern(arena, &scratch.replacement);
-        set_cached_target(
-            labels,
-            arena,
-            interner,
-            &mut target_sym,
-            false,
-            &scratch.target,
-            out_sym,
-        );
     }
+    let mut target_sym = interner.lookup(arena, &scratch.target).unwrap_or(0);
+    let out_sym = interner.intern(arena, &scratch.replacement);
+    set_cached_target(
+        labels,
+        arena,
+        interner,
+        &mut target_sym,
+        false,
+        &scratch.target,
+        out_sym,
+    );
 }
 
 fn apply_planned_replace_1(
@@ -1781,9 +1880,7 @@ fn eval_plain_replace_sym(
 ) -> Option<u32> {
     let input = arena.get(s0);
     if rule.repl_kind != ReplKind::Dynamic {
-        let repl_is_g1 = rule.repl_kind == ReplKind::Group1;
-        let repl_plain = rule.repl_kind == ReplKind::Plain;
-        match try_replace_fast_span(input, config, repl_is_g1, repl_plain) {
+        match try_replace_fast_span(input, config, rule.repl_kind) {
             FastReplaceSpan::NoMatch => return None,
             FastReplaceSpan::WholeInput => return Some(s0),
             FastReplaceSpan::StaticReplacement => {
@@ -1799,12 +1896,10 @@ fn eval_plain_replace_sym(
     }
     scratch.val.clear();
     scratch.val.push_str(input);
-    eval_plain_replace(
+    eval_regex_replace(
         &scratch.val,
-        Some(s0),
         arena,
         interner,
-        rule,
         config,
         &mut scratch.replacement,
     )
@@ -1832,10 +1927,8 @@ fn apply_planned_replace_2(
         &mut rule.sources[1],
         &config.source_labels[1],
     );
-    let slot = ((s0 ^ s1.wrapping_mul(0x9e37_79b9)) as usize) & PAIR_CACHE_MASK;
-    let entry = rule.pair_cache[slot];
-    if entry.s0 == s0 && entry.s1 == s1 && entry.out != SYM_CACHE_UNKNOWN {
-        if entry.out != SYM_CACHE_NOMATCH {
+    if let Some(cached) = rule.pair_cache.get(s0, s1) {
+        if cached != SYM_CACHE_NOMATCH {
             set_cached_target(
                 labels,
                 arena,
@@ -1843,7 +1936,7 @@ fn apply_planned_replace_2(
                 &mut rule.target_sym,
                 rule.target_initially_absent,
                 &config.target_label,
-                entry.out,
+                cached,
             );
         }
         return;
@@ -1863,11 +1956,7 @@ fn apply_planned_replace_2(
     );
     match matched {
         Some(out_sym) => {
-            rule.pair_cache[slot] = PairCacheEntry {
-                s0,
-                s1,
-                out: out_sym,
-            };
+            rule.pair_cache.insert(s0, s1, out_sym);
             set_cached_target(
                 labels,
                 arena,
@@ -1879,11 +1968,7 @@ fn apply_planned_replace_2(
             );
         }
         None => {
-            rule.pair_cache[slot] = PairCacheEntry {
-                s0,
-                s1,
-                out: SYM_CACHE_NOMATCH,
-            };
+            rule.pair_cache.insert(s0, s1, SYM_CACHE_NOMATCH);
         }
     }
 }
@@ -1931,6 +2016,18 @@ fn apply_planned_replace_n(
     }
 }
 
+fn labelmap_prefix_fast(config: &RelabelConfig) -> Option<(&str, &str)> {
+    match &config.regex.kind {
+        PatternKind::PrefixCapture(prefix) => config
+            .replacement
+            .strip_suffix("$1")
+            .or_else(|| config.replacement.strip_suffix("${1}"))
+            .filter(|repl_prefix| !repl_prefix.contains('$'))
+            .map(|repl_prefix| (prefix.as_str(), repl_prefix)),
+        _ => None,
+    }
+}
+
 fn apply_batch_labelmap(
     labels: &mut Vec<LabelRef>,
     arena: &mut StringArena,
@@ -1940,15 +2037,7 @@ fn apply_batch_labelmap(
     scratch: &mut Scratch,
 ) {
     scratch.labelmap_updates.clear();
-    let prefix_fast = match &config.regex.kind {
-        PatternKind::PrefixCapture(prefix) => config
-            .replacement
-            .strip_suffix("$1")
-            .or_else(|| config.replacement.strip_suffix("${1}"))
-            .filter(|repl_prefix| !repl_prefix.contains('$'))
-            .map(|repl_prefix| (prefix.as_str(), repl_prefix)),
-        _ => None,
-    };
+    let prefix_fast = labelmap_prefix_fast(config);
     for label in labels.iter() {
         if label.value == 0 {
             continue;
@@ -2003,11 +2092,7 @@ fn apply_batch_labelmap(
             .sort_by(|a, b| arena.get(a.0).cmp(arena.get(b.0)));
     }
     for &(_src_sym, name_sym, val_sym) in &scratch.labelmap_updates {
-        if val_sym == 0 {
-            if let Some(pos) = labels.iter().position(|label| label.name == name_sym) {
-                labels.remove(pos);
-            }
-        } else if let Some(existing) = labels.iter_mut().find(|label| label.name == name_sym) {
+        if let Some(existing) = labels.iter_mut().find(|label| label.name == name_sym) {
             existing.value = val_sym;
         } else {
             labels.push(LabelRef {
@@ -2195,18 +2280,12 @@ fn apply(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scratch) -> b
 fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
     // Collect first: we mutate `set` while iterating over matches.
     let mut updates: Vec<(usize, CompactString, CompactString)> = Vec::new();
-    if let PatternKind::PrefixCapture(prefix) = &config.regex.kind
-        && let Some(repl_prefix) = config
-            .replacement
-            .strip_suffix("$1")
-            .or_else(|| config.replacement.strip_suffix("${1}"))
-        && !repl_prefix.contains('$')
-    {
+    if let Some((prefix, repl_prefix)) = labelmap_prefix_fast(config) {
         for (idx, label) in set.labels.iter().enumerate() {
             if label.value.is_empty() {
                 continue;
             }
-            if let Some(rest) = label.name.strip_prefix(prefix.as_str()) {
+            if let Some(rest) = label.name.strip_prefix(prefix) {
                 let mut name = CompactString::with_capacity(repl_prefix.len() + rest.len());
                 name.push_str(repl_prefix);
                 name.push_str(rest);
@@ -2241,109 +2320,43 @@ fn apply_labelmap(set: &mut LabelSet, config: &RelabelConfig) {
     }
 }
 
-enum FastReplace {
-    Matched(CompactString),
-    NoMatch,
-    Fallback,
-}
-
-/// Try evaluating a `replace` rule without invoking the regex engine.
-fn try_replace_fast_path(
-    set: &LabelSet,
-    config: &RelabelConfig,
-    val_buf: &mut CompactString,
-    repl_is_g1: bool,
-    repl_plain: bool,
-) -> FastReplace {
-    match &config.regex.kind {
-        PatternKind::Any { captures } if *captures || repl_plain => {
-            let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            if repl_is_g1 {
-                FastReplace::Matched(CompactString::from(joined))
-            } else {
-                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
-            }
-        }
-        PatternKind::NonEmpty { captures } if *captures || repl_plain => {
-            let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            if joined.is_empty() {
-                FastReplace::NoMatch
-            } else if repl_is_g1 {
-                FastReplace::Matched(CompactString::from(joined))
-            } else {
-                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
-            }
-        }
-        PatternKind::Literal if repl_plain => {
-            let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            if joined == config.regex.source {
-                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
-            } else {
-                FastReplace::NoMatch
-            }
-        }
-        PatternKind::LiteralPrefix(_) | PatternKind::LiteralAlternation(_) if repl_plain => {
-            let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            if config.regex.matches(joined) {
-                FastReplace::Matched(CompactString::from(config.replacement.as_str()))
-            } else {
-                FastReplace::NoMatch
-            }
-        }
-        PatternKind::PrefixCapture(prefix) => {
-            let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            match joined.strip_prefix(prefix.as_str()) {
-                Some(rest) if repl_is_g1 => FastReplace::Matched(CompactString::from(rest)),
-                Some(_) => FastReplace::Matched(CompactString::from(config.replacement.as_str())),
-                None => FastReplace::NoMatch,
-            }
-        }
-        PatternKind::DelimCapture(delim) => {
-            let joined = set.join(&config.source_labels, &config.separator, val_buf);
-            let bytes = joined.as_bytes();
-            let matched = memchr::memchr(*delim, bytes).filter(|&pos| pos > 0);
-            match matched {
-                Some(pos) if repl_is_g1 => {
-                    FastReplace::Matched(CompactString::from(&joined[..pos]))
-                }
-                Some(_) => FastReplace::Matched(CompactString::from(config.replacement.as_str())),
-                None => FastReplace::NoMatch,
-            }
-        }
-        _ => FastReplace::Fallback,
-    }
-}
-
 /// The `replace` action, split out of [`apply`] for readability.
 fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scratch) {
     let target_plain = !config.target_label.contains('$');
-    let repl_is_g1 = config.replacement == "$1" || config.replacement == "${1}";
-    let repl_plain = !repl_is_g1 && !config.replacement.contains('$');
+    let repl_kind = if config.replacement == "$1" || config.replacement == "${1}" {
+        ReplKind::Group1
+    } else if !config.replacement.contains('$') {
+        ReplKind::Plain
+    } else {
+        ReplKind::Dynamic
+    };
 
-    if target_plain && (repl_is_g1 || repl_plain) {
-        match try_replace_fast_path(set, config, &mut scratch.val, repl_is_g1, repl_plain) {
-            FastReplace::NoMatch => return,
-            FastReplace::Matched(value) => {
-                if !config
-                    .name_validation
-                    .is_valid_label_name(&config.target_label)
-                {
-                    return;
-                }
-                if value.is_empty() {
-                    set.remove(&config.target_label);
-                } else {
-                    set.set(&config.target_label, value);
-                }
-                return;
+    let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
+    if target_plain && repl_kind != ReplKind::Dynamic {
+        let fast = match try_replace_fast_span(joined, config, repl_kind) {
+            FastReplaceSpan::NoMatch => return,
+            FastReplaceSpan::WholeInput => Some(CompactString::from(joined)),
+            FastReplaceSpan::InputSlice(start, end) => {
+                Some(CompactString::from(&joined[start..end]))
             }
-            FastReplace::Fallback => {}
+            FastReplaceSpan::StaticReplacement => {
+                Some(CompactString::from(config.replacement.as_str()))
+            }
+            FastReplaceSpan::Fallback => None,
+        };
+        if let Some(value) = fast {
+            if config
+                .name_validation
+                .is_valid_label_name(&config.target_label)
+            {
+                set.set(&config.target_label, value);
+            }
+            return;
         }
     }
 
     // General path: run the regex engine, reusing scratch buffers.
     let expanded = {
-        let joined = set.join(&config.source_labels, &config.separator, &mut scratch.val);
         let Some(caps) = config.regex.regex.captures(joined) else {
             return;
         };
@@ -2368,11 +2381,7 @@ fn apply_replace(set: &mut LabelSet, config: &RelabelConfig, scratch: &mut Scrat
     } else {
         scratch.target.as_str()
     };
-    if expanded.is_empty() {
-        set.remove(target_name);
-    } else {
-        set.set(target_name, expanded);
-    }
+    set.set(target_name, expanded);
 }
 
 /// Append `template` to `dst` with `$` references replaced from `caps`,
@@ -2421,10 +2430,22 @@ fn go_template_ref(s: &str) -> Option<(&str, &str)> {
         Some(body) => (true, body),
         None => (false, s),
     };
-    let len = body
-        .char_indices()
-        .find(|&(_, c)| !is_go_template_name_char(c))
-        .map_or(body.len(), |(idx, _)| idx);
+    let bytes = body.as_bytes();
+    let mut len = bytes
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+    if bytes.get(len).is_some_and(|b| !b.is_ascii()) {
+        // Non-ASCII slow path: match Go's `unicode.IsLetter || unicode.IsDigit
+        // || '_'`.
+        static UNICODE_NAME_PREFIX: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"\A[\p{L}\p{Nd}_]+").expect("static pattern is valid")
+            });
+        if let Some(m) = UNICODE_NAME_PREFIX.find(&body[len..]) {
+            len += m.end();
+        }
+    }
     if len == 0 {
         return None;
     }
@@ -2434,19 +2455,6 @@ fn go_template_ref(s: &str) -> Option<(&str, &str)> {
     } else {
         Some((name, after))
     }
-}
-
-/// Go's `unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_'`.
-#[inline]
-fn is_go_template_name_char(c: char) -> bool {
-    static LETTER_OR_DIGIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        #[expect(clippy::unwrap_used, reason = "static pattern is known valid")]
-        regex::Regex::new(r"\A[\p{L}\p{Nd}]\z").unwrap()
-    });
-    if c.is_ascii() {
-        return c.is_ascii_alphanumeric() || c == '_';
-    }
-    LETTER_OR_DIGIT.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// The group number `name` denotes in Go: all ASCII digits without a leading
@@ -2948,10 +2956,7 @@ mod tests {
         // {a="foo"} source [a] modulus 1000.
         //
         // MD5("foo") = acbd18db4cc2f85cedef654fccc4a4d8; bytes [8..16] as a
-        // big-endian u64 = 0xedef654fccc4a4d8; that mod 1000 = 696. (The
-        // "976" figure floated in the task brief does not match this exact
-        // input/modulus; 696 is what the documented algorithm produces and is
-        // verified above by hand.)
+        // big-endian u64 = 0xedef654fccc4a4d8; that mod 1000 = 696.
         let cfg = RelabelConfig {
             source_labels: vec!["a".to_owned()],
             target_label: "d".to_owned(),
