@@ -412,26 +412,30 @@ async fn wait_for_stop(
                     *lifecycle_rx = None;
                     continue;
                 };
-                if request.respond.is_closed() {
-                    continue;
-                }
                 match request.command {
                     LifecycleCommand::Quit => {
+                        // Honor termination even if the HTTP caller timed out
+                        // waiting while a previous reload was in flight.
                         info!("termination requested via /-/quit");
                         let _ = request.respond.send(Ok(()));
                         return StopReason::Shutdown;
                     }
-                    LifecycleCommand::Reload => match load_config_async(args.config_file.clone()).await {
-                        Ok(new_pipeline) => {
-                            info!("configuration reloaded via /-/reload");
-                            let _ = request.respond.send(Ok(()));
-                            return StopReason::Reload(Box::new(new_pipeline));
+                    LifecycleCommand::Reload => {
+                        if request.respond.is_closed() {
+                            continue;
                         }
-                        Err(err) => {
-                            error!(%err, "config reload failed; keeping current configuration");
-                            let _ = request.respond.send(Err(format!("{err:#}")));
+                        match load_config_async(args.config_file.clone()).await {
+                            Ok(new_pipeline) => {
+                                info!("configuration reloaded via /-/reload");
+                                let _ = request.respond.send(Ok(()));
+                                return StopReason::Reload(Box::new(new_pipeline));
+                            }
+                            Err(err) => {
+                                error!(%err, "config reload failed; keeping current configuration");
+                                let _ = request.respond.send(Err(format!("{err:#}")));
+                            }
                         }
-                    },
+                    }
                 }
             }
         }

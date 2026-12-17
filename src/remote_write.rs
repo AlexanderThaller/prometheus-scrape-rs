@@ -303,8 +303,24 @@ enum Slot {
 
 struct RunningEndpoint {
     config: RemoteWriteConfig,
+    /// Credential-stripped canonical receiver URL used to order draining
+    /// predecessors against their replacements across reloads.
+    ordering_url: String,
     queue: EndpointQueue,
     task: TaskDone,
+}
+
+/// Canonical URL identifying the remote-write receiver across reloads:
+/// strips embedded userinfo credentials and relies on `reqwest::Url`'s
+/// normalization (lowercase scheme/host, elided default ports).
+fn endpoint_ordering_key(url: &reqwest::Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.as_str().to_owned();
+    }
+    let mut normalized = url.clone();
+    let _ = normalized.set_username("");
+    let _ = normalized.set_password(None);
+    normalized.into()
 }
 
 /// Owns the running remote-write senders across config reloads.
@@ -365,25 +381,27 @@ impl RemoteWriteManager {
                 "remote_write endpoint removed or changed; draining it"
             );
             drop(removed.queue);
-            (removed.config.url, removed.task)
+            (removed.ordering_url, removed.task)
         }));
         for slot in slots {
             let running = match slot {
                 Slot::Kept(running) => running,
                 Slot::New(endpoint, config) => {
-                    // Changed headers, name, auth, ...: same receiver, so
-                    // wait for every old sender to that URL to drain first.
-                    // Several new endpoints may share a URL (e.g. one per
-                    // tenant): each waits for all of them.
+                    // Changed headers, name, auth (including URL userinfo),
+                    // ...: same receiver, so wait for every old sender to that
+                    // URL to drain first. Several new endpoints may share a
+                    // URL (e.g. one per tenant): each waits for all of them.
+                    let ordering_url = endpoint_ordering_key(&endpoint.sender.url);
                     let after = self
                         .stopping
                         .iter()
-                        .filter(|(url, _)| *url == config.url)
+                        .filter(|(url, _)| *url == ordering_url)
                         .map(|(_, task)| task.clone())
                         .collect();
                     let (queue, task) = spawn_endpoint(endpoint, after, Arc::clone(&self.dropped));
                     RunningEndpoint {
                         config,
+                        ordering_url,
                         queue,
                         task: task_done(task),
                     }
@@ -527,16 +545,21 @@ impl InFlight {
 struct Shard {
     pending: PendingQueue,
     in_flight: usize,
+    /// Set when `batch_send_deadline` elapses while this shard has pending
+    /// series; scoped per shard so one busy shard never defeats batching on
+    /// unrelated idle shards.
+    deadline_due: bool,
     /// Set while every in-flight request of this shard carries part of this
-    /// one batch: more of its chunks may go out concurrently (a scrape holds
-    /// each series once), but nothing queued after it.
+    /// one batch: more of its chunks may go out concurrently when the batch
+    /// has no explicit timestamps (each series appears at most once with the
+    /// scrape timestamp), but nothing queued after it.
     in_flight_batch: Option<Arc<SeriesBatch>>,
 }
 
 /// An endpoint's pending batches, split into shards by ordering key.
 struct ShardedQueue {
     shards: Vec<Shard>,
-    /// Round-robin start for [`Endpoint::dispatch_ready`].
+    /// Round-robin start for [`EndpointRunner::dispatch_ready`].
     cursor: usize,
     /// Series pending across all shards.
     total: usize,
@@ -558,6 +581,7 @@ impl ShardedQueue {
         self.total
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.total == 0
     }
@@ -567,6 +591,16 @@ impl ShardedQueue {
         let index = usize::try_from(key % self.shards.len() as u64).unwrap_or(0);
         self.total += batch.len();
         self.shards[index].pending.push(batch);
+    }
+
+    /// Mark every currently non-empty shard eligible to flush below
+    /// `max_samples_per_send`.
+    fn mark_deadline_due(&mut self) {
+        for shard in &mut self.shards {
+            if !shard.pending.is_empty() {
+                shard.deadline_due = true;
+            }
+        }
     }
 
     /// Give back `series` reserved by the sender once they leave the queue.
@@ -582,22 +616,31 @@ impl ShardedQueue {
         &mut self,
         index: usize,
         max: usize,
-        deadline_due: bool,
+        flush: bool,
         out: &mut Vec<(Arc<SeriesBatch>, Range<usize>)>,
     ) -> Option<usize> {
         let shard = &mut self.shards[index];
         if shard.pending.is_empty() {
+            shard.deadline_due = false;
             return None;
         }
         let taken = if shard.in_flight == 0 {
-            if shard.pending.len() < max && !deadline_due {
+            if shard.pending.len() < max && !(flush || shard.deadline_due) {
                 return None;
             }
             let taken = shard.pending.take_up_to(max, out);
+            shard.deadline_due = false;
             // A chunk that is part of a batch with more left lets the rest of
-            // that batch follow concurrently.
+            // that batch follow concurrently, unless the batch carries
+            // explicit timestamps (where one series may span chunks with
+            // ascending timestamps and must stay ordered).
             shard.in_flight_batch = match (out.as_slice(), shard.pending.front()) {
-                ([(batch, _)], Some(front)) if Arc::ptr_eq(batch, front) => Some(Arc::clone(batch)),
+                ([(batch, _)], Some(front))
+                    if Arc::ptr_eq(batch, front)
+                        && !batch.series.iter().any(|e| e.has_explicit_timestamp) =>
+                {
+                    Some(Arc::clone(batch))
+                }
                 _ => None,
             };
             taken
@@ -819,7 +862,6 @@ struct EndpointRunner {
     taken: Vec<(Arc<SeriesBatch>, Range<usize>)>,
     scratch: SenderScratch,
     in_flight: InFlight,
-    deadline_due: bool,
     dropped: Arc<AtomicU64>,
 }
 
@@ -832,7 +874,6 @@ impl EndpointRunner {
             taken: Vec::new(),
             scratch: SenderScratch::default(),
             in_flight: InFlight::default(),
-            deadline_due: false,
             dropped,
         }
     }
@@ -842,7 +883,6 @@ impl EndpointRunner {
     fn dispatch_ready(&mut self, flush: bool) {
         let shard_count = self.queue.shards.len();
         let mut idle_passes = 0;
-        let deadline_due = flush || self.deadline_due;
         while self.in_flight.tasks.len() < self.endpoint.max_in_flight
             && self.endpoint.sender.retrying.load(Ordering::Relaxed) == 0
             && idle_passes < shard_count
@@ -852,7 +892,7 @@ impl EndpointRunner {
             let Some(taken_series) = self.queue.take_ready(
                 index,
                 self.endpoint.max_samples_per_send,
-                deadline_due,
+                flush,
                 &mut self.taken,
             ) else {
                 idle_passes += 1;
@@ -874,9 +914,6 @@ impl EndpointRunner {
                 // Nothing survived write relabeling: no request in flight.
                 None => self.queue.finish(index),
             }
-        }
-        if self.queue.is_empty() {
-            self.deadline_due = false;
         }
     }
 
@@ -931,9 +968,7 @@ impl EndpointRunner {
                     None => break,
                 },
                 _ = deadline.tick() => {
-                    if !self.queue.is_empty() {
-                        self.deadline_due = true;
-                    }
+                    self.queue.mark_deadline_due();
                 }
             }
             self.dispatch_ready(false);
@@ -1308,13 +1343,32 @@ fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration
     ))
 }
 
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_two_ascii_digits(text: &str) -> Option<u32> {
+    if text.len() != 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// Parse an RFC 9110 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`) into
 /// seconds since the Unix epoch.
 fn parse_imf_fixdate(text: &str) -> Option<u64> {
     // Format: "Day, DD Mon YYYY HH:MM:SS GMT"
     let rest = text.split_once(", ")?.1;
     let mut parts = rest.split_ascii_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
+    let day = parse_two_ascii_digits(parts.next()?)?;
     let month: u32 = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
@@ -1340,12 +1394,12 @@ fn parse_imf_fixdate(text: &str) -> Option<u64> {
         return None;
     }
     let mut hms = time.split(':');
-    let hour: u64 = hms.next()?.parse().ok()?;
-    let minute: u64 = hms.next()?.parse().ok()?;
-    let second: u64 = hms.next()?.parse().ok()?;
+    let hour = u64::from(parse_two_ascii_digits(hms.next()?)?);
+    let minute = u64::from(parse_two_ascii_digits(hms.next()?)?);
+    let second = u64::from(parse_two_ascii_digits(hms.next()?)?);
     if hms.next().is_some()
         || !(1970..=9999).contains(&year)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || hour > 23
         || minute > 59
         || second > 60
@@ -2636,22 +2690,15 @@ queue_config:
   batch_send_deadline: 1ms
 "
         ))?;
-        let dropped = || {
-            crate::telemetry::METRICS
-                .remote_write_dropped_series_total
-                .get()
-        };
-        let before = dropped();
-        let (handle, tasks) = spawn(&[config])?;
+        let mut manager = RemoteWriteManager::default();
+        let handle = manager.apply(prepare(&[config])?);
         let three: Vec<TimeSeries> = (0..3).map(|i| series(&format!("s{i}"), 1)).collect();
         handle.send_batch(1, SeriesBatch::from_timeseries(&three));
         drop(handle);
-        for task in tasks {
-            // The stall timeout is 10s at least.
-            tokio::time::timeout(Duration::from_secs(30), task).await??;
-        }
+        // The stall timeout is 10s at least.
+        let dropped = tokio::time::timeout(Duration::from_secs(30), manager.shutdown()).await?;
         server.abort();
-        assert_eq!(dropped() - before, 3);
+        assert_eq!(dropped, 3);
         Ok(())
     }
 
@@ -3041,6 +3088,82 @@ queue_config:
             parse_retry_after("Wed, 21 Oct 1969 07:28:00 GMT", now),
             None
         );
+        // Impossible calendar dates and non-2-digit signed fields must be
+        // rejected instead of rolling forward.
+        for invalid in [
+            "Sun, 31 Feb 2026 00:00:00 GMT",
+            "Sun, 29 Feb 2026 00:00:00 GMT",
+            "Thu, 31 Apr 2026 00:00:00 GMT",
+            "Wed, +21 Oct 2026 07:28:00 GMT",
+            "Wed, 21 Oct 2026 +07:28:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after(invalid, now), None, "{invalid}");
+        }
+        // Leap day in a leap year is valid.
+        assert!(parse_retry_after("Thu, 29 Feb 2024 00:00:00 GMT", now).is_some());
+    }
+
+    #[test]
+    fn sharded_queue_per_shard_deadline_and_explicit_timestamp_serialization() {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let mut queue = ShardedQueue::new(2, queued);
+        let mut out = Vec::new();
+
+        // Shard 0 has an in-flight batch plus a waiting batch when the
+        // deadline ticks; shard 1 is empty at the tick.
+        let b0 = Arc::new(SeriesBatch::from_timeseries(&[
+            series("a", 1),
+            series("b", 1),
+        ]));
+        let b1 = Arc::new(SeriesBatch::from_timeseries(&[series("c", 2)]));
+        queue.push(0, b0);
+        queue.push(0, b1);
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), Some(2));
+        queue.mark_deadline_due();
+        // Shard 0 cannot send b1 while b0 is in flight.
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), None);
+
+        // A small batch later arriving on shard 1 must NOT flush immediately
+        // just because shard 0 still has a pending deadline.
+        queue.push(1, Arc::new(SeriesBatch::from_timeseries(&[series("d", 3)])));
+        assert_eq!(queue.take_ready(1, 2, false, &mut out), None);
+        // Once shard 0 finishes, shard 0's overdue batch flushes, while shard
+        // 1 still waits for its own deadline or batch size.
+        queue.finish(0);
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), Some(1));
+        assert_eq!(queue.take_ready(1, 2, false, &mut out), None);
+        queue.finish(0);
+        assert_eq!(queue.take_ready(1, 2, true, &mut out), Some(1));
+        queue.finish(1);
+
+        // A multi-chunk batch containing explicit timestamps must NOT send its
+        // chunks concurrently (would risk out-of-order HTTP 400).
+        let mut explicit_batch = SeriesBatch::from_timeseries(&[
+            series("m", 1_000),
+            series("n", 1_000),
+            series("m", 2_000),
+        ]);
+        explicit_batch.series[0].has_explicit_timestamp = true;
+        explicit_batch.series[2].has_explicit_timestamp = true;
+        queue.push(0, Arc::new(explicit_batch));
+        assert_eq!(queue.take_ready(0, 2, false, &mut out), Some(2));
+        assert_eq!(
+            queue.take_ready(0, 2, false, &mut out),
+            None,
+            "explicit-timestamp batch chunks must not run concurrently"
+        );
+        queue.finish(0);
+        assert_eq!(queue.take_ready(0, 2, true, &mut out), Some(1));
+    }
+
+    #[test]
+    fn endpoint_ordering_key_ignores_credentials_and_default_ports() {
+        let a =
+            reqwest::Url::parse("https://user:oldpass@Mimir.Example:443/api/v1/push").expect("url");
+        let b = reqwest::Url::parse("https://user:newpass@mimir.example/api/v1/push").expect("url");
+        let c = reqwest::Url::parse("https://mimir.example/api/v1/push").expect("url");
+        assert_eq!(endpoint_ordering_key(&a), endpoint_ordering_key(&b));
+        assert_eq!(endpoint_ordering_key(&b), endpoint_ordering_key(&c));
     }
 
     #[test]

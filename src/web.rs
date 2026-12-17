@@ -190,6 +190,7 @@ async fn handle_connection(
     let mut request = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     let mut found_end = false;
+    let mut oversized = false;
     loop {
         let Ok(read) = tokio::time::timeout_at(header_deadline, stream.read(&mut chunk)).await
         else {
@@ -201,11 +202,20 @@ async fn handle_connection(
         }
         let scan_from = request.len().saturating_sub(3);
         request.extend_from_slice(&chunk[..n]);
-        if request[scan_from..].windows(4).any(|w| w == b"\r\n\r\n") {
-            found_end = true;
+        if let Some(pos) = request[scan_from..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            let header_end = scan_from + pos + 4;
+            if header_end > MAX_HEADER_BYTES {
+                oversized = true;
+            } else {
+                found_end = true;
+            }
             break;
         }
         if request.len() > MAX_HEADER_BYTES {
+            oversized = true;
             break;
         }
     }
@@ -214,7 +224,7 @@ async fn handle_connection(
         if request.is_empty() {
             return stream.shutdown().await;
         }
-        let response = if request.len() > MAX_HEADER_BYTES {
+        let response = if oversized {
             HttpResponse::text(
                 "431 Request Header Fields Too Large",
                 "Request header fields too large.\n",
@@ -615,6 +625,31 @@ mod tests {
         assert!(body.is_empty(), "HEAD 405 must omit body, got {body:?}");
 
         assert_eq!(request(addr, "POST", "/metrics").await.0, 405);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminated_oversized_headers_return_431_and_do_not_trigger_lifecycle()
+    -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (addr, _server) = serve("127.0.0.1:0", Arc::new(WebState::default()), Some(tx)).await?;
+
+        // A properly terminated header block between MAX_HEADER_BYTES (8192)
+        // and MAX_HEADER_BYTES + 1024 must still be rejected with 431.
+        let mut stream = TcpStream::connect(addr).await?;
+        let mut oversized = b"POST /-/reload HTTP/1.1\r\nX-Pad: ".to_vec();
+        oversized.resize(8500, b'a');
+        oversized.extend_from_slice(b"\r\n\r\n");
+        stream.write_all(&oversized).await?;
+        stream.shutdown().await?;
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp).await?;
+        let text = String::from_utf8(resp)?;
+        assert!(
+            text.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+            "{text:?}"
+        );
+        assert!(rx.try_recv().is_err(), "oversized request must not reload");
         Ok(())
     }
 }

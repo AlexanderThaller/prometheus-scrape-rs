@@ -199,7 +199,11 @@ impl StringInterner {
             return 0;
         }
         if self.arena_id == 0 {
-            self.arena_id = arena.id;
+            if arena.len() > 1 {
+                self.sync_with(arena);
+            } else {
+                self.arena_id = arena.id;
+            }
         }
         debug_assert_eq!(
             self.arena_id, arena.id,
@@ -220,6 +224,14 @@ impl StringInterner {
     pub fn lookup(&self, arena: &StringArena, text: &str) -> Option<u32> {
         if text.is_empty() {
             return Some(0);
+        }
+        debug_assert!(
+            self.arena_id == 0 || self.arena_id == arena.id,
+            "StringInterner::lookup used against a different StringArena without \
+             clear()/sync_with()"
+        );
+        if self.arena_id != arena.id {
+            return None;
         }
         self.table
             .lookup(arena, text.as_bytes(), StringArena::get_bytes)

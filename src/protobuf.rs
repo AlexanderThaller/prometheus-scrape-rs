@@ -579,9 +579,10 @@ fn decode_label_pair(mut buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
             }
         }
     }
-    // Slow path returns raw bytes so UTF-8 is validated once in
-    // `populate_base_labels_raw` (matching the fast path and proto2
-    // last-value-wins).
+    // Slow path validates each occurrence as UTF-8 before storing it so an
+    // invalid earlier occurrence is still rejected even when a later
+    // occurrence is valid (matching proto2/prost decoding), while preserving
+    // last-occurrence wins when all occurrences are valid.
     let mut name: &[u8] = b"";
     let mut value: &[u8] = b"";
     while !buf.is_empty() {
@@ -589,11 +590,17 @@ fn decode_label_pair(mut buf: &[u8]) -> Result<(&[u8], &[u8]), String> {
         match tag {
             1 => {
                 expect_wire_type(wire, WIRE_LEN)?;
-                name = read_bytes(&mut buf)?;
+                let raw = read_bytes(&mut buf)?;
+                let _ = std::str::from_utf8(raw)
+                    .map_err(|_| "invalid UTF-8 in protobuf label name".to_owned())?;
+                name = raw;
             }
             2 => {
                 expect_wire_type(wire, WIRE_LEN)?;
-                value = read_bytes(&mut buf)?;
+                let raw = read_bytes(&mut buf)?;
+                let _ = std::str::from_utf8(raw)
+                    .map_err(|_| "invalid UTF-8 in protobuf label value".to_owned())?;
+                value = raw;
             }
             _ => skip_wire_field(wire, tag, &mut buf)?,
         }
@@ -1083,6 +1090,7 @@ fn decode_metric_wire<'a>(
                     timestamp_ms = Some(read_varint(&mut buf)? as i64);
                 }
             }
+            (2 | 3 | 4 | 5 | 7, _) => validate_unused_metric_payload(tag, wire, &mut buf)?,
             _ => skip_wire_field(wire, tag, &mut buf)?,
         }
     }
@@ -1092,6 +1100,29 @@ fn decode_metric_wire<'a>(
         0
     };
     Ok((scalar_val, timestamp_ms, prefix_end))
+}
+
+/// Validate a `Metric` payload field whose tag does not match the family's
+/// `MetricType` (matching prost decoding in [`parse_with_options`]).
+#[cold]
+fn validate_unused_metric_payload(tag: u32, wire: u8, buf: &mut &[u8]) -> Result<(), String> {
+    expect_wire_type(wire, WIRE_LEN)?;
+    let bytes = read_bytes(buf)?;
+    match tag {
+        2 | 3 | 5 => {
+            let mut ignored = 0.0;
+            decode_scalar_value(bytes, &mut ignored)
+        }
+        4 => {
+            let mut ignored = RawSummary::default();
+            decode_summary(bytes, &mut ignored)
+        }
+        7 => {
+            let mut ignored = RawHistogram::default();
+            decode_histogram(bytes, &mut ignored)
+        }
+        _ => Ok(()),
+    }
 }
 
 #[derive(Default)]
@@ -1708,6 +1739,21 @@ fn native_histogram_raw(
     Ok(histogram)
 }
 
+/// Internal decode view of [`dto::MetricFamily`] keeping `name` as raw bytes
+/// (like `help`) so empty families with invalid UTF-8 names are skipped before
+/// validation, matching Prometheus and [`parse_batch_with_labels`].
+#[derive(Clone, PartialEq, prost::Message)]
+struct RawMetricFamily {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    name: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    help: Option<Vec<u8>>,
+    #[prost(enumeration = "dto::MetricType", optional, tag = "3")]
+    r#type: Option<i32>,
+    #[prost(message, repeated, tag = "4")]
+    metric: Vec<dto::Metric>,
+}
+
 /// Internal entry point that lets the scrape pipeline skip staleness identity
 /// hashing when staleness tracking is disabled (the default).
 pub(crate) fn parse_with_options(
@@ -1719,7 +1765,7 @@ pub(crate) fn parse_with_options(
     let mut out = Vec::with_capacity((body.len() / 64).min(1 << 16));
     let mut rest = body;
     let mut index = 0usize;
-    let mut family = dto::MetricFamily::default();
+    let mut family = RawMetricFamily::default();
     while !rest.is_empty() {
         index += 1;
         family.clear();
@@ -1734,10 +1780,11 @@ pub(crate) fn parse_with_options(
             &mut out,
         )
         .map_err(|message| {
-            ParseError(format!(
-                "metric family {:?}: {message}",
-                family.name.as_deref().unwrap_or_default()
-            ))
+            let name = family
+                .name
+                .as_deref()
+                .map_or_else(Default::default, String::from_utf8_lossy);
+            ParseError(format!("metric family {name:?}: {message}"))
         })?;
     }
     for series in &mut out {
@@ -1754,7 +1801,7 @@ pub(crate) fn parse_with_options(
 }
 
 fn convert_family(
-    family: &mut dto::MetricFamily,
+    family: &mut RawMetricFamily,
     default_timestamp_ms: i64,
     options: Options,
     compute_identity_hash: bool,
@@ -1767,7 +1814,8 @@ fn convert_family(
     if family.metric.is_empty() {
         return Ok(());
     }
-    let name = family.name.as_deref().unwrap_or_default();
+    let name = std::str::from_utf8(family.name.as_deref().unwrap_or_default())
+        .map_err(|_| "invalid UTF-8 in metric name".to_owned())?;
     let kind = family_kind(
         name,
         family.help.as_deref().unwrap_or_default(),
@@ -4147,5 +4195,53 @@ mod tests {
         // Without the series (as after relabeling drops it), nothing fails.
         batch.series.clear();
         assert!(finish_native_histograms(&mut batch, 0).is_ok());
+    }
+
+    #[test]
+    fn decode_label_pair_rejects_invalid_utf8_even_when_overwritten() {
+        // Field 1 (invalid UTF-8), Field 1 ("k"), Field 2 ("v").
+        let invalid_name = [0x0a, 0x01, 0xff, 0x0a, 0x01, b'k', 0x12, 0x01, b'v'];
+        assert!(decode_label_pair(&invalid_name).is_err());
+
+        // Field 1 ("k"), Field 2 (invalid UTF-8), Field 2 ("v").
+        let invalid_value = [0x0a, 0x01, b'k', 0x12, 0x01, 0xff, 0x12, 0x01, b'v'];
+        assert!(decode_label_pair(&invalid_value).is_err());
+
+        // Valid repeated occurrences keep last-value-wins.
+        let repeated_valid = [
+            0x0a, 0x01, b'a', 0x0a, 0x01, b'k', 0x12, 0x01, b'1', 0x12, 0x01, b'2',
+        ];
+        assert_eq!(
+            decode_label_pair(&repeated_valid).expect("valid"),
+            (&b"k"[..], &b"2"[..])
+        );
+    }
+
+    #[test]
+    fn owned_and_batch_match_on_empty_invalid_name_and_malformed_unused_payload() {
+        // Empty MetricFamily with invalid UTF-8 name is skipped by both paths.
+        let empty_invalid_name = [4, 0x0a, 2, 0xff, 0xfe];
+        assert_eq!(
+            parse(&empty_invalid_name, TS, options()).expect("owned"),
+            []
+        );
+        assert!(
+            parse_batch(&empty_invalid_name, TS, options())
+                .expect("batch")
+                .is_empty()
+        );
+
+        // Counter Metric carrying a malformed unused Gauge field (wrong wire
+        // type or truncated nested fixed64) is rejected by both paths.
+        for bad in [
+            [9, 0x0a, 1, b'm', 0x22, 4, 0x1a, 0x00, 0x10, 0x01].as_slice(),
+            [10, 0x0a, 1, b'm', 0x22, 5, 0x1a, 0x00, 0x12, 0x01, 0x09].as_slice(),
+        ] {
+            assert!(parse(bad, TS, options()).is_err(), "owned accepted {bad:?}");
+            assert!(
+                parse_batch(bad, TS, options()).is_err(),
+                "batch accepted {bad:?}"
+            );
+        }
     }
 }

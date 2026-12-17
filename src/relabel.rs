@@ -360,7 +360,7 @@ pub fn go_regex_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, rege
                 Some(next) => copy_escape(next, &mut chars, &mut out),
                 None => out.push('\\'),
             },
-            '[' => translate_class(&mut chars, &mut out),
+            '[' => translate_class(&mut chars, &mut out)?,
             '{' => match parse_go_repeat(chars.clone()) {
                 Some((min, max, len)) => {
                     out.push('{');
@@ -410,7 +410,7 @@ fn copy_escape(next: char, chars: &mut Peekable<Chars<'_>>, out: &mut String) {
 /// operator only between a single char and a following non-`]` char;
 /// everywhere else it is a literal, which Rust needs escaped (its `--` is
 /// class difference).
-fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) -> Result<(), regex::Error> {
     out.push('[');
     if chars.peek() == Some(&'^') {
         out.push('^');
@@ -423,7 +423,7 @@ fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
     while let Some(c) = chars.next() {
         if c == ']' && !first {
             out.push(']');
-            return;
+            return Ok(());
         }
         first = false;
         match c {
@@ -436,6 +436,11 @@ fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
                         } else {
                             out.push('\\');
                         }
+                    }
+                    Some('[') if has_posix_class_close(chars) => {
+                        return Err(regex::Error::Syntax(
+                            "invalid character class range".to_owned(),
+                        ));
                     }
                     Some(hi) => push_class_literal(hi, out),
                     None => {}
@@ -463,7 +468,7 @@ fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
                     out.push('\\');
                 }
             }
-            '[' if chars.peek() == Some(&':') => {
+            '[' if has_posix_class_close(chars) => {
                 // POSIX class `[:alpha:]`: copy through the closing `:]`.
                 out.push('[');
                 let mut prev = '[';
@@ -482,6 +487,24 @@ fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
             }
         }
     }
+    Ok(())
+}
+
+/// Whether the remaining characters after `[` inside a character class form a
+/// POSIX class `[:...:]` (a closing `:]` before any `]`).
+fn has_posix_class_close(chars: &Peekable<Chars<'_>>) -> bool {
+    let mut look = chars.clone();
+    if look.next() != Some(':') {
+        return false;
+    }
+    let mut prev = '\0';
+    for ch in look {
+        if ch == ']' {
+            return prev == ':';
+        }
+        prev = ch;
+    }
+    false
 }
 
 /// Push a literal class char, escaping the ones Rust would read as class
@@ -3915,5 +3938,40 @@ mod tests {
         }
         // Other actions may list no source labels.
         parse_rules("- source_labels: []\n  target_label: t\n").expect("replace");
+    }
+
+    #[test]
+    fn translate_class_handles_literal_colon_bracket_sequences() {
+        // `[[:a]b]` is class `[`, `:`, `a` followed by literal `b]`.
+        let re = AnchoredRegex::new("[[:a]b]").expect("valid Go RE2");
+        assert!(re.matches("[b]"));
+        assert!(re.matches(":b]"));
+        assert!(re.matches("ab]"));
+        assert!(!re.matches("a"));
+        assert!(!re.matches("b"));
+
+        // `[[:]` is class `[`, `:`.
+        let re = AnchoredRegex::new("[[:]").expect("valid Go RE2");
+        assert!(re.matches("["));
+        assert!(re.matches(":"));
+        assert!(!re.matches("a"));
+
+        // `[a[:b]` is class `a`, `[`, `:`, `b`.
+        let re = AnchoredRegex::new("[a[:b]").expect("valid Go RE2");
+        assert!(re.matches("["));
+        assert!(re.matches(":"));
+        assert!(re.matches("b"));
+
+        // `[[:]]` is class `[`, `:` followed by literal `]`.
+        let re = AnchoredRegex::new("[[:]]").expect("valid Go RE2");
+        assert!(re.matches("[]"));
+        assert!(re.matches(":]"));
+        assert!(!re.matches("["));
+
+        // Real POSIX classes still work, and invalid range endpoints fail.
+        let re = AnchoredRegex::new("[[:digit:]]").expect("valid POSIX class");
+        assert!(re.matches("7"));
+        assert!(!re.matches("a"));
+        assert!(AnchoredRegex::new("[A-[:digit:]]").is_err());
     }
 }
