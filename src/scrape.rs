@@ -39,6 +39,7 @@ use crate::{
         ScrapeConfig,
         ScrapeProtocol,
     },
+    gunzip::Gunzip,
     model::{
         Label,
         METRIC_NAME_LABEL,
@@ -2947,6 +2948,7 @@ async fn fetch(
     builder = builder
         .timeout(target.timeout)
         .header(reqwest::header::ACCEPT, http.accept.clone())
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .header(HEADER_SCRAPE_TIMEOUT, target.timeout_header.clone());
     if let Some(auth) = http.credentials.header_value() {
         builder = builder.header(reqwest::header::AUTHORIZATION, auth);
@@ -2993,7 +2995,13 @@ async fn read_body(
     last_body_len: usize,
     body_pool: &Arc<BodyBufferPool>,
 ) -> anyhow::Result<PooledBodyBuf> {
-    let announced = response.content_length();
+    let mut gunzip = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"gzip"))
+        .then(|| Gunzip::new(limit));
+    // The announced length of a gzipped body is its compressed one.
+    let announced = response.content_length().filter(|_| gunzip.is_none());
     if limit > 0
         && let Some(length) = announced
         && length >= limit
@@ -3012,10 +3020,17 @@ async fn read_body(
         .min(MAX_PREALLOCATED_BODY);
     let mut body = body_pool.checkout(usize::try_from(capacity).unwrap_or(usize::MAX));
     while let Some(chunk) = response.chunk().await? {
+        if let Some(gunzip) = &mut gunzip {
+            gunzip.push(&chunk, &mut body.buf)?;
+            continue;
+        }
         if limit > 0 && (body.len() as u64).saturating_add(chunk.len() as u64) >= limit {
             anyhow::bail!("response body exceeds body_size_limit of {limit} bytes");
         }
         body.extend_from_slice(&chunk);
+    }
+    if let Some(gunzip) = gunzip {
+        gunzip.finish()?;
     }
     Ok(body)
 }
@@ -5565,6 +5580,62 @@ scrape_configs:
         // A body of exactly `body_size_limit` bytes already fails
         // (`n >= bodySizeLimit` upstream).
         assert!(fetch_from(ok, 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_asks_for_gzip_and_decodes_it() {
+        use tokio::io::{
+            AsyncReadExt,
+            AsyncWriteExt,
+        };
+        let plain = "metric{a=\"b\"} 1\n".repeat(5_000);
+        let zipped = crate::gunzip::gzip(plain.as_bytes()).expect("gzip");
+        let http = JobHttpConfig {
+            accept: reqwest::header::HeaderValue::from_static("text/plain"),
+            credentials: Credentials::default(),
+        };
+        let pool = Arc::new(BodyBufferPool::default());
+        let client = crate::auth::build_scrape_client(&crate::config::TlsConfig::default())
+            .expect("scrape client");
+        let limit = plain.len() as u64;
+        // The limit counts decoded bytes, and a body cut short must fail.
+        for (body_len, body_size_limit, ok) in [
+            (zipped.len(), 0, true),
+            (zipped.len(), limit + 1, true),
+            (zipped.len(), limit, false),
+            (zipped.len() - 1, 0, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let mut target = test_target();
+            target.url = format!("http://{}/metrics", listener.local_addr().expect("addr"));
+            target.request_url = None;
+            target.body_size_limit = body_size_limit;
+            let body = &zipped[..body_len];
+            let server = async {
+                let (mut conn, _) = listener.accept().await.expect("accept");
+                let mut request = vec![0u8; 4096];
+                let read = conn.read(&mut request).await.expect("request");
+                let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                assert!(request.contains("accept-encoding: gzip\r\n"), "{request}");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: \
+                     {body_len}\r\n\r\n"
+                );
+                let _ = conn.write_all(head.as_bytes()).await;
+                let _ = conn.write_all(body).await;
+            };
+            let (result, ()) = tokio::join!(fetch(&target, &client, &http, &pool, 0), server);
+            assert_eq!(
+                result.is_ok(),
+                ok,
+                "{body_len} bytes, limit {body_size_limit}"
+            );
+            if let Ok(scraped) = result {
+                assert!(&*scraped.bytes == plain.as_bytes());
+            }
+        }
     }
 
     #[test]

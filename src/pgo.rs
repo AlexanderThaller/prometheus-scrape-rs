@@ -82,8 +82,22 @@ pub fn run_training_workload(corpus: &[PathBuf]) -> anyhow::Result<()> {
     // through `finalize_batch`, which LLVM would otherwise treat as cold.
     let mut finalize = crate::scrape::BenchFinalize::default();
 
+    // Most targets answer gzipped. Decode in pieces, as bodies arrive.
+    let zipped = bodies
+        .iter()
+        .map(|body| crate::gunzip::gzip(body.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut unzipped = Vec::new();
+
     for round in 0..rounds {
-        for body in &bodies {
+        for (body, zipped) in bodies.iter().zip(&zipped) {
+            unzipped.clear();
+            let mut gunzip = crate::gunzip::Gunzip::new(0);
+            for chunk in zipped.chunks(16 * 1024) {
+                gunzip.push(chunk, &mut unzipped)?;
+            }
+            gunzip.finish()?;
+            checksum.write_usize(unzipped.len());
             checksum.write_usize(finalize.scrape(body, 0));
             let ts = 1_700_000_000_000 + i64::try_from(round).unwrap_or(0);
             process_pgo_body(
