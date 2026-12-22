@@ -19,7 +19,8 @@ values that repeat in the same order for every label set.
 == Results
 
 AMD Ryzen 9 5950X. Median of 5 runs per binary, the two binaries run
-alternately and pinned to one core.
+alternately and pinned to one core. The table covers changes 1 to 7; change 8
+was measured separately, against the build with those seven.
 
 [cols="3,2,2,1",options="header"]
 |===
@@ -88,7 +89,8 @@ noise. These are ordinary `cargo bench` builds, not the PGO container build.
 
 == Changes
 
-The percentages are for the corpus benchmarks, each against the previous step.
+For changes 1 to 7 the percentages are for the corpus benchmarks, each against
+the previous step.
 
 === 1. One-pass comment lines and cached name hashes — *done, −4% to −7%*
 
@@ -148,11 +150,59 @@ File: `src/batch/sort.rs`.
 `push_sorted_hashed` copies the labels first and permutes them in place, instead
 of extending the vector through a closure.
 
+=== 8. Remote-write 2.0: keep shared label references — *done, −17% to −20% encoding*
+
+File: `src/batch/encode.rs`.
+
+Consecutive series often share their leading labels, and the encoder's frame
+still holds the previous series' encoded references. `encode_v2_float_framed`
+now leaves the shared ones in place and encodes only the rest. `V2Frame` records
+where each label ends, and forgets the labels when the encoder moves to a batch
+with other symbols. The output is byte-identical.
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Changes 1 to 7 | With change 8 | Change
+
+| `sender/coalesce_segments_rw2_2000`
+| `50.09 µs`
+| `39.85 µs`
+| *−20.4%*
+
+| `batch/rw2_cilium_encode_only`
+| `48.38 µs`
+| `40.10 µs`
+| *−17.1%*
+
+| `batch/rw2_cilium_snappy`
+| `100.61 µs`
+| `93.25 µs`
+| −7.3%
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `433.91 µs`
+| `421.59 µs`
+| −2.8%
+
+| `sender/write_relabel_v2_zero_copy`
+| `88.87 µs`
+| `89.28 µs`
+| +0.5%
+|===
+
+In the same comparison the remote-write 1.0 encoding benchmarks (−7.5%, −7.8%)
+and `relabel/batch_corpus_mimir` (−5.2%) moved too, although their code did not
+change. That is build layout, not a gain.
+
 == Tried and dropped
 
 * *256-slot relabel pair cache:* −1.5% on the cilium pipeline and nothing
   elsewhere, while every batch with a two-source rule would pay to clear a cache
   four times the size.
+* *Remembering which labels a `labeldrop`/`labelkeep` rule kept for the last set
+  of names:* −4% to −7% on the new `relabel/batch_corpus_*` benchmarks and −1% on
+  the cilium pipeline, for about 70 lines. `relabel/batch_corpus_mimir` later
+  moved by as much with `relabel.rs` unchanged, so the gain may not be real.
 
 == Verification
 
@@ -160,15 +210,18 @@ of extending the vector through a closure.
   `comment_fast_path_matches_the_strict_functions`,
   `float_label_cache_collisions_keep_every_spelling`,
   `predicted_values_match_the_owned_parser`, `bytes_eq_matches_slice_equality`,
-  and an identity hash check in
-  `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`.
-* Clippy and the format check are clean, and all 429 tests pass.
+  `encode_v2_shared_leading_labels_match_owned_encoder`, and an identity hash
+  check in `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`.
+* Clippy and the format check are clean, and all 433 tests pass (the count
+  includes benchmarks run as tests).
 * `fuzz_text_parser`, `fuzz_protobuf_parser`, `fuzz_relabel` and
-  `fuzz_rw_encode` ran for 60 seconds each without a failure.
+  `fuzz_rw_encode` ran for 60 seconds each without a failure after change 7, and
+  `fuzz_rw_encode` again after change 8.
 * The Bazel build that CI uses was not run.
 
 == What is left
 
-In the cilium pipeline profile taken after step 3, the largest single costs
-outside the parser were snappy compression (17%), relabeling (11%) and
-remote-write 2.0 encoding (9%).
+In the cilium pipeline profile taken before change 8, the largest single costs
+outside the parser were snappy compression (17%) and relabeling (12%). The time
+in relabeling is spread thinly over its rules. The relabel pair cache already
+misses little more than once per distinct pair on the cilium body.

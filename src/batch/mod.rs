@@ -713,6 +713,59 @@ mod tests {
     }
 
     #[test]
+    fn encode_v2_shared_leading_labels_match_owned_encoder() {
+        // Runs of series sharing none, some or all of their leading labels,
+        // growing and shrinking, across all symbol reference widths. The
+        // batches number different strings alike, so references kept across a
+        // batch boundary would show.
+        let series = |tag: &str, count: usize| -> Vec<TimeSeries> {
+            (0..count)
+                .map(|i| {
+                    let mut labels = vec![
+                        Label::new("__name__", format!("{tag}_{}", i / 7)),
+                        Label::new("a", format!("{tag}{}", i / 3)),
+                    ];
+                    // Every 50th is too long for the framed encoder.
+                    let extra = if i % 50 == 49 { 40 } else { i % 5 };
+                    for k in 0..extra {
+                        labels.push(Label::new(
+                            format!("l{k:02}"),
+                            format!("{tag}{}", i / (k + 1)),
+                        ));
+                    }
+                    TimeSeries {
+                        labels,
+                        sample: Sample {
+                            value: 1.5,
+                            timestamp: 1_700_000_000_000,
+                        },
+                        identity_hash: 0,
+                        histogram: None,
+                    }
+                })
+                .collect()
+        };
+        for counts in [[3, 4], [90, 80], [12_000, 9_000]] {
+            let owned = [series("x", counts[0]), series("y", counts[1])];
+            let batches = owned
+                .each_ref()
+                .map(|series| SeriesBatch::from_timeseries(series));
+            let mut v2_scratch = BatchV2Scratch::default();
+            for (series, batch) in owned.iter().zip(&batches) {
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                batch.encode_v2_into(0..batch.len(), &mut got, &mut v2_scratch);
+                encode_v2_into(series, &mut want, &mut V2Scratch::default());
+                assert!(got == want, "single batch of {}", series.len());
+            }
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            let segments = batches.each_ref().map(|batch| (batch, 0..batch.len()));
+            SeriesBatch::encode_v2_segments(&segments, &mut got, &mut v2_scratch);
+            encode_v2_into(&owned.concat(), &mut want, &mut V2Scratch::default());
+            assert!(got == want, "segments of {counts:?}");
+        }
+    }
+
+    #[test]
     fn encode_v1_and_v2_segments_match_merged_encoding() {
         let mut s1 = Vec::new();
         for i in 0..600 {
