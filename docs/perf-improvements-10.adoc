@@ -194,6 +194,110 @@ In the same comparison the remote-write 1.0 encoding benchmarks (−7.5%, −7.8
 and `relabel/batch_corpus_mimir` (−5.2%) moved too, although their code did not
 change. That is build layout, not a gain.
 
+== Container build
+
+The numbers above come from ordinary `cargo bench` builds. These come from
+builds with the container's settings (`--config=image`: static musl, fat LTO,
+`x86-64-v3`), each version with a PGO profile trained on itself.
+
+[cols="3,2,2,1",options="header"]
+|===
+| Measurement | `bb997e7` | `819d5fe` | Change
+
+| Image binary, `--pgo-training` over the corpus (user time)
+| `3.37 s`
+| `3.14 s`
+| *−6.8%*
+
+| `staleness/parse_finalize_corpus_grafana`
+| `814.25 µs`
+| `695.74 µs`
+| *−14.6%*
+
+| `staleness/parse_finalize_corpus_mimir`
+| `999.27 µs`
+| `859.40 µs`
+| *−14.0%*
+
+| `staleness/parse_finalize_corpus_node-exporter`
+| `315.85 µs`
+| `281.19 µs`
+| *−11.0%*
+
+| `staleness/parse_finalize_corpus_cilium-agent`
+| `323.94 µs`
+| `289.85 µs`
+| *−10.5%*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `592.71 µs`
+| `536.68 µs`
+| *−9.5%*
+
+| `batch/rw2_cilium_encode_only`
+| `83.23 µs`
+| `80.37 µs`
+| −3.4%
+|===
+
+Both image binaries print the same checksum over the compressed output of the
+whole workload. Change 8 gains far less here than in an ordinary build.
+
+=== musl's `memcpy` and `memcmp` — *open, planned for a separate PR*
+
+The container build is much slower than an ordinary build of the same code.
+Building `819d5fe` with the same compiler, flags and profile, but for
+`x86_64-unknown-linux-gnu` (dynamically linked against the test machine's
+glibc), gives:
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | musl | glibc | Change
+
+| `batch/rw2_cilium_encode_only`
+| `80.86 µs`
+| `45.64 µs`
+| *−43.6%*
+
+| `batch/rw1_2000_series_snappy`
+| `133.06 µs`
+| `76.12 µs`
+| *−42.8%*
+
+| `staleness/parse_finalize_corpus_mimir`
+| `860.11 µs`
+| `586.03 µs`
+| *−31.9%*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `528.42 µs`
+| `369.96 µs`
+| *−30.0%*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `54.45 µs`
+| `40.79 µs`
+| *−25.1%*
+|===
+
+In the musl build `memcpy` is 51% of the remote-write 1.0 encoding benchmark,
+and `memcmp` and `memcpy` together are 32% of parsing and finalizing the mimir
+body. This contradicts the README, which says that no musl penalty remains for
+this workload.
+
+The image will switch to glibc in a separate PR. These are CPU benchmarks: how
+much total CPU a running agent saves has not been measured.
+
+=== PGO training now covers `finalize_batch` — *done, −3% to −8% parse and finalize*
+
+File: `src/pgo.rs`.
+
+The training workload has its own copy of the merge and sort loop and never ran
+`finalize_batch`, which every live scrape does. It now also parses and finalizes
+each corpus body through `BenchFinalize`. With the container's settings (musl)
+that was 3% to 8% faster on `staleness/parse_finalize_corpus_*`, and
+within 1% on the encoding and pipeline benchmarks (+2.3% on protobuf parsing).
+
 == Tried and dropped
 
 * *256-slot relabel pair cache:* −1.5% on the cilium pipeline and nothing
@@ -217,9 +321,12 @@ change. That is build layout, not a gain.
 * `fuzz_text_parser`, `fuzz_protobuf_parser`, `fuzz_relabel` and
   `fuzz_rw_encode` ran for 60 seconds each without a failure after change 7, and
   `fuzz_rw_encode` again after change 8.
-* The Bazel build that CI uses was not run.
+* The image binary was built with Bazel, but `bazel test //...`, which CI runs, was
+  not.
 
 == What is left
+
+The switch from musl to glibc (see <<_container_build>>) comes first.
 
 In the cilium pipeline profile taken before change 8, the largest single costs
 outside the parser were snappy compression (17%) and relabeling (12%). The time
