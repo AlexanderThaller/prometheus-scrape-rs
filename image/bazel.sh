@@ -17,9 +17,13 @@
 # The profile is copied to a path named after its own sha256, so the flag
 # string, and with it every action key, changes exactly when the profile does:
 # the disk cache stays correct without Bazel tracking the file as an input.
-# rustc hashes the path into every symbol name, so it has to be the same on
-# every machine for the image to be reproducible. It is under /var/tmp rather
-# than /tmp because Bazel's sandbox gives every action a private /tmp.
+# It lives under the output base, which belongs to the user running the build.
+#
+# rustc hashes the path it is given into every symbol name, so that has to be
+# the same everywhere for the image to be reproducible, while the output base
+# differs per user and checkout. Hence a path relative to the directory a
+# sandboxed action runs in, <output base>/sandbox/<strategy>/<n>/execroot/_main.
+# An action run anywhere else does not find the profile, and the build fails.
 #
 # Step 1 is cached after the first call, so running several commands in a row
 # (build, then push) only trains once.
@@ -38,12 +42,8 @@ shift
 bazel build --config=pgo-generate //image:pgo_profile
 profile=$(bazel cquery --config=pgo-generate --output=files //image:pgo_profile 2>/dev/null)
 
-store=/var/tmp/prometheus-scrape-rs-pgo
+store="$(bazel info output_base 2>/dev/null)/pgo-profiles"
 mkdir -p "$store"
-if ! [[ -O "$store" ]]; then
-  echo "$store belongs to another user; the profile has to be stored there" >&2
-  exit 1
-fi
 sha=$(sha256sum "$profile" | cut -d' ' -f1)
 use="$store/$sha.profdata"
 # Reuse a stored copy only if it is intact, and publish a new one by rename,
@@ -55,6 +55,8 @@ if ! [[ -e "$use" ]] || [[ "$(sha256sum "$use" | cut -d' ' -f1)" != "$sha" ]]; t
 fi
 echo "PGO profile: $use" >&2
 
-exec bazel "$command" --config=image \
-  "--@rules_rust//rust/settings:extra_rustc_flag=-Cprofile-use=$use" \
+# The empty --sandbox_base is the default, which the relative path relies on. It
+# overrides one set in a personal bazelrc.
+exec bazel "$command" --config=image --sandbox_base= \
+  "--@rules_rust//rust/settings:extra_rustc_flag=-Cprofile-use=../../../../../pgo-profiles/$sha.profdata" \
   "$@"
