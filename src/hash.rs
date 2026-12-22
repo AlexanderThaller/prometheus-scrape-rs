@@ -29,6 +29,32 @@ fn pack_short_word(bytes: &[u8]) -> u64 {
     }
 }
 
+/// `a == b`, inlined for the 4..=16 byte strings most label names and values
+/// are, where the `memcmp` call costs more than the comparison itself.
+#[inline]
+pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.len() <= 16 {
+        // Two overlapping words cover every byte.
+        if let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
+            a.first_chunk::<8>(),
+            a.last_chunk::<8>(),
+            b.first_chunk::<8>(),
+            b.last_chunk::<8>(),
+        ) {
+            return (u64::from_le_bytes(*a0) ^ u64::from_le_bytes(*b0))
+                | (u64::from_le_bytes(*a1) ^ u64::from_le_bytes(*b1))
+                == 0;
+        }
+        // Below 8 bytes the packed word holds every byte, except that 4 or
+        // more need `len` too, which is equal here.
+        return pack_short_word(a) == pack_short_word(b);
+    }
+    a == b
+}
+
 /// Fast single-slice hash: two-lane unrolled for longer inputs (breaks the
 /// serial multiply latency chain on exposition lines) and branch-light for
 /// short label names/values, with final avalanche mixing so both low bits
@@ -143,7 +169,20 @@ impl Default for LabelSetHasher {
 impl LabelSetHasher {
     #[inline]
     pub(crate) fn write_label(&mut self, name_hash: u64, value_hash: u64) {
+        self.write_name(name_hash);
+        self.write_value(value_hash);
+    }
+
+    /// Advance only the name lane. The lanes are independent, so a hasher fed
+    /// one label schema's names can be reused for every series with it.
+    #[inline]
+    pub(crate) fn write_name(&mut self, name_hash: u64) {
         self.names = (self.names.rotate_left(5) ^ name_hash).wrapping_mul(SEED);
+    }
+
+    /// Advance only the value lane.
+    #[inline]
+    pub(crate) fn write_value(&mut self, value_hash: u64) {
         self.values = (self.values.rotate_left(5) ^ value_hash).wrapping_mul(SEED2);
     }
 
@@ -214,6 +253,7 @@ mod tests {
     use super::{
         FxHasher,
         LabelSetHasher,
+        bytes_eq,
         hash_bytes,
     };
 
@@ -246,6 +286,25 @@ mod tests {
         assert_ne!(base, label_set(&[("a", "1"), ("b", "2"), ("c", "")]));
         assert_ne!(label_set(&[]), label_set(&[("", "")]));
         assert_ne!(label_set(&[("ab", "c")]), label_set(&[("a", "bc")]));
+    }
+
+    #[test]
+    fn bytes_eq_matches_slice_equality() {
+        for len in 0usize..=40 {
+            let a: Vec<u8> = (b'a'..).take(len).collect();
+            assert!(bytes_eq(&a, &a.clone()), "len={len}");
+            for i in 0..len {
+                for bit in 0..8 {
+                    let mut b = a.clone();
+                    b[i] ^= 1 << bit;
+                    assert!(!bytes_eq(&a, &b), "len={len} byte={i} bit={bit}");
+                }
+            }
+            let mut longer = a.clone();
+            longer.push(0);
+            assert!(!bytes_eq(&a, &longer), "len={len} longer");
+            assert!(!bytes_eq(&longer, &a), "len={len} shorter");
+        }
     }
 
     #[test]

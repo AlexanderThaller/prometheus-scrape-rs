@@ -679,6 +679,9 @@ mod tests {
         ];
 
         let mut scratch = SortScratch::default();
+        let mut hashed_scratch = SortScratch::default();
+        let mut sym_cache = crate::hash::SymHashCache::default();
+        let mut hashed_labels = Vec::new();
         let mut pushed_labels = Vec::new();
         let mut batch = SeriesBatch {
             arena: arena.clone(),
@@ -690,6 +693,19 @@ mod tests {
             let mut expected = src.clone();
             SeriesBatch::sort_label_refs(&arena, &mut expected);
             assert_eq!(&pushed_labels[start..], expected.as_slice());
+
+            // The cached name half must not change the identity hash.
+            let hash =
+                hashed_scratch.push_sorted_hashed(&arena, &mut sym_cache, src, &mut hashed_labels);
+            let mut hasher = crate::hash::LabelSetHasher::default();
+            for label in &expected {
+                hasher.write_label(
+                    crate::hash::hash_bytes(arena.get(label.name).as_bytes()),
+                    crate::hash::hash_bytes(arena.get(label.value).as_bytes()),
+                );
+            }
+            assert_eq!(hash, hasher.finish());
+            assert_eq!(hashed_labels, pushed_labels);
             batch.push_series(src, Sample::default(), 0, None);
         }
         batch.sort_all_labels(&mut scratch);

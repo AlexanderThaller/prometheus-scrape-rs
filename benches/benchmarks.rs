@@ -977,6 +977,18 @@ fn bench_staleness(c: &mut Criterion) {
             });
         });
     }
+
+    // The same path over the committed production-shaped bodies.
+    for name in ["cilium-agent", "grafana", "mimir", "node-exporter"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("pgo-corpus/{name}.prom"));
+        let body = std::fs::read_to_string(path).expect("committed corpus is readable");
+        let mut scrape = prometheus_scrape_rs::scrape::BenchFinalize::default();
+        group.throughput(Throughput::Elements(scrape.scrape(&body, ts) as u64));
+        group.bench_function(format!("parse_finalize_corpus_{name}"), |b| {
+            b.iter(|| black_box(scrape.scrape(black_box(&body), ts)));
+        });
+    }
     group.finish();
 }
 
