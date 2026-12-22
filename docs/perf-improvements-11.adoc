@@ -21,14 +21,14 @@ no benchmark covered. Two things made it slower than necessary:
   as cold. Training now covers it.
 
 The decoder is `zlib-rs` (pure Rust) instead of `miniz_oxide`. Swapping only
-that gained 2.5%.
+that gained 1.9%.
 
 [cols="3,2,1",options="header"]
 |===
 | | CPU time per scraped sample | Change
 
 | Before | `425 ns` |
-| `zlib-rs` only, separate run | `409 ns` (before: `417 ns`) | −2.5%
+| `zlib-rs` only, separate run | `409 ns` (before: `417 ns`) | −1.9%
 | All three changes | `380 ns` | *−10.6%*
 |===
 
@@ -54,7 +54,7 @@ bounds check from this crate and its dependencies.
 | `pipeline/batch_cilium_rw2_snappy` | `439.4 µs` | `420.7 µs` | −4.3%
 | `staleness/parse_finalize_corpus_mimir` | `630.4 µs` | `597.6 µs` | −5.2%
 | `staleness/parse_finalize_corpus_node-exporter` | `199.0 µs` | `184.1 µs` | −7.5%
-| `relabel/batch_corpus_mimir` | `314.1 µs` | `294.5 µs` | −6.3%
+| `relabel/batch_corpus_mimir` | `314.1 µs` | `294.5 µs` | −6.2%
 | `batch/protobuf_parse_mixed_metrics` | `62.4 µs` | `55.8 µs` | −10.6%
 | `batch/rw2_cilium_encode_only` | `40.3 µs` | `39.3 µs` | −2.5%
 |===
