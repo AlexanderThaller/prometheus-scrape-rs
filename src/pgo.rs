@@ -78,8 +78,13 @@ pub fn run_training_workload(corpus: &[PathBuf]) -> anyhow::Result<()> {
     let mut checksum = FnvHasher::default();
     let mut state = PgoState::new(target_labels.len());
 
+    // `process_pgo_body` has its own merge and sort loop. Live scrapes go
+    // through `finalize_batch`, which LLVM would otherwise treat as cold.
+    let mut finalize = crate::scrape::BenchFinalize::default();
+
     for round in 0..rounds {
         for body in &bodies {
+            checksum.write_usize(finalize.scrape(body, 0));
             let ts = 1_700_000_000_000 + i64::try_from(round).unwrap_or(0);
             process_pgo_body(
                 body,

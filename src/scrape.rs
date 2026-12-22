@@ -3143,21 +3143,15 @@ fn finalize_batch(
                     .to_owned(),
             );
         };
-        scratch
-            .sort
-            .push_sorted(&batch.arena, &scratch.line_labels, &mut batch.labels);
         // Series identity on the final labels, for `scrape_series_added`
         // and staleness tracking (computed for every target, so it must
-        // stay cheap: cached per-symbol hashes, two independent lanes).
-        let identity_hash = {
-            let mut hasher = crate::hash::LabelSetHasher::default();
-            for label in &batch.labels[sorted_start..] {
-                let name = scratch.sym_hashes.sym_hash(&batch.arena, label.name);
-                let value = scratch.sym_hashes.sym_hash(&batch.arena, label.value);
-                hasher.write_label(name, value);
-            }
-            hasher.finish()
-        };
+        // stay cheap: cached per-symbol and per-schema hashes).
+        let identity_hash = scratch.sort.push_sorted_hashed(
+            &batch.arena,
+            &mut scratch.sym_hashes,
+            &scratch.line_labels,
+            &mut batch.labels,
+        );
         batch.series[write_idx] = SeriesEntry {
             label_start,
             label_len,
@@ -3205,15 +3199,20 @@ impl ScrapeScratch {
         // label being absent. Strip empty scraped labels before merging target
         // labels so `foo{job=""}` does not suppress target `job` (honor_labels:
         // true) or clobber `exported_job` with `""` (honor_labels: false).
-        self.line_labels
-            .extend(raw.iter().copied().filter(|label| label.value != 0));
+        self.line_labels.extend_from_slice(raw);
+        if raw.iter().any(|label| label.value == 0) {
+            self.line_labels.retain(|label| label.value != 0);
+        }
         if flags.target_conflict_free {
             self.line_labels.extend_from_slice(&self.target_refs);
         } else {
             self.merge_target_labels(target, arena);
         }
         if target.metric_relabel_configs.is_empty() {
-            self.line_labels.retain(|label| label.value != 0);
+            // Scraped labels are non-empty by now; target labels may not be.
+            if self.target_refs.iter().any(|label| label.value == 0) {
+                self.line_labels.retain(|label| label.value != 0);
+            }
         } else if !self.relabel.process(
             &mut self.line_labels,
             arena,

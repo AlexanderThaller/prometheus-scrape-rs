@@ -31,6 +31,7 @@ use crate::{
         SeriesBatch,
         StringInterner,
     },
+    hash::bytes_eq,
     model::{
         Label,
         METRIC_NAME_LABEL,
@@ -336,6 +337,44 @@ fn check_prometheus_metadata(line: &[u8], line_no: usize) -> Result<(), ParseErr
     Ok(())
 }
 
+/// [`check_prometheus_metadata`] (for the Prometheus text format) and
+/// [`FloatLabel::from_comment`] for one comment line.
+///
+/// Canonically spelled `# HELP name ...` and `# TYPE name type` lines, which
+/// is nearly all of them, are classified in one pass; every other line goes
+/// through the two strict functions.
+#[inline]
+fn comment_float_label(
+    line: &[u8],
+    line_no: usize,
+    format: TextFormat,
+) -> Result<Option<FloatLabel>, ParseError> {
+    if format == TextFormat::Prometheus {
+        if let Some((prefix, rest)) = line.split_first_chunk::<7>()
+            && (prefix == b"# HELP " || prefix == b"# TYPE ")
+            && rest.first().is_some_and(|&b| is_name_start(b, true))
+        {
+            let text = &rest[scan_name_continue(rest, 1, rest.len(), true)..];
+            if prefix == b"# HELP " {
+                if text.first().is_none_or(|&b| is_space(b)) {
+                    return Ok(None);
+                }
+            } else if let Some((&separator, kind)) = text.split_first()
+                && is_space(separator)
+            {
+                match kind {
+                    b"counter" | b"gauge" | b"untyped" => return Ok(Some(FloatLabel::None)),
+                    b"histogram" => return Ok(Some(FloatLabel::Le)),
+                    b"summary" => return Ok(Some(FloatLabel::Quantile)),
+                    _ => {}
+                }
+            }
+        }
+        check_prometheus_metadata(line, line_no)?;
+    }
+    Ok(FloatLabel::from_comment(line))
+}
+
 /// `bytes` past the metric name of a `# HELP` / `# TYPE` line as upstream's
 /// lexer reads it: a quoted string, or `[a-zA-Z_:][a-zA-Z0-9_:]*`.
 fn skip_metadata_name(bytes: &[u8]) -> Option<&[u8]> {
@@ -383,7 +422,9 @@ fn skip_type_name(bytes: &[u8]) -> Option<&[u8]> {
 struct FloatLabelNormalizer {
     kind: FloatLabel,
     name_sym: u32,
-    cache: [(u32, u32); 64],
+    /// [`Self::CACHE_SLOTS`] entries once a histogram or summary was seen,
+    /// empty before.
+    cache: Vec<(u32, u32)>,
 }
 
 impl Default for FloatLabelNormalizer {
@@ -391,12 +432,16 @@ impl Default for FloatLabelNormalizer {
         Self {
             kind: FloatLabel::None,
             name_sym: u32::MAX,
-            cache: [(u32::MAX, 0); 64],
+            cache: Vec::new(),
         }
     }
 }
 
 impl FloatLabelNormalizer {
+    /// Large bodies have 150+ distinct bounds spread over 1000+ symbols; with
+    /// 64 slots, collisions re-formatted the float on a third of the lookups.
+    const CACHE_SLOTS: usize = 512;
+
     /// Switch to `kind`; `true` if that changed it.
     fn set(
         &mut self,
@@ -408,6 +453,9 @@ impl FloatLabelNormalizer {
             return false;
         }
         self.kind = kind;
+        if kind != FloatLabel::None && self.cache.is_empty() {
+            self.cache = vec![(u32::MAX, 0); Self::CACHE_SLOTS];
+        }
         self.name_sym = kind
             .name()
             .map_or(u32::MAX, |name| interner.intern(&mut batch.arena, name));
@@ -434,7 +482,7 @@ impl FloatLabelNormalizer {
             return;
         };
         let sym = batch.labels[start + i].value;
-        let entry = self.cache[sym as usize % 64];
+        let entry = self.cache[sym as usize % Self::CACHE_SLOTS];
         batch.labels[start + i].value = if entry.0 == sym {
             entry.1
         } else {
@@ -452,7 +500,7 @@ impl FloatLabelNormalizer {
     ) -> u32 {
         let canonical = openmetrics_float::normalize(batch.arena.get(sym))
             .map_or(sym, |text| interner.intern(&mut batch.arena, &text));
-        self.cache[sym as usize % 64] = (sym, canonical);
+        self.cache[sym as usize % Self::CACHE_SLOTS] = (sym, canonical);
         canonical
     }
 }
@@ -558,33 +606,48 @@ pub fn parse_batch_with_labels(
     let mut float_label = FloatLabelNormalizer::default();
 
     let mut unescape_buf = String::new();
-    let mut prev_label_start: usize = 0;
-    let mut prev_label_len: usize = 0;
-    let mut prev_metric: &[u8] = &[];
-    let mut prev_metric_sym: u32 = 0;
-    let mut prev_unescaped: u64 = 0;
-    // Raw byte prefix from `name_start` through the opening `"` of the last
-    // label on the previous line (`metric{l1="v1",...,last_k="`). Matching
-    // this in one SIMD `memcmp` lets consecutive histogram buckets and
-    // metric-family series skip re-verifying every unchanged leading label.
-    let mut prev_prefix: &[u8] = &[];
-    // Raw `{...}` brace slice of the previous line (including braces). Lets
-    // `_sum{...}` -> `_count{...}` and sibling metrics with identical label
-    // sets copy all labels with one `memcmp` + `extend_from_within`.
-    let mut prev_brace: &[u8] = &[];
-    // Whether the previous line spelled a name as a quoted string. Its
-    // decoded names then differ from their raw bytes, so the next line must
-    // not match them against raw input by name.
-    let mut prev_quoted = false;
+    let mut predictor = ValuePredictor::default();
+    let mut ctx = BatchLineCtx {
+        body,
+        line_no: 0,
+        default_timestamp_ms,
+        timestamps,
+        compute_identity_hash,
+        metric_name_sym,
+        batch: &mut batch,
+        interner,
+        unescape_buf: &mut unescape_buf,
+        predictor: &mut predictor,
+        label_start: 0,
+        prev_label_start: 0,
+        prev_label_len: 0,
+        prev_metric: &[],
+        prev_metric_sym: 0,
+        prev_unescaped: 0,
+        prev_prefix: &[],
+        prefix_matches: false,
+        prev_brace: &[],
+        quoted: QuotedNames::default(),
+    };
 
-    let mut line_no: usize = 0;
     let mut pos: usize = 0;
     let len = bytes.len();
 
     while pos < len {
-        line_no += 1;
+        ctx.line_no += 1;
+        let line_no = ctx.line_no;
         let line_start = pos;
-        let line_end = memchr::memchr(b'\n', &bytes[pos..]).map_or(len, |offset| pos + offset);
+        // The prefix holds no newline, so a line starting with it need not be
+        // searched for one there.
+        let prefix = ctx.prev_prefix;
+        ctx.prefix_matches = !prefix.is_empty() && bytes[pos..].starts_with(prefix);
+        let search_start = if ctx.prefix_matches {
+            pos + prefix.len()
+        } else {
+            pos
+        };
+        let line_end = memchr::memchr(b'\n', &bytes[search_start..])
+            .map_or(len, |offset| search_start + offset);
         pos = if line_end < len {
             line_end + 1
         } else {
@@ -598,62 +661,44 @@ pub fn parse_batch_with_labels(
         // line still goes to the line parser.
         if line_start >= end || bytes[line_start] == b'#' || is_space(bytes[line_start]) {
             let line = &bytes[line_start..end];
-            if format == TextFormat::Prometheus {
-                check_prometheus_metadata(line, line_no)?;
-            }
             if format == TextFormat::OpenMetrics && is_openmetrics_eof(line, pos, len, line_no)? {
                 seen_eof = true;
-            } else if let Some(kind) = FloatLabel::from_comment(line)
-                && float_label.set(kind, &mut batch, interner)
+            } else if let Some(kind) = comment_float_label(line, line_no, format)?
+                && float_label.set(kind, ctx.batch, ctx.interner)
             {
                 // The previous line's labels were normalized for the old
                 // kind, so they must not be copied by raw-byte match.
-                prev_label_len = 0;
-                prev_metric = &[];
-                prev_prefix = &[];
-                prev_brace = &[];
+                ctx.prev_label_len = 0;
+                ctx.prev_metric = &[];
+                ctx.prev_prefix = &[];
+                ctx.prefix_matches = false;
+                ctx.prev_brace = &[];
             }
             if line_start >= end || bytes[line_start] == b'#' {
                 continue;
             }
         }
 
-        let mut ctx = BatchLineCtx {
-            body,
-            line_no,
-            default_timestamp_ms,
-            timestamps,
-            compute_identity_hash,
-            metric_name_sym,
-            batch: &mut batch,
-            interner,
-            unescape_buf: &mut unescape_buf,
-            label_start: 0,
-            prev_label_start,
-            prev_label_len,
-            prev_metric,
-            prev_metric_sym,
-            prev_unescaped,
-            prev_prefix,
-            prev_brace,
-            quoted: QuotedNames {
-                prev: prev_quoted,
-                line: false,
-            },
-        };
+        ctx.quoted.line = false;
         if let Some(parsed) = parse_line_into_batch(&mut ctx, line_start, end)? {
-            float_label.apply(&mut batch, interner, parsed.label_start, parsed.label_len);
-            prev_label_start = parsed.label_start;
-            prev_label_len = parsed.label_len;
-            prev_metric = parsed.metric_bytes;
-            prev_metric_sym = parsed.metric_sym;
-            prev_unescaped = parsed.unescaped_mask;
-            prev_prefix = parsed.prefix_bytes;
-            prev_brace = parsed.brace_bytes;
-            prev_quoted = parsed.quoted;
-            batch.may_have_non_legacy_names |= parsed.quoted;
+            float_label.apply(
+                ctx.batch,
+                ctx.interner,
+                parsed.label_start,
+                parsed.label_len,
+            );
+            ctx.prev_label_start = parsed.label_start;
+            ctx.prev_label_len = parsed.label_len;
+            ctx.prev_metric = parsed.metric_bytes;
+            ctx.prev_metric_sym = parsed.metric_sym;
+            ctx.prev_unescaped = parsed.unescaped_mask;
+            ctx.prev_prefix = parsed.prefix_bytes;
+            ctx.prev_brace = parsed.brace_bytes;
+            ctx.quoted.prev = parsed.quoted;
+            ctx.batch.may_have_non_legacy_names |= parsed.quoted;
         }
     }
+    let line_no = ctx.line_no;
     check_openmetrics_end(format, seen_eof, len, line_no)?;
 
     Ok(batch)
@@ -670,6 +715,64 @@ struct ParsedBatchLine<'a> {
     quoted: bool,
 }
 
+/// Guesses the next label value from the last one parsed.
+///
+/// Exporters write a family's label values in the same order for every label
+/// set (`le` bounds, `mode`, `quantile`), so what followed a value last time
+/// usually follows it again. A right guess costs one comparison in place of
+/// the search for the closing quote and the interner's hash and probe.
+struct ValuePredictor {
+    /// Symbol of the last value as written, before [`FloatLabelNormalizer`].
+    last: u32,
+    /// Direct-mapped `(value, following value)` pairs. Only values written
+    /// without escapes are stored, so equal raw bytes mean an equal value.
+    next: [(u32, u32); Self::SLOTS],
+}
+
+impl Default for ValuePredictor {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            next: [(u32::MAX, 0); Self::SLOTS],
+        }
+    }
+}
+
+impl ValuePredictor {
+    const SLOTS: usize = 256;
+
+    /// The guessed value's symbol and the index past its closing quote, if
+    /// the value starting at `bytes[content_start]` is the guessed one.
+    #[inline]
+    fn predict(
+        &mut self,
+        bytes: &[u8],
+        content_start: usize,
+        end: usize,
+        arena: &crate::batch::StringArena,
+    ) -> Option<(u32, usize)> {
+        let (key, sym) = self.next[self.last as usize % Self::SLOTS];
+        if key != self.last {
+            return None;
+        }
+        let value = arena.get_bytes(sym);
+        let close = content_start + value.len();
+        if close < end && bytes[close] == b'"' && bytes_eq(&bytes[content_start..close], value) {
+            self.last = sym;
+            return Some((sym, close + 1));
+        }
+        None
+    }
+
+    #[inline]
+    fn learn(&mut self, sym: u32, unescaped: bool) {
+        if unescaped {
+            self.next[self.last as usize % Self::SLOTS] = (self.last, sym);
+        }
+        self.last = sym;
+    }
+}
+
 struct BatchLineCtx<'a, 'b> {
     body: &'a str,
     line_no: usize,
@@ -680,13 +783,23 @@ struct BatchLineCtx<'a, 'b> {
     batch: &'b mut SeriesBatch,
     interner: &'b mut StringInterner,
     unescape_buf: &'b mut String,
+    predictor: &'b mut ValuePredictor,
     label_start: usize,
     prev_label_start: usize,
     prev_label_len: usize,
     prev_metric: &'a [u8],
     prev_metric_sym: u32,
     prev_unescaped: u64,
+    /// Raw byte prefix from `name_start` through the opening `"` of the last
+    /// label on the previous line (`metric{l1="v1",...,last_k="`). Matching
+    /// this in one SIMD `memcmp` lets consecutive histogram buckets and
+    /// metric-family series skip re-verifying every unchanged leading label.
     prev_prefix: &'a [u8],
+    /// Whether the line starts with `prev_prefix`, indentation included.
+    prefix_matches: bool,
+    /// Raw `{...}` brace slice of the previous line (including braces). Lets
+    /// `_sum{...}` -> `_count{...}` and sibling metrics with identical label
+    /// sets copy all labels with one `memcmp` + `extend_from_within`.
     prev_brace: &'a [u8],
     quoted: QuotedNames,
 }
@@ -722,8 +835,11 @@ fn parse_line_into_batch<'a>(
     let prefix_len = ctx.prev_prefix.len();
     let parsed = if prefix_len > 0
         && end - name_start > prefix_len
-        && &bytes[name_start..name_start + prefix_len] == ctx.prev_prefix
-    {
+        && if name_start == start {
+            ctx.prefix_matches
+        } else {
+            &bytes[name_start..name_start + prefix_len] == ctx.prev_prefix
+        } {
         parse_prefixed_labels_into_batch(ctx, name_start, end, prefix_len)?
     } else {
         parse_metric_and_labels_into_batch(ctx, name_start, end)?
@@ -792,15 +908,7 @@ fn parse_prefixed_labels_into_batch<'a>(
         .labels
         .extend_from_within(prev_start..prev_start + last_idx);
     let last_quote_pos = name_start + prefix_len - 1;
-    let (val_sym, next_i, last_unescaped) = parse_label_value_interned(
-        ctx.body,
-        last_quote_pos,
-        end,
-        ctx.line_no,
-        &mut ctx.batch.arena,
-        ctx.interner,
-        ctx.unescape_buf,
-    )?;
+    let (val_sym, next_i, last_unescaped) = parse_batch_label_value(ctx, last_quote_pos, end)?;
     ctx.batch.labels.push(LabelRef {
         name: last_name_sym,
         value: val_sym,
@@ -881,7 +989,7 @@ fn parse_metric_and_labels_into_batch<'a>(
     let prev_len = ctx.prev_metric.len();
     let metric_sym = if prev_len > 0
         && end - i >= prev_len
-        && &bytes[i..i + prev_len] == ctx.prev_metric
+        && bytes_eq(&bytes[i..i + prev_len], ctx.prev_metric)
         && (i + prev_len == end || !is_name_continue(bytes[i + prev_len], true))
     {
         i += prev_len;
@@ -977,7 +1085,7 @@ fn try_parse_prev_batch_label(
     let bytes = ctx.body.as_bytes();
     let pname = ctx.batch.arena.get_bytes(prev_ref.name);
     if end - i <= pname.len() + 1
-        || &bytes[i..i + pname.len()] != pname
+        || !bytes_eq(&bytes[i..i + pname.len()], pname)
         || bytes[i + pname.len()] != b'='
         || bytes[i + pname.len() + 1] != b'"'
     {
@@ -988,22 +1096,14 @@ fn try_parse_prev_batch_label(
     if prev_unescaped {
         let pval = ctx.batch.arena.get_bytes(prev_ref.value);
         if end - content_start > pval.len()
-            && &bytes[content_start..content_start + pval.len()] == pval
+            && bytes_eq(&bytes[content_start..content_start + pval.len()], pval)
             && bytes[content_start + pval.len()] == b'"'
         {
             ctx.batch.labels.push(prev_ref);
             return Ok(Some((content_start + pval.len() + 1, true, quote_pos)));
         }
     }
-    let (val_sym, next, unescaped) = parse_label_value_interned(
-        ctx.body,
-        quote_pos,
-        end,
-        ctx.line_no,
-        &mut ctx.batch.arena,
-        ctx.interner,
-        ctx.unescape_buf,
-    )?;
+    let (val_sym, next, unescaped) = parse_batch_label_value(ctx, quote_pos, end)?;
     ctx.batch.labels.push(LabelRef {
         name: prev_ref.name,
         value: val_sym,
@@ -1204,15 +1304,7 @@ fn parse_new_batch_label(
     }
 
     let quote_pos = i;
-    let (val_sym, next, unescaped) = parse_label_value_interned(
-        ctx.body,
-        quote_pos,
-        end,
-        ctx.line_no,
-        &mut ctx.batch.arena,
-        ctx.interner,
-        ctx.unescape_buf,
-    )?;
+    let (val_sym, next, unescaped) = parse_batch_label_value(ctx, quote_pos, end)?;
     ctx.batch.labels.push(LabelRef {
         name: name_sym,
         value: val_sym,
@@ -1408,6 +1500,33 @@ fn parse_quoted_batch_label_name(
         ctx.batch.labels[slot].value = sym;
     }
     Ok((sym, next, metric_name))
+}
+
+/// [`parse_label_value_interned`] for a label value, trying the predicted one
+/// first.
+#[inline]
+fn parse_batch_label_value(
+    ctx: &mut BatchLineCtx<'_, '_>,
+    open: usize,
+    end: usize,
+) -> Result<(u32, usize, bool), ParseError> {
+    let predicted = ctx
+        .predictor
+        .predict(ctx.body.as_bytes(), open + 1, end, &ctx.batch.arena);
+    if let Some((sym, next)) = predicted {
+        return Ok((sym, next, true));
+    }
+    let (sym, next, unescaped) = parse_label_value_interned(
+        ctx.body,
+        open,
+        end,
+        ctx.line_no,
+        &mut ctx.batch.arena,
+        ctx.interner,
+        ctx.unescape_buf,
+    )?;
+    ctx.predictor.learn(sym, unescaped);
+    Ok((sym, next, unescaped))
 }
 
 #[inline]
@@ -4270,5 +4389,149 @@ m{a=\"1\",b=\"x\\\"y\",le=\"0.05\",extra=\"esc\\nline\"} 5
                 "batch rejected {good:?}"
             );
         }
+    }
+
+    #[test]
+    fn comment_fast_path_matches_the_strict_functions() {
+        let prefixes = [
+            "# HELP ",
+            "# TYPE ",
+            "#HELP ",
+            "# HELP",
+            "# TYPE",
+            " # TYPE ",
+            "#\tTYPE ",
+            "# TYPE\t",
+            "# TYPE  ",
+            "# HELP  ",
+            "# HELPER ",
+            "# ",
+            "#",
+        ];
+        let names = [
+            "m",
+            "a_b:c9",
+            "a_long_metric_name_total",
+            "9m",
+            "\"q m\"",
+            "\"\"",
+            "a-b",
+            "é",
+            "",
+        ];
+        let tails = [
+            "",
+            " ",
+            "\t",
+            " counter",
+            " gauge",
+            " untyped",
+            " histogram",
+            " summary",
+            "\thistogram",
+            "  histogram",
+            " histogram ",
+            " summary\t",
+            " unknown",
+            " info",
+            " Counter",
+            " help text",
+            "\u{a0}x",
+            "{",
+        ];
+        for prefix in prefixes {
+            for name in names {
+                for tail in tails {
+                    let line = format!("{prefix}{name}{tail}");
+                    let bytes = line.as_bytes();
+                    let label = FloatLabel::from_comment(bytes);
+                    let strict = check_prometheus_metadata(bytes, 7).map(|()| label);
+                    let fast = comment_float_label(bytes, 7, TextFormat::Prometheus);
+                    assert_eq!(
+                        fast.map_err(|err| err.to_string()),
+                        strict.map_err(|err| err.to_string()),
+                        "{line:?}"
+                    );
+                    assert_eq!(
+                        comment_float_label(bytes, 7, TextFormat::OpenMetrics)
+                            .expect("OpenMetrics comments are not checked"),
+                        label,
+                        "{line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_label_cache_collisions_keep_every_spelling() {
+        // More distinct bounds than cache slots, twice, against the owned path.
+        let mut body = String::from("# TYPE h histogram\n");
+        for _ in 0..2 {
+            for bound in 0..1500 {
+                body.push_str("h_bucket{le=\"");
+                body.push_str(&bound.to_string());
+                body.push_str("\"} 1\n");
+            }
+        }
+        let batch = parse_batch(&body, 0, true).expect("body parses");
+        for (i, series) in batch.to_timeseries().iter().enumerate() {
+            let le = series.labels.iter().find(|label| label.name == "le");
+            let want =
+                openmetrics_float::format(f64::from(u32::try_from(i % 1500).expect("small")));
+            assert_eq!(le.expect("le label").value, want);
+        }
+    }
+
+    #[test]
+    fn predicted_values_match_the_owned_parser() {
+        // Every ordered pair of values follows every other one, so right and
+        // wrong guesses of all shapes occur, before and after `le` changes
+        // meaning. All are spelled as in the exposition (escapes included).
+        let values = [
+            "",
+            "1",
+            "10",
+            "1.0",
+            "0.5",
+            "a",
+            "ab",
+            "abc",
+            "a\\\"",
+            "a\\\\",
+            "\\n",
+            "é",
+            "sixteen_bytes_ab",
+            "seventeen_bytes_a",
+            "+Inf",
+        ];
+        let mut body = String::new();
+        for kind in ["histogram", "gauge", "summary", "histogram"] {
+            body.push_str("# TYPE h ");
+            body.push_str(kind);
+            body.push('\n');
+            for first in values {
+                for second in values {
+                    for (metric, name, value) in [
+                        ("h", "le", first),
+                        ("h", "le", second),
+                        ("g", "quantile", first),
+                    ] {
+                        body.push_str(metric);
+                        body.push_str("{a=\"x\",");
+                        body.push_str(name);
+                        body.push_str("=\"");
+                        body.push_str(value);
+                        body.push_str("\"} 1\n");
+                    }
+                }
+            }
+        }
+        let batch = parse_batch(&body, 0, true).expect("batch parses");
+        let owned = parse(&body, 0, true).expect("owned parses");
+        for (got, want) in batch.to_timeseries().iter().zip(&owned) {
+            assert_eq!(got.labels, want.labels);
+        }
+        assert_eq!(batch.series.len(), owned.len());
     }
 }

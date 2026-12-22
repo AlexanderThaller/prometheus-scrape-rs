@@ -5,6 +5,10 @@ use super::{
     SeriesBatch,
     StringArena,
 };
+use crate::hash::{
+    LabelSetHasher,
+    SymHashCache,
+};
 
 /// Maximum label count per series handled by the stack-resident 2-slot
 /// schema permutation cache in [`SortScratch`].
@@ -16,6 +20,9 @@ pub(super) struct SortSchema {
     pub(super) is_identity: bool,
     pub(super) names: [u32; SORT_FAST_MAX_LABELS],
     pub(super) perm: [u8; SORT_FAST_MAX_LABELS],
+    /// Identity hasher already fed the schema's sorted names, or `None`
+    /// until [`SortScratch::push_sorted_hashed`] first needs it.
+    names_hasher: Option<LabelSetHasher>,
 }
 
 impl Default for SortSchema {
@@ -25,6 +32,7 @@ impl Default for SortSchema {
             is_identity: true,
             names: [0; SORT_FAST_MAX_LABELS],
             perm: [0; SORT_FAST_MAX_LABELS],
+            names_hasher: None,
         }
     }
 }
@@ -76,6 +84,57 @@ impl SortScratch {
         }
     }
 
+    /// [`Self::push_sorted`], also returning the series identity: the
+    /// [`LabelSetHasher`] hash of the sorted labels. The name half of the
+    /// hash depends only on the schema, so it is cached with the permutation.
+    #[inline]
+    pub(crate) fn push_sorted_hashed(
+        &mut self,
+        arena: &StringArena,
+        sym_cache: &mut SymHashCache,
+        src: &[LabelRef],
+        dst: &mut Vec<LabelRef>,
+    ) -> u64 {
+        let len = src.len();
+        if len <= 1 || len > SORT_FAST_MAX_LABELS {
+            let start = dst.len();
+            self.push_sorted(arena, src, dst);
+            let mut hasher = LabelSetHasher::default();
+            for label in &dst[start..] {
+                hasher.write_label(
+                    sym_cache.sym_hash(arena, label.name),
+                    sym_cache.sym_hash(arena, label.value),
+                );
+            }
+            return hasher.finish();
+        }
+        let slot = self.find_or_compute_schema(arena, src);
+        let schema = &mut self.schemas[slot];
+        let perm = &schema.perm[..len];
+        let mut hasher = *schema.names_hasher.get_or_insert_with(|| {
+            let mut hasher = LabelSetHasher::default();
+            for &idx in perm {
+                hasher.write_name(sym_cache.sym_hash(arena, src[idx as usize].name));
+            }
+            hasher
+        });
+        let start = dst.len();
+        dst.extend_from_slice(src);
+        let sorted = &mut dst[start..];
+        if schema.is_identity {
+            for label in sorted {
+                hasher.write_value(sym_cache.sym_hash(arena, label.value));
+            }
+        } else {
+            for (out, &idx) in sorted.iter_mut().zip(perm) {
+                let label = src[idx as usize];
+                hasher.write_value(sym_cache.sym_hash(arena, label.value));
+                *out = label;
+            }
+        }
+        hasher.finish()
+    }
+
     #[inline]
     pub(super) fn find_or_compute_schema(
         &mut self,
@@ -107,6 +166,7 @@ impl SortScratch {
         self.next_slot ^= 1;
         let schema = &mut self.schemas[slot];
         schema.len = len as u8;
+        schema.names_hasher = None;
         for (i, label) in slice.iter().enumerate() {
             schema.names[i] = label.name;
             schema.perm[i] = i as u8;

@@ -679,6 +679,9 @@ mod tests {
         ];
 
         let mut scratch = SortScratch::default();
+        let mut hashed_scratch = SortScratch::default();
+        let mut sym_cache = crate::hash::SymHashCache::default();
+        let mut hashed_labels = Vec::new();
         let mut pushed_labels = Vec::new();
         let mut batch = SeriesBatch {
             arena: arena.clone(),
@@ -690,10 +693,76 @@ mod tests {
             let mut expected = src.clone();
             SeriesBatch::sort_label_refs(&arena, &mut expected);
             assert_eq!(&pushed_labels[start..], expected.as_slice());
+
+            // The cached name half must not change the identity hash.
+            let hash =
+                hashed_scratch.push_sorted_hashed(&arena, &mut sym_cache, src, &mut hashed_labels);
+            let mut hasher = crate::hash::LabelSetHasher::default();
+            for label in &expected {
+                hasher.write_label(
+                    crate::hash::hash_bytes(arena.get(label.name).as_bytes()),
+                    crate::hash::hash_bytes(arena.get(label.value).as_bytes()),
+                );
+            }
+            assert_eq!(hash, hasher.finish());
+            assert_eq!(hashed_labels, pushed_labels);
             batch.push_series(src, Sample::default(), 0, None);
         }
         batch.sort_all_labels(&mut scratch);
         assert_eq!(batch.labels, pushed_labels);
+    }
+
+    #[test]
+    fn encode_v2_shared_leading_labels_match_owned_encoder() {
+        // Runs of series sharing none, some or all of their leading labels,
+        // growing and shrinking, across all symbol reference widths. The
+        // batches number different strings alike, so references kept across a
+        // batch boundary would show.
+        let series = |tag: &str, count: usize| -> Vec<TimeSeries> {
+            (0..count)
+                .map(|i| {
+                    let mut labels = vec![
+                        Label::new("__name__", format!("{tag}_{}", i / 7)),
+                        Label::new("a", format!("{tag}{}", i / 3)),
+                    ];
+                    // Every 50th is too long for the framed encoder.
+                    let extra = if i % 50 == 49 { 40 } else { i % 5 };
+                    for k in 0..extra {
+                        labels.push(Label::new(
+                            format!("l{k:02}"),
+                            format!("{tag}{}", i / (k + 1)),
+                        ));
+                    }
+                    TimeSeries {
+                        labels,
+                        sample: Sample {
+                            value: 1.5,
+                            timestamp: 1_700_000_000_000,
+                        },
+                        identity_hash: 0,
+                        histogram: None,
+                    }
+                })
+                .collect()
+        };
+        for counts in [[3, 4], [90, 80], [12_000, 9_000]] {
+            let owned = [series("x", counts[0]), series("y", counts[1])];
+            let batches = owned
+                .each_ref()
+                .map(|series| SeriesBatch::from_timeseries(series));
+            let mut v2_scratch = BatchV2Scratch::default();
+            for (series, batch) in owned.iter().zip(&batches) {
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                batch.encode_v2_into(0..batch.len(), &mut got, &mut v2_scratch);
+                encode_v2_into(series, &mut want, &mut V2Scratch::default());
+                assert!(got == want, "single batch of {}", series.len());
+            }
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            let segments = batches.each_ref().map(|batch| (batch, 0..batch.len()));
+            SeriesBatch::encode_v2_segments(&segments, &mut got, &mut v2_scratch);
+            encode_v2_into(&owned.concat(), &mut want, &mut V2Scratch::default());
+            assert!(got == want, "segments of {counts:?}");
+        }
     }
 
     #[test]
