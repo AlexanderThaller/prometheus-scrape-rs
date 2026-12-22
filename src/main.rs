@@ -39,8 +39,7 @@ use prometheus_scrape_rs::{
 };
 
 /// mimalloc outperforms the system allocator for this allocation pattern
-/// (many short-lived label/sample strings) and, unlike musl's malloc, stays
-/// fast in fully static musl builds.
+/// (many short-lived label/sample strings).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -100,9 +99,9 @@ struct Args {
     #[arg(long = "pgo-training", hide = true)]
     pgo_training: bool,
 
-    /// Directory of *.prom exposition bodies for PGO training.
-    #[arg(long = "pgo-corpus", hide = true)]
-    pgo_corpus: Option<PathBuf>,
+    /// Exposition bodies (*.prom files) for PGO training.
+    #[arg(long = "pgo-corpus", hide = true, num_args = 1..)]
+    pgo_corpus: Vec<PathBuf>,
 }
 
 impl Args {
@@ -135,7 +134,7 @@ fn main() -> anyhow::Result<()> {
     prometheus_scrape_rs::auth::ensure_crypto_provider();
     let args = Args::parse();
     if args.pgo_training {
-        return prometheus_scrape_rs::pgo::run_training_workload(args.pgo_corpus.as_deref());
+        return prometheus_scrape_rs::pgo::run_training_workload(&args.pgo_corpus);
     }
     METRICS.mark_started();
     tracing_subscriber::fmt()

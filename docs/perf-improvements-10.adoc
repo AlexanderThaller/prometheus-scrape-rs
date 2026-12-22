@@ -243,7 +243,7 @@ builds with the container's settings (`--config=image`: static musl, fat LTO,
 Both image binaries print the same checksum over the compressed output of the
 whole workload. Change 8 gains far less here than in an ordinary build.
 
-=== musl's `memcpy` and `memcmp` — *open, planned for a separate PR*
+=== musl's `memcpy` and `memcmp` — *done in PR #47, −34% CPU time*
 
 The container build is much slower than an ordinary build of the same code.
 Building `819d5fe` with the same compiler, flags and profile, but for
@@ -282,11 +282,12 @@ glibc), gives:
 
 In the musl build `memcpy` is 51% of the remote-write 1.0 encoding benchmark,
 and `memcmp` and `memcpy` together are 32% of parsing and finalizing the mimir
-body. This contradicts the README, which says that no musl penalty remains for
-this workload.
+body. The README used to say that no musl penalty remained for this workload.
 
-The image will switch to glibc in a separate PR. These are CPU benchmarks: how
-much total CPU a running agent saves has not been measured.
+The image now links glibc statically, so it still needs no base image. With all
+changes of this round, its training workload takes `2.66 s` of CPU time instead
+of `4.05 s` with musl (−34.2%). These are CPU benchmarks: how much total CPU a
+running agent saves has not been measured.
 
 === PGO training now covers `finalize_batch` — *done, −3% to −8% parse and finalize*
 
@@ -307,6 +308,8 @@ within 1% on the encoding and pipeline benchmarks (+2.3% on protobuf parsing).
   of names:* −4% to −7% on the new `relabel/batch_corpus_*` benchmarks and −1% on
   the cilium pipeline, for about 70 lines. `relabel/batch_corpus_mimir` later
   moved by as much with `relabel.rs` unchanged, so the gain may not be real.
+  These benchmarks also still reused one batch for every iteration, which a
+  scrape does not; that is fixed, but the experiment was not repeated.
 
 == Verification
 
@@ -325,8 +328,6 @@ within 1% on the encoding and pipeline benchmarks (+2.3% on protobuf parsing).
   not.
 
 == What is left
-
-The switch from musl to glibc (see <<_container_build>>) comes first.
 
 In the cilium pipeline profile taken before change 8, the largest single costs
 outside the parser were snappy compression (17%) and relabeling (12%). The time

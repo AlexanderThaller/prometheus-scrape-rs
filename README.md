@@ -272,14 +272,15 @@ ships for Prometheus itself.
   fills, new samples for it are dropped and counted.
 - **YAML** via [`serde_saphyr`](https://docs.rs/serde_saphyr) (`serde_yaml`
   is unmaintained).
-- **musl + mimalloc, deliberately**: musl's two real performance penalties
-  are its allocator under multithreaded load (solved by mimalloc; measured
-  within ~2% of glibc) and the static-build default of 2003-era x86-64
-  codegen without runtime SIMD dispatch (solved by pinning
-  `-C target-cpu=x86-64-v3` in the image build). ring's crypto is
-  libc-independent assembly and tokio threads use Rust-managed stacks, so
-  no residual musl penalty applies to this workload — a glibc base image
-  would buy nothing measurable and cost the scratch image.
+- **Static glibc, not musl**: musl's `memcpy` and `memcmp` are plain scalar
+  code, and parsing and encoding call them constantly. Linking glibc instead,
+  which picks vectorized versions for the CPU at startup, cut the CPU time of
+  the image's training workload by 34%. Linked statically it needs no base
+  image either. Static glibc's usual catch is DNS, but scraping and
+  remote-write resolve names with hickory, and the Kubernetes client's lookups
+  need only the DNS and hosts-file support that is built into glibc.
+- **mimalloc** as the allocator, for many short-lived strings on several
+  threads.
 
 ## Resource usage
 
@@ -324,10 +325,11 @@ image/bazel.sh run //image:load        # build and load into docker/podman
 image/bazel.sh build //image:image     # just build the OCI layout
 ```
 
-The binary is a fully static `x86_64-unknown-linux-musl` build (mimalloc
-allocator, ring-only TLS) compiled with the hermetic `@llvm` clang, the LTO
+The binary is a fully static `x86_64-unknown-linux-gnu` build (mimalloc
+allocator, ring-only TLS, glibc from a pinned Debian package) compiled with the hermetic `@llvm` clang, the LTO
 `deploy` profile and `-C target-cpu=x86-64-v3`. The image contains only that
-binary and Mozilla's CA bundle, runs as UID 65534 and is ~6 MB compressed.
+binary and Mozilla's CA bundle, runs as UID 65534 and is 4.4 MB compressed. The
+layer is zstd-compressed, which needs containerd 1.5, Docker 23 or newer.
 Kubernetes probes are served on `:9090` (see the web endpoint section); no
 shell, no UI, no writable filesystem needed.
 
@@ -338,6 +340,11 @@ final binary is rebuilt with the collected profile — measured 1.08x faster on
 the hot path. rules_rust cannot feed a generated profile to every crate, so
 `image/bazel.sh` runs that as two Bazel invocations; `image/pgo.bzl` explains
 why. `bazel run --config=image //image:load` builds the same image without PGO.
+
+Bazel caches the profile and trains again only if the instrumented binary (code,
+dependencies, toolchain, flags) or the corpus changes. Training is
+deterministic, so building the same commit again gives the same image digest,
+even from another directory.
 
 CI builds the image on every pull request and pushes and cosign-signs it to
 `ghcr.io` on pushes to `main`, tags, releases and nightly.
@@ -376,8 +383,8 @@ bazel build --config=profiling //:prometheus-scrape-rs  # deploy + debug symbols
 `--config=deploy` has to name the binary rather than `//...`: rustc requires a
 single panic strategy across the whole crate graph and libtest needs unwinding,
 so the test target cannot build under `panic=abort`. `cargo test --profile
-deploy` fails the same way. The container image adds musl, x86-64-v3 and PGO on
-top of the profile; see above.
+deploy` fails the same way. The container image adds static glibc, x86-64-v3 and
+PGO on top of the profile; see above.
 
 ## License
 

@@ -9,7 +9,7 @@ use std::{
     fmt::Write as _,
     hash::Hasher as _,
     io::Write as _,
-    path::Path,
+    path::PathBuf,
 };
 
 use prost::Message as _;
@@ -38,7 +38,7 @@ fn note(message: &str) {
     let _ = writeln!(std::io::stdout(), "{message}");
 }
 
-pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
+pub fn run_training_workload(corpus: &[PathBuf]) -> anyhow::Result<()> {
     // Production-shaped relabel chain: a rarely-matching drop, capture-group
     // replaces, and a labeldrop — without discarding the bulk of the series,
     // so the encode path trains on realistic batch sizes.
@@ -64,7 +64,7 @@ pub fn run_training_workload(corpus_dir: Option<&Path>) -> anyhow::Result<()> {
         Label::new("cluster", "pgo"),
     ];
 
-    let bodies = corpus_dir.map_or_else(Vec::new, load_corpus);
+    let bodies = load_corpus(corpus);
     let bodies = if bodies.is_empty() {
         note("pgo training on synthetic data (no corpus)");
         vec![training_scrape_body(10_000)]
@@ -273,26 +273,17 @@ fn process_pgo_body(
     Ok(())
 }
 
-/// Load `*.prom` exposition bodies from the corpus directory. Unreadable
-/// files and parse failures are skipped with a note — training must not
-/// fail because one collected sample is stale or malformed.
-fn load_corpus(dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        note(&format!(
-            "pgo corpus directory {} not readable",
-            dir.display()
-        ));
-        return Vec::new();
-    };
+/// Load the corpus exposition bodies. Unreadable files and parse failures are
+/// skipped with a note — training must not fail because one collected sample
+/// is stale or malformed.
+///
+/// Takes files rather than a directory: listing one returns them in an order
+/// that depends on the filesystem, and sorting them would leave a trace of
+/// that order in the profile, which has to be reproducible.
+fn load_corpus(paths: &[PathBuf]) -> Vec<String> {
     let mut bodies = Vec::new();
-    let mut paths: Vec<_> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "prom"))
-        .collect();
-    paths.sort();
     for path in paths {
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Ok(body) if !body.trim().is_empty() => {
                 if crate::parser::parse(&body, 0, true).is_ok() {
                     bodies.push(body);
