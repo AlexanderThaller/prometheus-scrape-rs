@@ -2,9 +2,10 @@
 
 ## Rust
 
-Run all three of these before committing, and fix anything they report. They are
-the exact commands CI runs, so a green local run is the only way to know the
-push will pass:
+Run all three of these before committing, and fix anything they report. CI runs
+the equivalent checks through Bazel (`bazel test --lockfile_mode=error //...`)
+with the toolchain pinned in `MODULE.bazel`, so a green local run can still fail
+there if your toolchain differs or `MODULE.bazel.lock` is stale:
 
 ```sh
 cargo clippy --all-targets --all-features -- -D warnings
@@ -18,8 +19,9 @@ Notes:
   no such thing as an acceptable leftover warning. Fix the cause; reach for
   `#[expect(..., reason = "...")]` only when the lint is genuinely wrong, never
   `#[allow]`.
-* Formatting is checked with the **nightly** toolchain (`cargo fmt --all --
-  --check`). Stable `cargo fmt` can format differently, so use `+nightly`.
+* CI checks formatting with the **nightly** rustfmt pinned as `rustfmt_version`
+  in `MODULE.bazel`. Stable `cargo fmt` can format differently, so use
+  `+nightly`; a nightly other than the pinned one can differ too.
 * Use `--all-targets --all-features`, not `--all`. `--all` means all *packages*
   and misses benches, examples and integration tests — which is where several
   real failures have hidden.
