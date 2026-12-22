@@ -72,7 +72,7 @@ jobs:
 
   # The container image, built by the same Bazel setup as the job above (see
   # image/BUILD.bazel and image/bazel.sh). It runs in parallel rather than as a
-  # step of that job: the image is a different configuration (musl, deploy
+  # step of that job: the image is a different configuration (static glibc, deploy
   # profile, PGO), so the two share no action outputs and would only queue
   # behind each other. Its own disk-cache key keeps the two caches from
   # evicting each other's entries.

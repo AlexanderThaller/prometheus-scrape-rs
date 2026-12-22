@@ -13,9 +13,6 @@ image/bazel.sh.
 
 def _pgo_profile_impl(ctx):
     binary = ctx.executable.binary
-    corpus_dirs = {f.dirname: None for f in ctx.files.corpus}
-    if len(corpus_dirs) > 1:
-        fail("corpus files must share one directory, got: %s" % corpus_dirs.keys())
 
     # The instrumented binary was built with a bare -Cprofile-generate, so it
     # writes wherever LLVM_PROFILE_FILE says. %m keeps one file per binary
@@ -23,8 +20,7 @@ def _pgo_profile_impl(ctx):
     raw = ctx.actions.declare_directory(ctx.label.name + ".profraw")
     args = ctx.actions.args()
     args.add("--pgo-training")
-    if corpus_dirs:
-        args.add("--pgo-corpus", corpus_dirs.keys()[0])
+    args.add_all("--pgo-corpus", ctx.files.corpus)
     ctx.actions.run(
         executable = binary,
         arguments = [args],
@@ -66,7 +62,7 @@ pgo_profile = rule(
         "binary": attr.label(
             doc = "Binary built with -Cprofile-generate (--config=pgo-generate). " +
                   "Target configuration on purpose: it is the image binary, " +
-                  "and a static musl x86-64 executable runs on the exec host.",
+                  "and a static x86-64 executable runs on the exec host.",
             executable = True,
             cfg = "target",
             mandatory = True,

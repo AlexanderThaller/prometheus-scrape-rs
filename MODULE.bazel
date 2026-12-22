@@ -2,7 +2,7 @@ bazel_dep(name = "rules_rs", version = "0.0.112")
 
 # Hermetic clang + sysroots. rules_rs already depends on it; naming it here lets
 # the root module register its C/C++ toolchains, which is what makes the static
-# x86_64-unknown-linux-musl build for the container image possible (ring and
+# static glibc build for the container image possible (ring and
 # libmimalloc-sys compile C). It also replaces whatever cc the host happens to
 # have for the ordinary gnu build.
 bazel_dep(name = "llvm", version = "0.8.18")
@@ -10,6 +10,8 @@ bazel_dep(name = "platforms", version = "1.1.0")
 
 # Container image: oci_image/oci_push plus a tar rule for the layers.
 bazel_dep(name = "bazel_lib", version = "3.2.2")
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "rules_cc", version = "0.2.22")
 bazel_dep(name = "rules_oci", version = "2.3.5")
 bazel_dep(name = "tar.bzl", version = "0.10.9")
 
@@ -43,8 +45,6 @@ crate.from_cargo(
     generate_lint_config = True,
     platform_triples = [
         "x86_64-unknown-linux-gnu",
-        # The container image target, see image/BUILD.bazel.
-        "x86_64-unknown-linux-musl",
     ],
 )
 use_repo(crate, "crates")
@@ -74,4 +74,39 @@ http_archive(
     sha256 = "0b5daa0ac9606041741552495a5bd8824623afe723a05d7f5deb657264c696bd",
     strip_prefix = "llvm-tools-1.100.1-x86_64-unknown-linux-gnu/llvm-tools-preview/lib/rustlib/x86_64-unknown-linux-gnu/bin",
     url = "https://static.rust-lang.org/dist/llvm-tools-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+)
+
+# glibc's static libraries and startup objects for the container image, see
+# //image:static_glibc. The @llvm toolchain only has stubs for linking glibc
+# dynamically. From Debian stable, which patches its glibc for security: to
+# update, take the version, path and SHA256 of libc6-dev from
+# https://packages.debian.org/stable/libc6-dev and the snapshot timestamp from
+# https://snapshot.debian.org/package/glibc/. The snapshot URL is permanent; the
+# mirror drops a version once it is superseded.
+deb_archive = use_repo_rule("//image:deb.bzl", "deb_archive")
+
+deb_archive(
+    name = "debian_libc6_dev",
+    build_file_content = """
+package(default_visibility = ["//visibility:public"])
+
+exports_files(glob(["usr/lib/x86_64-linux-gnu/*"]))
+""",
+    sha256 = "858f4d477cc39324f3c6582cdebcf38928fb385bb17b40518c77a7dccd296428",
+    urls = [
+        "https://snapshot.debian.org/archive/debian/20261114T144101Z/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_amd64.deb",
+        "https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_amd64.deb",
+    ],
+)
+
+# libgcc_eh.a, which that glibc needs for __gcc_personality_v0. Same release,
+# updated the same way.
+deb_archive(
+    name = "debian_libgcc_dev",
+    build_file_content = """exports_files(["usr/lib/gcc/x86_64-linux-gnu/14/libgcc_eh.a"], visibility = ["//visibility:public"])""",
+    sha256 = "ca6f2d36d96b19b3eb71405b0b80134d8c89380b02204a2512e5c58ceb090628",
+    urls = [
+        "https://snapshot.debian.org/archive/debian/20261114T144101Z/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_amd64.deb",
+        "https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_amd64.deb",
+    ],
 )

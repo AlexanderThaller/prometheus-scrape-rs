@@ -1,4 +1,4 @@
-# The container image: a static x86_64-unknown-linux-musl binary, trained with
+# The container image: a binary with glibc linked statically, trained with
 # PGO, in an otherwise empty image next to a CA bundle. This replaces the
 # Containerfile; image/bazel.sh drives the two Bazel invocations PGO needs.
 #
@@ -6,10 +6,94 @@
 # --config=pgo-generate for :pgo_profile), so `bazel test //...` leaves them
 # alone instead of building a second, host-platform copy of the binary.
 
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@tar.bzl", "tar")
 load(":pgo.bzl", "pgo_profile")
+
+# x86_64 Linux with glibc linked statically. .bazelrc builds the image for it,
+# and //:prometheus-scrape-rs links against :glibc_static on it.
+constraint_setting(name = "glibc_linkage")
+
+constraint_value(
+    name = "glibc_linkage_static",
+    constraint_setting = ":glibc_linkage",
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "static_glibc",
+    constraint_values = [":glibc_linkage_static"],
+    parents = ["@rules_rs//rs/platforms:x86_64-unknown-linux-gnu"],
+)
+
+# The same for the PGO training binary, which must never be shipped: on this
+# platform its random numbers are constant, see fixed_random.c.
+constraint_setting(name = "randomness")
+
+constraint_value(
+    name = "randomness_fixed",
+    constraint_setting = ":randomness",
+    visibility = ["//visibility:public"],
+)
+
+platform(
+    name = "static_glibc_training",
+    constraint_values = [":randomness_fixed"],
+    parents = [":static_glibc"],
+)
+
+cc_library(
+    name = "fixed_random",
+    srcs = ["fixed_random.c"],
+    alwayslink = True,
+    tags = ["manual"],
+    visibility = ["//:__pkg__"],
+)
+
+GLIBC = "@debian_libc6_dev//:usr/lib/x86_64-linux-gnu/"
+
+# rustc links a static glibc against libgcc too. Empty, because its functions
+# come from the @llvm toolchain's compiler-rt.
+write_file(
+    name = "libgcc",
+    out = "libgcc.a",
+    content = [
+        "!<arch>",
+        "",
+    ],
+    tags = ["manual"],
+)
+
+# Only static libraries, so that no -l flag can find a shared one here.
+copy_to_directory(
+    name = "glibc_static",
+    srcs = [
+        GLIBC + "crti.o",
+        GLIBC + "crtn.o",
+        GLIBC + "libc.a",
+        GLIBC + "libdl.a",
+        GLIBC + "libm-2.41.a",
+        GLIBC + "libpthread.a",
+        GLIBC + "librt.a",
+        GLIBC + "libutil.a",
+        GLIBC + "rcrt1.o",
+        ":libgcc.a",
+        "@debian_libgcc_dev//:usr/lib/gcc/x86_64-linux-gnu/14/libgcc_eh.a",
+    ],
+    include_external_repositories = ["*debian_*"],
+    # libm.a is a linker script with absolute paths; use what it points to.
+    replace_prefixes = {
+        "usr/lib/x86_64-linux-gnu/libm-2.41.a": "libm.a",
+        "usr/lib/gcc/x86_64-linux-gnu/14": "",
+        "usr/lib/x86_64-linux-gnu": "",
+    },
+    tags = ["manual"],
+    visibility = ["//:__pkg__"],
+)
 
 # PGO step 1. Under --config=pgo-generate //:prometheus-scrape-rs is the
 # instrumented build; this runs its training workload over the committed corpus
@@ -31,7 +115,9 @@ tar(
         "//:prometheus-scrape-rs",
         "@ca_certificates//file",
     ],
-    compress = "gzip",
+    # Level 19 instead of the default 3: 1.1 MB less to pull, no slower to unpack.
+    args = ["--options", "zstd:compression-level=19"],
+    compress = "zstd",
     mtree = [
         "./etc uid=0 gid=0 mode=0755 time=0 type=dir",
         "./etc/ssl uid=0 gid=0 mode=0755 time=0 type=dir",

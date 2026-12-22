@@ -17,8 +17,9 @@
 # The profile is copied to a path named after its own sha256, so the flag
 # string, and with it every action key, changes exactly when the profile does:
 # the disk cache stays correct without Bazel tracking the file as an input.
-# It lives under the output base rather than /tmp because Bazel's sandbox
-# gives every action a private /tmp.
+# rustc hashes the path into every symbol name, so it has to be the same on
+# every machine for the image to be reproducible. It is under /var/tmp rather
+# than /tmp because Bazel's sandbox gives every action a private /tmp.
 #
 # Step 1 is cached after the first call, so running several commands in a row
 # (build, then push) only trains once.
@@ -37,8 +38,12 @@ shift
 bazel build --config=pgo-generate //image:pgo_profile
 profile=$(bazel cquery --config=pgo-generate --output=files //image:pgo_profile 2>/dev/null)
 
-store="$(bazel info output_base 2>/dev/null)/pgo-profiles"
+store=/var/tmp/prometheus-scrape-rs-pgo
 mkdir -p "$store"
+if ! [[ -O "$store" ]]; then
+  echo "$store belongs to another user; the profile has to be stored there" >&2
+  exit 1
+fi
 sha=$(sha256sum "$profile" | cut -d' ' -f1)
 use="$store/$sha.profdata"
 # Reuse a stored copy only if it is intact, and publish a new one by rename,

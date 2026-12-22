@@ -43,11 +43,31 @@ rust_binary(
     name = "prometheus-scrape-rs",
     srcs = ["src/main.rs"],
     aliases = aliases(),
+    compile_data = select({
+        "//image:glibc_linkage_static": ["//image:glibc_static"],
+        "//conditions:default": [],
+    }),
     edition = edition(),
     lint_config = lint_config(),
+    rustc_flags = select({
+        # -B finds rcrt1.o. crti.o and crtn.o have to be named, because the
+        # toolchain's own, which lack glibc's _init and _fini, are found first.
+        "//image:glibc_linkage_static": [
+            "-Clink-arg=-B$(execpath //image:glibc_static)",
+            "-Clink-arg=$(execpath //image:glibc_static)/crti.o",
+            "-Clink-arg=$(execpath //image:glibc_static)/crtn.o",
+            "-Lnative=$(execpath //image:glibc_static)",
+            # Compact relocations, about 0.5 MB smaller.
+            "-Clink-arg=-Wl,-z,pack-relative-relocs",
+        ],
+        "//conditions:default": [],
+    }),
     version = VERSION,
     visibility = ["//visibility:public"],
-    deps = all_crate_deps(normal = True) + [":prometheus_scrape_rs"],
+    deps = all_crate_deps(normal = True) + [":prometheus_scrape_rs"] + select({
+        "//image:randomness_fixed": ["//image:fixed_random"],
+        "//conditions:default": [],
+    }),
 )
 
 # [[bench]] harness = false, so criterion supplies main() and this is an
