@@ -438,7 +438,7 @@ impl ProbeTable {
             if slot.generation != generation {
                 return None;
             }
-            if slot.tag == tag && get_bytes(ctx, slot.sym) == key {
+            if slot.tag == tag && crate::hash::bytes_eq(get_bytes(ctx, slot.sym), key) {
                 return Some(slot.sym);
             }
             idx = (idx + 1) & mask;
@@ -480,7 +480,7 @@ impl ProbeTable {
                 self.len += 1;
                 return sym;
             }
-            if slot.tag == tag && get_bytes(ctx, slot.sym) == key {
+            if slot.tag == tag && crate::hash::bytes_eq(get_bytes(ctx, slot.sym), key) {
                 return slot.sym;
             }
             idx = (idx + 1) & mask;
@@ -544,7 +544,7 @@ impl ProbeTable {
         let generation = self.generation;
         while self.slots[idx].generation == generation {
             let slot = self.slots[idx];
-            if slot.tag == tag && get_bytes(ctx, slot.sym) == key {
+            if slot.tag == tag && crate::hash::bytes_eq(get_bytes(ctx, slot.sym), key) {
                 return slot.sym;
             }
             idx = (idx + 1) & mask;

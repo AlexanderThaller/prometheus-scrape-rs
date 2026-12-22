@@ -1,0 +1,334 @@
+= Performance improvements, round 11
+:toc:
+:source-highlighter: rouge
+
+Tracking document for the eleventh optimization round (2026-12-22), built on
+top of `bb997e7` (for round 10 see `perf-improvements-9.adoc`).
+
+All changes in this round keep `unsafe_code = "forbid"`, add no dependencies,
+and leave parser output, wire output and series identity hashes unchanged.
+
+== Approach
+
+Earlier rounds measured parsing mostly on synthetic bodies. This round added
+`staleness/parse_finalize_corpus_*`, which parse and finalize four of the
+committed `pgo-corpus` bodies, and profiled those. They showed costs the
+synthetic bodies barely have: comment lines, `le` normalization, and label
+values that repeat in the same order for every label set.
+
+== Results
+
+AMD Ryzen 9 5950X. Median of 5 runs per binary, the two binaries run
+alternately and pinned to one core. The table covers changes 1 to 7; change 8
+was measured separately, against the build with those seven.
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | `bb997e7` | Round 11 | Change
+
+| `staleness/parse_finalize_corpus_mimir`
+| `798.98 µs`
+| `621.46 µs`
+| *−22.2%*
+
+| `staleness/parse_finalize_corpus_node-exporter`
+| `246.43 µs`
+| `194.12 µs`
+| *−21.2%*
+
+| `staleness/parse_finalize_corpus_grafana`
+| `610.89 µs`
+| `492.56 µs`
+| *−19.4%*
+
+| `staleness/parse_finalize_corpus_cilium-agent`
+| `249.17 µs`
+| `209.50 µs`
+| *−15.9%*
+
+| `batch/parse_10000_series`
+| `500.44 µs`
+| `450.09 µs`
+| −10.1%
+
+| `batch/parse_1000_series`
+| `46.93 µs`
+| `42.96 µs`
+| −8.5%
+
+| `staleness/parse_finalize_10000`
+| `762.10 µs`
+| `710.72 µs`
+| −6.7%
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `461.12 µs`
+| `430.12 µs`
+| −6.7%
+
+| `batch/protobuf_parse_mixed_metrics`
+| `57.33 µs`
+| `58.12 µs`
+| +1.4%
+
+| `batch/rw2_cilium_encode_only`
+| `48.07 µs`
+| `48.15 µs`
+| +0.2%
+
+| `batch/rw2_cilium_snappy`
+| `98.86 µs`
+| `100.37 µs`
+| +1.5%
+|===
+
+Rebuilding the same code moves benchmarks by a few percent: an intermediate
+build measured +5% on `batch/protobuf_parse_mixed_metrics`, and about +3% on an
+encode benchmark whose code did not change. Treat differences of that size as
+noise. These are ordinary `cargo bench` builds, not the PGO container build.
+
+== Changes
+
+For changes 1 to 7 the percentages are for the corpus benchmarks, each against
+the previous step.
+
+=== 1. One-pass comment lines and cached name hashes — *done, −4% to −7%*
+
+Files: `src/parser.rs`, `src/batch/sort.rs`, `src/hash.rs`, `src/scrape.rs`.
+
+* `comment_float_label` checks and classifies canonical `# HELP name ...` and
+  `# TYPE name type` lines in one pass. Any other comment line still goes
+  through `check_prometheus_metadata` and `FloatLabel::from_comment`.
+* `SortScratch::push_sorted_hashed` caches the name lane of `LabelSetHasher`
+  with each sort permutation, so a series only hashes its values.
+* `finalize_one_series_labels` copies labels in bulk and strips empty values
+  only when there are any.
+
+=== 2. Inline comparison of short strings — *done, −2% to −4%*
+
+Files: `src/hash.rs`, `src/wire.rs`, `src/parser.rs`.
+
+`hash::bytes_eq` compares strings of up to 16 bytes with two overlapping words
+instead of a `memcmp` call. It is used by `ProbeTable` and the batch parser.
+
+=== 3. Larger `le` / `quantile` cache — *done, −9% mimir, −6% grafana*
+
+File: `src/parser.rs`.
+
+The direct-mapped cache of canonical spellings had 64 slots. In a simulation
+over the mimir body (169 distinct bounds), 31% of lookups missed and formatted
+the float again; with 256 slots it was 5%. It now has 512 slots (4 KiB),
+allocated only once a body has a histogram or summary.
+
+=== 4. Label value prediction — *done, −3% to −7%*
+
+File: `src/parser.rs`.
+
+`ValuePredictor` remembers which label value followed which. A right guess
+costs one comparison and skips the search for the closing quote and the
+interner. Simulated over the corpus, it is right for 61–73% of the values that
+need scanning on the four benchmarked bodies. Only values written without
+escapes are learned, so equal raw bytes always mean an equal value.
+
+=== 5. No newline search in a matched prefix — *done, −1% to −3%*
+
+File: `src/parser.rs`.
+
+The previous line's prefix is now compared before the search for the end of the
+line, which then starts after the prefix.
+
+=== 6. One parser context per body — *done, −1% to −3%*
+
+File: `src/parser.rs`.
+
+`BatchLineCtx` is built once instead of for every line.
+
+=== 7. Bulk copy before the sort permutation — *done, −2% to −4%*
+
+File: `src/batch/sort.rs`.
+
+`push_sorted_hashed` copies the labels first and permutes them in place, instead
+of extending the vector through a closure.
+
+=== 8. Remote-write 2.0: keep shared label references — *done, −17% to −20% encoding*
+
+File: `src/batch/encode.rs`.
+
+Consecutive series often share their leading labels, and the encoder's frame
+still holds the previous series' encoded references. `encode_v2_float_framed`
+now leaves the shared ones in place and encodes only the rest. `V2Frame` records
+where each label ends, and forgets the labels when the encoder moves to a batch
+with other symbols. The output is byte-identical.
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | Changes 1 to 7 | With change 8 | Change
+
+| `sender/coalesce_segments_rw2_2000`
+| `50.09 µs`
+| `39.85 µs`
+| *−20.4%*
+
+| `batch/rw2_cilium_encode_only`
+| `48.38 µs`
+| `40.10 µs`
+| *−17.1%*
+
+| `batch/rw2_cilium_snappy`
+| `100.61 µs`
+| `93.25 µs`
+| −7.3%
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `433.91 µs`
+| `421.59 µs`
+| −2.8%
+
+| `sender/write_relabel_v2_zero_copy`
+| `88.87 µs`
+| `89.28 µs`
+| +0.5%
+|===
+
+In the same comparison the remote-write 1.0 encoding benchmarks (−7.5%, −7.8%)
+and `relabel/batch_corpus_mimir` (−5.2%) moved too, although their code did not
+change. That is build layout, not a gain.
+
+== Container build
+
+The numbers above come from ordinary `cargo bench` builds. These come from
+builds with the container's settings (`--config=image`: static musl, fat LTO,
+`x86-64-v3`), each version with a PGO profile trained on itself.
+
+[cols="3,2,2,1",options="header"]
+|===
+| Measurement | `bb997e7` | `819d5fe` | Change
+
+| Image binary, `--pgo-training` over the corpus (user time)
+| `3.37 s`
+| `3.14 s`
+| *−6.8%*
+
+| `staleness/parse_finalize_corpus_grafana`
+| `814.25 µs`
+| `695.74 µs`
+| *−14.6%*
+
+| `staleness/parse_finalize_corpus_mimir`
+| `999.27 µs`
+| `859.40 µs`
+| *−14.0%*
+
+| `staleness/parse_finalize_corpus_node-exporter`
+| `315.85 µs`
+| `281.19 µs`
+| *−11.0%*
+
+| `staleness/parse_finalize_corpus_cilium-agent`
+| `323.94 µs`
+| `289.85 µs`
+| *−10.5%*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `592.71 µs`
+| `536.68 µs`
+| *−9.5%*
+
+| `batch/rw2_cilium_encode_only`
+| `83.23 µs`
+| `80.37 µs`
+| −3.4%
+|===
+
+Both image binaries print the same checksum over the compressed output of the
+whole workload. Change 8 gains far less here than in an ordinary build.
+
+=== musl's `memcpy` and `memcmp` — *open, planned for a separate PR*
+
+The container build is much slower than an ordinary build of the same code.
+Building `819d5fe` with the same compiler, flags and profile, but for
+`x86_64-unknown-linux-gnu` (dynamically linked against the test machine's
+glibc), gives:
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | musl | glibc | Change
+
+| `batch/rw2_cilium_encode_only`
+| `80.86 µs`
+| `45.64 µs`
+| *−43.6%*
+
+| `batch/rw1_2000_series_snappy`
+| `133.06 µs`
+| `76.12 µs`
+| *−42.8%*
+
+| `staleness/parse_finalize_corpus_mimir`
+| `860.11 µs`
+| `586.03 µs`
+| *−31.9%*
+
+| `pipeline/batch_cilium_rw2_snappy`
+| `528.42 µs`
+| `369.96 µs`
+| *−30.0%*
+
+| `batch/protobuf_parse_mixed_metrics`
+| `54.45 µs`
+| `40.79 µs`
+| *−25.1%*
+|===
+
+In the musl build `memcpy` is 51% of the remote-write 1.0 encoding benchmark,
+and `memcmp` and `memcpy` together are 32% of parsing and finalizing the mimir
+body. This contradicts the README, which says that no musl penalty remains for
+this workload.
+
+The image will switch to glibc in a separate PR. These are CPU benchmarks: how
+much total CPU a running agent saves has not been measured.
+
+=== PGO training now covers `finalize_batch` — *done, −3% to −8% parse and finalize*
+
+File: `src/pgo.rs`.
+
+The training workload has its own copy of the merge and sort loop and never ran
+`finalize_batch`, which every live scrape does. It now also parses and finalizes
+each corpus body through `BenchFinalize`. With the container's settings (musl)
+that was 3% to 8% faster on `staleness/parse_finalize_corpus_*`, and
+within 1% on the encoding and pipeline benchmarks (+2.3% on protobuf parsing).
+
+== Tried and dropped
+
+* *256-slot relabel pair cache:* −1.5% on the cilium pipeline and nothing
+  elsewhere, while every batch with a two-source rule would pay to clear a cache
+  four times the size.
+* *Remembering which labels a `labeldrop`/`labelkeep` rule kept for the last set
+  of names:* −4% to −7% on the new `relabel/batch_corpus_*` benchmarks and −1% on
+  the cilium pipeline, for about 70 lines. `relabel/batch_corpus_mimir` later
+  moved by as much with `relabel.rs` unchanged, so the gain may not be real.
+
+== Verification
+
+* New tests compare the fast paths with the code they replace:
+  `comment_fast_path_matches_the_strict_functions`,
+  `float_label_cache_collisions_keep_every_spelling`,
+  `predicted_values_match_the_owned_parser`, `bytes_eq_matches_slice_equality`,
+  `encode_v2_shared_leading_labels_match_owned_encoder`, and an identity hash
+  check in `sort_scratch_push_sorted_and_sort_all_labels_match_across_schemas`.
+* Clippy and the format check are clean, and all 433 tests pass (the count
+  includes benchmarks run as tests).
+* `fuzz_text_parser`, `fuzz_protobuf_parser`, `fuzz_relabel` and
+  `fuzz_rw_encode` ran for 60 seconds each without a failure after change 7, and
+  `fuzz_rw_encode` again after change 8.
+* The image binary was built with Bazel, but `bazel test //...`, which CI runs, was
+  not.
+
+== What is left
+
+The switch from musl to glibc (see <<_container_build>>) comes first.
+
+In the cilium pipeline profile taken before change 8, the largest single costs
+outside the parser were snappy compression (17%) and relabeling (12%). The time
+in relabeling is spread thinly over its rules. The relabel pair cache already
+misses little more than once per distinct pair on the cilium body.

@@ -358,7 +358,7 @@ impl SeriesBatch {
         scratch.state.multi_symbols.clear();
         scratch.state.multi_symbols.push(SegSym::default());
 
-        let mut frame = [0u8; 384];
+        let mut frame = V2Frame::default();
         let mut cached_ts = CachedTs::default();
         let mut prev_arena_id: Option<u64> = None;
         for (seg_idx, (batch, range)) in segments.iter().enumerate() {
@@ -371,11 +371,12 @@ impl SeriesBatch {
             if prev_arena_id != Some(arena_id) {
                 let _ = scratch.state.bump_remap(batch.arena.len());
                 prev_arena_id = Some(arena_id);
+                frame.labels = &[];
             }
             for entry in slice {
                 let labels = batch.entry_labels(entry);
                 let sym_count = scratch.state.multi_symbols.len();
-                if entry.histogram_idx == 0 && labels.len() <= 32 {
+                if entry.histogram_idx == 0 && labels.len() <= MAX_FRAMED_LABELS {
                     encode_v2_float_framed(
                         labels,
                         entry.sample,
@@ -422,13 +423,13 @@ impl SeriesBatch {
         scratch: &mut BatchV2Scratch,
     ) {
         scratch.prepare_single(self.arena.len(), total_series);
-        let mut frame = [0u8; 384];
+        let mut frame = V2Frame::default();
         let mut cached_ts = CachedTs::default();
         for (_, range) in segments {
             for entry in &self.series[range.clone()] {
                 let labels = self.entry_labels(entry);
                 let sym_count = scratch.state.symbol_ids.len();
-                if entry.histogram_idx == 0 && labels.len() <= 32 {
+                if entry.histogram_idx == 0 && labels.len() <= MAX_FRAMED_LABELS {
                     encode_v2_float_framed(
                         labels,
                         entry.sample,
@@ -540,38 +541,76 @@ fn write_v2_segment_symbols(
     }
 }
 
+/// Reusable frame of [`encode_v2_float_framed`], which still holds the label
+/// references of the last series encoded into it.
+struct V2Frame<'a> {
+    bytes: [u8; 384],
+    /// Labels encoded at `REFS_OFFSET`. Symbols only compare within one batch,
+    /// so this must be reset when moving on to another one.
+    labels: &'a [LabelRef],
+    /// Offset in `bytes` just past each of `labels`.
+    ends: [u16; MAX_FRAMED_LABELS],
+}
+
+/// Longest label set [`encode_v2_float_framed`] takes.
+const MAX_FRAMED_LABELS: usize = 32;
+
+impl Default for V2Frame<'_> {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 384],
+            labels: &[],
+            ends: [0; MAX_FRAMED_LABELS],
+        }
+    }
+}
+
 /// Single-pass RW2.0 float series encoder: remaps `labels` directly into
 /// varint bytes in `frame[REFS_OFFSET..]`, appends the `Sample` using
 /// `cached_ts`, backfills the `labels_refs` and `TimeSeriesV2` headers
 /// backwards before `REFS_OFFSET`, and copies the finished message into
-/// `series_buf` in one `extend_from_slice`.
+/// `series_buf` in one `extend_from_slice`. References of leading labels
+/// shared with the previous series are left in place.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "varint masks/bounds guarantee u8 fit"
 )]
-fn encode_v2_float_framed(
-    labels: &[LabelRef],
+fn encode_v2_float_framed<'a>(
+    labels: &'a [LabelRef],
     sample: Sample,
     sym_count: usize,
     cached_ts: &mut CachedTs,
-    frame: &mut [u8; 384],
+    state: &mut V2Frame<'a>,
     series_buf: &mut Vec<u8>,
     mut map: impl FnMut(u32) -> u32,
 ) {
     const REFS_OFFSET: usize = 16;
-    let mut pos = REFS_OFFSET;
+    let shared = labels
+        .iter()
+        .zip(state.labels)
+        .take_while(|(label, prev)| label == prev)
+        .count();
+    let mut pos = if shared == 0 {
+        REFS_OFFSET
+    } else {
+        usize::from(state.ends[shared - 1])
+    };
+    state.labels = labels;
+    let frame = &mut state.bytes;
+    let rest = labels[shared..].iter().zip(&mut state.ends[shared..]);
     let max_possible_sym = sym_count + labels.len() * 2;
     if max_possible_sym <= 0x80 {
-        for label in labels {
+        for (label, end) in rest {
             let n = map(label.name);
             let v = map(label.value);
             frame[pos] = n as u8;
             frame[pos + 1] = v as u8;
             pos += 2;
+            *end = pos as u16;
         }
     } else if max_possible_sym <= 0x4000 {
-        for label in labels {
+        for (label, end) in rest {
             let n = map(label.name);
             let hi = (n >> 7) as u8;
             let is_two = usize::from(hi != 0);
@@ -585,13 +624,15 @@ fn encode_v2_float_framed(
             frame[pos] = (v & 0x7f) as u8 | ((is_two as u8) << 7);
             frame[pos + 1] = hi;
             pos += 1 + is_two;
+            *end = pos as u16;
         }
     } else {
-        for label in labels {
+        for (label, end) in rest {
             let n = map(label.name);
             write_varint_u32(n, frame, &mut pos);
             let v = map(label.value);
             write_varint_u32(v, frame, &mut pos);
+            *end = pos as u16;
         }
     }
 

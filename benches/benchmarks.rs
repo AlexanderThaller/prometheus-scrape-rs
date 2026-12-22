@@ -202,6 +202,54 @@ fn bench_relabel(c: &mut Criterion) {
             criterion::BatchSize::SmallInput,
         );
     });
+
+    // The batch path live scrapes take, relabeling only.
+    for name in ["cilium-agent", "mimir", "node-exporter"] {
+        let path = format!("{}/pgo-corpus/{name}.prom", env!("CARGO_MANIFEST_DIR"));
+        let body = std::fs::read_to_string(path).expect("read corpus body");
+        let mut relabeler = relabel::BatchRelabeler::default();
+        let mut line = Vec::new();
+        c.bench_function(&format!("relabel/batch_corpus_{name}"), |b| {
+            b.iter_batched(
+                // Relabeling interns new strings into the batch, so each
+                // iteration needs a freshly parsed one, as in a scrape.
+                || {
+                    let mut interner = StringInterner::default();
+                    let mut batch =
+                        parser::parse_batch_with_options(&body, 0, true, false, &mut interner)
+                            .expect("corpus body parses");
+                    let instance = LabelRef {
+                        name: interner.intern(&mut batch.arena, "instance"),
+                        value: interner.intern(&mut batch.arena, "node-1.example.com:9100"),
+                    };
+                    (batch, interner, instance)
+                },
+                |(mut batch, mut interner, instance)| {
+                    relabeler.prepare(&pgo_configs, &batch.arena, &interner);
+                    let mut kept = 0usize;
+                    for entry in &batch.series {
+                        let start = entry.label_start as usize;
+                        line.clear();
+                        line.extend_from_slice(
+                            &batch.labels[start..start + entry.label_len as usize],
+                        );
+                        line.push(instance);
+                        if relabeler.process(
+                            &mut line,
+                            &mut batch.arena,
+                            &mut interner,
+                            &pgo_configs,
+                        ) {
+                            kept += line.len();
+                        }
+                    }
+                    // Returned so that dropping them is not timed.
+                    (kept, batch, interner)
+                },
+                criterion::BatchSize::LargeInput,
+            );
+        });
+    }
 }
 
 fn write_request(series: usize) -> WriteRequest {
@@ -975,6 +1023,18 @@ fn bench_staleness(c: &mut Criterion) {
                 let next = if flip { &churned } else { &batch };
                 black_box(tracker.advance_added(black_box(next), ts))
             });
+        });
+    }
+
+    // The same path over the committed production-shaped bodies.
+    for name in ["cilium-agent", "grafana", "mimir", "node-exporter"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("pgo-corpus/{name}.prom"));
+        let body = std::fs::read_to_string(path).expect("committed corpus is readable");
+        let mut scrape = prometheus_scrape_rs::scrape::BenchFinalize::default();
+        group.throughput(Throughput::Elements(scrape.scrape(&body, ts) as u64));
+        group.bench_function(format!("parse_finalize_corpus_{name}"), |b| {
+            b.iter(|| black_box(scrape.scrape(black_box(&body), ts)));
         });
     }
     group.finish();
