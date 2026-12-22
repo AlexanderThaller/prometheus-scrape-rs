@@ -55,6 +55,8 @@ if ! [[ -e "$use" ]] || [[ "$(sha256sum "$use" | cut -d' ' -f1)" != "$sha" ]]; t
 fi
 echo "PGO profile: $use" >&2
 
-exec bazel "$command" --config=image \
+# The empty --sandbox_base is the default, which the relative path relies on. It
+# overrides one set in a personal bazelrc.
+exec bazel "$command" --config=image --sandbox_base= \
   "--@rules_rust//rust/settings:extra_rustc_flag=-Cprofile-use=../../../../../pgo-profiles/$sha.profdata" \
   "$@"
