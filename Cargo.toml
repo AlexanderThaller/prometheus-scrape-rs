@@ -50,6 +50,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 memchr = "2"
 compact_str = "0.10"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 
 [lints.rust]

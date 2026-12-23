@@ -89,6 +89,8 @@ pub fn build_scrape_client_with_ca(
     ca_pem: Option<&[u8]>,
 ) -> anyhow::Result<reqwest::Client> {
     base_client_builder(tls, ca_pem)?
+        // Scrapes ask for gzip and decode it themselves, see `gunzip`.
+        .gzip(false)
         .build()
         .context("building HTTP client")
 }

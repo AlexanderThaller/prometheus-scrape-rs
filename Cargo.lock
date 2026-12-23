@@ -2066,6 +2066,7 @@ dependencies = [
  "clap",
  "compact_str",
  "criterion",
+ "flate2",
  "futures",
  "glob",
  "k8s-openapi",

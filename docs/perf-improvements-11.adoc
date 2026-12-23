@@ -1,0 +1,69 @@
+= Performance improvements, round 12
+:toc:
+
+Earlier rounds measured benchmarks of single steps. This one profiled a running
+agent: 18 targets serving the `pgo-corpus` bodies gzipped over plain HTTP,
+scraped every second and sent on with remote-write 2.0. The binary was built
+like the container image (static glibc, LTO, PGO).
+
+== Gunzip straight into the body buffer: −10.6% CPU for the whole agent
+
+Files: `src/gunzip.rs`, `src/scrape.rs`, `src/auth.rs`, `src/pgo.rs`.
+
+About 20% of the agent's CPU time went into decompressing scrape bodies, which
+no benchmark covered. Two things made it slower than necessary:
+
+* reqwest hands out the decoded body in 4 KiB pieces. That restarts the decoder
+  about 180 times for the 745 KB mimir body and copies every piece once more.
+  The scraper now asks for gzip itself and decodes each network chunk directly
+  into the pooled body buffer.
+* PGO training never decompressed anything, so the compiler treated the decoder
+  as cold. Training now covers it.
+
+The decoder is `zlib-rs` (pure Rust) instead of `miniz_oxide`. Swapping only
+that gained 1.9%.
+
+[cols="3,2,1",options="header"]
+|===
+| | CPU time per scraped sample | Change
+
+| Before | `425 ns` |
+| `zlib-rs` only, separate run | `409 ns` (before: `417 ns`) | −1.9%
+| All three changes | `380 ns` | *−10.6%*
+|===
+
+Medians of three alternating runs of 8 seconds. The time covers the whole
+process including system calls, but the test used no TLS.
+
+Behavior: `body_size_limit` still counts decoded bytes. Truncated bodies, wrong
+checksums and trailing garbage fail the scrape. Several concatenated gzip
+members are accepted, as in Prometheus.
+
+== Would `unsafe` help? Not enough
+
+The crate forbids `unsafe`. The main thing it could buy is skipping bounds
+checks, so the most it could gain was measured directly: the benchmarks were built
+twice with the same nightly compiler and LTO, once against a standard library
+whose bounds check failures are `unreachable_unchecked`. That removes every
+bounds check from this crate and its dependencies.
+
+[cols="3,2,2,1",options="header"]
+|===
+| Benchmark | With checks | Without | Change
+
+| `pipeline/batch_cilium_rw2_snappy` | `439.4 µs` | `420.7 µs` | −4.3%
+| `staleness/parse_finalize_corpus_mimir` | `630.4 µs` | `597.6 µs` | −5.2%
+| `staleness/parse_finalize_corpus_node-exporter` | `199.0 µs` | `184.1 µs` | −7.5%
+| `relabel/batch_corpus_mimir` | `314.1 µs` | `294.5 µs` | −6.2%
+| `batch/protobuf_parse_mixed_metrics` | `62.4 µs` | `55.8 µs` | −10.6%
+| `batch/rw2_cilium_encode_only` | `40.3 µs` | `39.3 µs` | −2.5%
+|===
+
+Hand-written `unsafe` would reach only part of that, in code that parses
+untrusted input. `unsafe_code = "forbid"` stays. Builds were without PGO, and
+layout differences between two builds can account for several percent.
+
+== What is left
+
+After this round no single cost stands out: parsing (18%), gunzip (14%), snappy
+compression (13%) and `finalize_batch` (12%) lead the profile.
