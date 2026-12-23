@@ -126,6 +126,93 @@ pub fn parse_openmetrics(
     )
 }
 
+/// The text of a scrape body, validated instead of converted lossily so that no
+/// copy of the body is made and broken label values fail the scrape.
+///
+/// As in Prometheus, a plain comment in the Prometheus format may hold any
+/// bytes; only such a body is copied, with those comments replaced. The error
+/// is the one for the whole body.
+#[doc(hidden)]
+pub fn body_text(
+    body: &[u8],
+    format: TextFormat,
+) -> Result<std::borrow::Cow<'_, str>, std::str::Utf8Error> {
+    match std::str::from_utf8(body) {
+        Ok(text) => Ok(std::borrow::Cow::Borrowed(text)),
+        Err(_) if format == TextFormat::Prometheus && comments_only_invalid(body) => {
+            Ok(String::from_utf8_lossy(body))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether every line of `body` that is not UTF-8 is a plain comment.
+#[cold]
+fn comments_only_invalid(body: &[u8]) -> bool {
+    body.split(|&b| b == b'\n').all(|line| {
+        std::str::from_utf8(line).is_ok()
+            || line.strip_prefix(b"#").is_some_and(|comment| {
+                let word = comment.trim_ascii_start();
+                !word.starts_with(b"HELP") && !word.starts_with(b"TYPE")
+            })
+    })
+}
+
+/// The end of the sample that starts at `start`, if it is not `line_end`: the
+/// first newline outside a quoted string. Prometheus accepts unescaped
+/// newlines inside quoted label values and names, so a line that fails to
+/// parse may continue after its newline.
+///
+/// Only called for such lines, and each call is linear, so finding the end
+/// costs nothing for other bodies.
+#[cold]
+fn multiline_end(bytes: &[u8], start: usize, line_end: usize) -> Option<usize> {
+    let mut quoted = false;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => quoted = !quoted,
+            // An escaped newline is not a valid escape.
+            b'\\' if quoted => {
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    return None;
+                }
+            }
+            b'\n' if !quoted => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    (!quoted && i > line_end).then_some(i.min(bytes.len()))
+}
+
+/// The new line end for parsing the sample at `line_start` again as one that
+/// continues past `line_end`, or `err`, the error for the line alone. Never
+/// returns `line_end` itself, so the retries end.
+#[cold]
+fn continue_line(
+    bytes: &[u8],
+    line_start: usize,
+    line_end: usize,
+    line_no: &mut usize,
+    err: ParseError,
+) -> Result<usize, ParseError> {
+    let sample_end = multiline_end(bytes, line_start, line_end).ok_or(err)?;
+    *line_no += memchr::memchr_iter(b'\n', &bytes[line_end..sample_end]).count();
+    Ok(sample_end)
+}
+
+/// `line_end` without the `\r` of a CRLF line ending.
+#[inline]
+fn trim_carriage_return(bytes: &[u8], line_start: usize, line_end: usize) -> usize {
+    if line_end > line_start && bytes[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    }
+}
+
 /// Which text exposition format a body is in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TextFormat {
@@ -637,8 +724,8 @@ pub fn parse_batch_with_labels(
         ctx.line_no += 1;
         let line_no = ctx.line_no;
         let line_start = pos;
-        // The prefix holds no newline, so a line starting with it need not be
-        // searched for one there.
+        // A line starting with the prefix need not be searched for its end
+        // there: a newline in the prefix is inside a quoted string.
         let prefix = ctx.prev_prefix;
         ctx.prefix_matches = !prefix.is_empty() && bytes[pos..].starts_with(prefix);
         let search_start = if ctx.prefix_matches {
@@ -646,17 +733,14 @@ pub fn parse_batch_with_labels(
         } else {
             pos
         };
-        let line_end = memchr::memchr(b'\n', &bytes[search_start..])
+        let mut line_end = memchr::memchr(b'\n', &bytes[search_start..])
             .map_or(len, |offset| search_start + offset);
         pos = if line_end < len {
             line_end + 1
         } else {
             line_end
         };
-        let mut end = line_end;
-        if end > line_start && bytes[end - 1] == b'\r' {
-            end -= 1;
-        }
+        let mut end = trim_carriage_return(bytes, line_start, line_end);
         // An indented line may be a `# TYPE` line too; any other indented
         // line still goes to the line parser.
         if line_start >= end || bytes[line_start] == b'#' || is_space(bytes[line_start]) {
@@ -668,11 +752,7 @@ pub fn parse_batch_with_labels(
             {
                 // The previous line's labels were normalized for the old
                 // kind, so they must not be copied by raw-byte match.
-                ctx.prev_label_len = 0;
-                ctx.prev_metric = &[];
-                ctx.prev_prefix = &[];
-                ctx.prefix_matches = false;
-                ctx.prev_brace = &[];
+                ctx.forget();
             }
             if line_start >= end || bytes[line_start] == b'#' {
                 continue;
@@ -680,28 +760,59 @@ pub fn parse_batch_with_labels(
         }
 
         ctx.quoted.line = false;
-        if let Some(parsed) = parse_line_into_batch(&mut ctx, line_start, end)? {
+        let labels_before = ctx.batch.labels.len();
+        // One call for both the first try and the retry, so that it is inlined.
+        let parsed = loop {
+            match parse_line_into_batch(&mut ctx, line_start, end) {
+                Ok(parsed) => break parsed,
+                Err(err) => {
+                    line_end = continue_line(bytes, line_start, line_end, &mut ctx.line_no, err)?;
+                    end = trim_carriage_return(bytes, line_start, line_end);
+                    pos = (line_end + 1).min(len);
+                    ctx.batch.labels.truncate(labels_before);
+                    ctx.quoted.line = false;
+                }
+            }
+        };
+        if let Some(parsed) = parsed {
             float_label.apply(
                 ctx.batch,
                 ctx.interner,
                 parsed.label_start,
                 parsed.label_len,
             );
-            ctx.prev_label_start = parsed.label_start;
-            ctx.prev_label_len = parsed.label_len;
-            ctx.prev_metric = parsed.metric_bytes;
-            ctx.prev_metric_sym = parsed.metric_sym;
-            ctx.prev_unescaped = parsed.unescaped_mask;
-            ctx.prev_prefix = parsed.prefix_bytes;
-            ctx.prev_brace = parsed.brace_bytes;
-            ctx.quoted.prev = parsed.quoted;
-            ctx.batch.may_have_non_legacy_names |= parsed.quoted;
+            ctx.remember(&parsed);
         }
     }
     let line_no = ctx.line_no;
     check_openmetrics_end(format, seen_eof, len, line_no)?;
 
     Ok(batch)
+}
+
+impl<'a> BatchLineCtx<'a, '_> {
+    /// Share nothing with the previous line.
+    fn forget(&mut self) {
+        self.prev_label_len = 0;
+        self.prev_metric = &[];
+        self.prev_prefix = &[];
+        self.prefix_matches = false;
+        self.prev_brace = &[];
+    }
+
+    /// Keep what the next line may share with the one just parsed.
+    #[inline]
+    fn remember(&mut self, parsed: &ParsedBatchLine<'a>) {
+        self.prev_label_start = parsed.label_start;
+        self.prev_label_len = parsed.label_len;
+        self.prev_metric = parsed.metric_bytes;
+        self.prev_metric_sym = parsed.metric_sym;
+        self.prev_unescaped = parsed.unescaped_mask;
+        self.prev_prefix = parsed.prefix_bytes;
+        self.prev_brace = parsed.brace_bytes;
+        self.quoted.prev = parsed.quoted;
+        self.batch.may_have_non_legacy_names |= parsed.quoted;
+    }
 }
 
 struct ParsedBatchLine<'a> {
@@ -1662,7 +1773,7 @@ pub(crate) fn parse_with_options(
         line_no += 1;
         // Find end of the current line.
         let line_start = pos;
-        let line_end = memchr::memchr(b'\n', &bytes[pos..]).map_or(len, |offset| pos + offset);
+        let mut line_end = memchr::memchr(b'\n', &bytes[pos..]).map_or(len, |offset| pos + offset);
         // Next iteration starts after the '\n' (or at len if none).
         pos = if line_end < len {
             line_end + 1
@@ -1670,11 +1781,7 @@ pub(crate) fn parse_with_options(
             line_end
         };
 
-        // Strip a trailing '\r'.
-        let mut end = line_end;
-        if end > line_start && bytes[end - 1] == b'\r' {
-            end -= 1;
-        }
+        let mut end = trim_carriage_return(bytes, line_start, line_end);
 
         // As in the batch path, an indented line may be a `# TYPE` line.
         if let Some(&first) = bytes.get(line_start)
@@ -1702,7 +1809,17 @@ pub(crate) fn parse_with_options(
             timestamps,
             compute_identity_hash,
         };
-        if let Some((series, next_prev)) = parse_line(opts, line_start, end, &prev, prev_labels)? {
+        let parsed = loop {
+            match parse_line(opts, line_start, end, &prev, prev_labels) {
+                Ok(parsed) => break parsed,
+                Err(err) => {
+                    line_end = continue_line(bytes, line_start, line_end, &mut line_no, err)?;
+                    end = trim_carriage_return(bytes, line_start, line_end);
+                    pos = (line_end + 1).min(len);
+                }
+            }
+        };
+        if let Some((series, next_prev)) = parsed {
             let mut series = series;
             float_label.normalize(&mut series.labels, &mut float_label_cache);
             prev = next_prev;
@@ -3215,6 +3332,57 @@ rpc_duration_seconds_count 2693
         let s = parse("m 1\n# EOF\n", TS, true)?;
         assert_eq!(s.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn unescaped_newlines_inside_quotes() -> Result<(), ParseError> {
+        let body = "a{x=\"1\n2\",y=\"3\"} 1\na{x=\"1\n2\",y=\"4\n\"} 2 \
+                    5\r\na{x=\"1\n2\",y=\"4\n\"} 3\n{\"q\n\"} 4\nb 5\n";
+        let series = parse(body, TS, true)?;
+        assert_eq!(parse_batch(body, TS, true)?.to_timeseries(), series);
+        let values: Vec<f64> = series.iter().map(|s| s.sample.value).collect();
+        assert_eq!(values, [1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(series[0].labels[1], Label::new("x", "1\n2"));
+        assert_eq!(series[1].labels[2], Label::new("y", "4\n"));
+        assert_eq!(series[1].sample.timestamp, 5);
+        assert_eq!(series[3].labels[0], Label::new("__name__", "q\n"));
+
+        // Errors after such a sample still name the right line.
+        for body in ["a{x=\"1\n2\"} 1\nb\n", "a{x=\"1\n2\"} 1\nb"] {
+            assert_eq!(parse(body, TS, true).expect_err("no value").line(), 3);
+            assert_eq!(parse_batch(body, TS, true).expect_err("no value").line(), 3);
+        }
+        for bad in [
+            "a{x=\"1\n2} 1\n",
+            "a{x=\"1\\\n2\"} 1\n",
+            "a{x=\"1\n2\"}\n",
+            "a{\n} 1\n",
+        ] {
+            assert!(parse(bad, TS, true).is_err(), "{bad:?}");
+            assert!(parse_batch(bad, TS, true).is_err(), "{bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_utf8_is_only_accepted_in_plain_comments() {
+        let text = |body: &'static [u8]| body_text(body, TextFormat::Prometheus);
+        assert!(matches!(
+            text(b"a 1\n"),
+            Ok(std::borrow::Cow::Borrowed("a 1\n"))
+        ));
+        assert_eq!(
+            text(b"# caf\xe9\na 1\n").expect("comment"),
+            "# caf\u{fffd}\na 1\n"
+        );
+        for bad in [
+            &b"# HELP a caf\xe9\na 1\n"[..],
+            b"# ok \xe9\na{x=\"\xe9\"} 1\n",
+            b" # \xe9\n",
+        ] {
+            assert!(text(bad).is_err(), "{}", bad.escape_ascii());
+        }
+        assert!(body_text(b"# \xe9\n# EOF\n", TextFormat::OpenMetrics).is_err());
     }
 
     #[test]

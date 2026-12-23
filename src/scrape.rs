@@ -57,6 +57,9 @@ use crate::{
 };
 
 const EXPORTED_LABEL_PREFIX: &str = "exported_";
+/// How far ahead of the clock an exposed timestamp may be, as Prometheus'
+/// `maxAheadTime`.
+const MAX_AHEAD_MS: i64 = 10 * 60 * 1000;
 
 const REPORT_METRIC_NAMES: [&str; 5] = [
     "up",
@@ -1562,18 +1565,15 @@ fn parse_body(
 ) -> Result<SeriesBatch, String> {
     match format {
         BodyFormat::Text | BodyFormat::OpenMetrics => {
-            // Validation instead of a lossy conversion: no full-body copy
-            // per scrape, and a body Prometheus could not have parsed
-            // anyway becomes a scrape error, not mojibake.
-            let text = std::str::from_utf8(body)
-                .map_err(|err| format!("scrape body is not valid UTF-8: {err}"))?;
             let text_format = if format == BodyFormat::OpenMetrics {
                 crate::parser::TextFormat::OpenMetrics
             } else {
                 crate::parser::TextFormat::Prometheus
             };
+            let text = crate::parser::body_text(body, text_format)
+                .map_err(|err| format!("scrape body is not valid UTF-8: {err}"))?;
             crate::parser::parse_batch_with_labels(
-                text,
+                &text,
                 default_timestamp_ms,
                 target.honor_timestamps,
                 false,
@@ -2757,6 +2757,7 @@ async fn scrape_once(
                             } else {
                                 up = 1.0;
                                 kept = final_len;
+                                drop_far_future_samples(&mut parsed, target);
                                 batch = parsed;
                                 // Like Prometheus, an empty body does not flush
                                 // the series cache (but a body whose series
@@ -2803,6 +2804,24 @@ async fn scrape_once(
         flush_cache,
         start_ms,
         error,
+    }
+}
+
+/// Drop samples whose exposed timestamp is too far ahead of the clock, as
+/// Prometheus' `timeLimitAppender` does. They still count as kept in
+/// `scrape_samples_post_metric_relabeling`.
+fn drop_far_future_samples(batch: &mut SeriesBatch, target: &Target) {
+    let limit = crate::telemetry::unix_timestamp_ms().saturating_add(MAX_AHEAD_MS);
+    let before = batch.series.len();
+    batch
+        .series
+        .retain(|entry| !entry.has_explicit_timestamp || entry.sample.timestamp <= limit);
+    let dropped = before - batch.series.len();
+    if dropped > 0 {
+        warn!(
+            url = target.url,
+            dropped, "dropped samples with timestamps too far in the future"
+        );
     }
 }
 
@@ -3210,18 +3229,22 @@ impl ScrapeScratch {
         self.line_labels.clear();
         self.line_labels
             .reserve(raw.len() + target.labels.len() + target.external_labels.len());
-        // In Prometheus's data model an empty label value is equivalent to the
-        // label being absent. Strip empty scraped labels before merging target
-        // labels so `foo{job=""}` does not suppress target `job` (honor_labels:
-        // true) or clobber `exported_job` with `""` (honor_labels: false).
         self.line_labels.extend_from_slice(raw);
-        if raw.iter().any(|label| label.value == 0) {
+        // An empty label value is equivalent to the label being absent, with
+        // one exception: under `honor_labels: true` it still keeps the target
+        // label out. The Pushgateway and Prometheus' `/federate` expose
+        // `instance=""` for that purpose.
+        let has_empty = raw.iter().any(|label| label.value == 0);
+        if has_empty && !target.honor_labels {
             self.line_labels.retain(|label| label.value != 0);
         }
         if flags.target_conflict_free {
             self.line_labels.extend_from_slice(&self.target_refs);
         } else {
             self.merge_target_labels(target, arena);
+        }
+        if has_empty && target.honor_labels {
+            self.line_labels.retain(|label| label.value != 0);
         }
         if target.metric_relabel_configs.is_empty() {
             // Scraped labels are non-empty by now; target labels may not be.
@@ -5188,8 +5211,9 @@ relabel_configs:
     fn empty_scraped_labels_do_not_clobber_target_or_exported_labels() {
         let target_labels = vec![Label::new("job", "node")];
 
-        // honor_labels: true — empty scraped `job=""` is absent, so target
-        // `job="node"` applies.
+        // honor_labels: true — an empty scraped `job=""` keeps the target's
+        // `job="node"` out, and the series ends up without a `job`. The
+        // Pushgateway and `/federate` rely on this for `instance`.
         let honored = finalize_for_test(
             "foo{job=\"\",env=\"prod\"} 1\n",
             target_labels.clone(),
@@ -5198,7 +5222,7 @@ relabel_configs:
             Vec::new(),
         );
         assert_eq!(honored.len(), 1);
-        assert_eq!(get_label(&honored[0].labels, "job"), "node");
+        assert!(honored[0].labels.iter().all(|label| label.name != "job"));
         assert_eq!(get_label(&honored[0].labels, "env"), "prod");
 
         // honor_labels: false — empty scraped `job=""` must not clobber an
@@ -5636,6 +5660,24 @@ scrape_configs:
                 assert!(&*scraped.bytes == plain.as_bytes());
             }
         }
+    }
+
+    #[test]
+    fn samples_far_in_the_future_are_dropped() {
+        let now = crate::telemetry::unix_timestamp_ms();
+        let body = format!(
+            "past 1 1\nsoon 2 {}\nfar 3 {}\nplain 4\n",
+            now + MAX_AHEAD_MS / 2,
+            now + 2 * MAX_AHEAD_MS
+        );
+        let mut batch = crate::parser::parse_batch(&body, now, true).expect("parse");
+        drop_far_future_samples(&mut batch, &test_target());
+        let values: Vec<f64> = batch
+            .to_timeseries()
+            .iter()
+            .map(|series| series.sample.value)
+            .collect();
+        assert_eq!(values, [1.0, 2.0, 4.0]);
     }
 
     #[test]
