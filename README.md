@@ -373,6 +373,16 @@ The dependency list, edition and lint configuration are read out of
 is the source of truth for versions; `MODULE.bazel.lock` records the resolved
 set and is committed.
 
+CI also runs three checks outside Bazel (`.github/workflows/tests.yml`): the
+fuzz targets in `fuzz/`, `cargo audit`, and a comparison with a real Prometheus
+agent, described in [differential/README.md](differential/README.md):
+
+```sh
+cargo +nightly fuzz run fuzz_text_parser
+cargo audit
+python3 differential/agents.py target/release/prometheus-scrape-rs PROMETHEUS_BINARY
+```
+
 Release builds mirror the Cargo profiles of the same name:
 
 ```sh

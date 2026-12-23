@@ -5,7 +5,8 @@
 pub mod auth;
 pub mod batch;
 pub mod config;
-mod gunzip;
+#[doc(hidden)]
+pub mod gunzip;
 mod hash;
 pub mod model;
 mod openmetrics_float;
