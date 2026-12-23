@@ -2397,6 +2397,11 @@ fn histogram_side_mut(
     }
 }
 
+/// Whether no span is empty and none directly continues the previous one.
+fn spans_are_compact(spans: &[BucketSpan]) -> bool {
+    spans.iter().all(|span| span.length > 0) && spans.iter().skip(1).all(|span| span.offset != 0)
+}
+
 /// Remove empty buckets on both sides and re-cut the spans around them, like
 /// Prometheus' `Compact(0)`.
 fn compact_empty_buckets(histogram: &mut Histogram) -> Result<(), String> {
@@ -2412,7 +2417,7 @@ fn compact_empty_buckets(histogram: &mut Histogram) -> Result<(), String> {
                     Some(*acc)
                 })
                 .any(|count| count == 0);
-            if !has_zero && spans.iter().all(|span| span.length > 0) {
+            if !has_zero && spans_are_compact(spans) {
                 continue;
             }
             let mut absolute = Vec::with_capacity(deltas.len());
@@ -2430,7 +2435,7 @@ fn compact_empty_buckets(histogram: &mut Histogram) -> Result<(), String> {
                 previous = count;
             }
         } else {
-            if !counts.contains(&0.0) && spans.iter().all(|span| span.length > 0) {
+            if !counts.contains(&0.0) && spans_are_compact(spans) {
                 continue;
             }
             let (new_spans, kept) = drop_empty_buckets(spans, counts, |c| c == 0.0)?;
@@ -3096,6 +3101,28 @@ mod tests {
             absolute(&histogram.positive_spans, &histogram.positive_deltas),
             [(1, 1), (3, 1)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_spans_are_merged() -> Result<(), ParseError> {
+        let exposed = dto::Histogram {
+            sample_count: Some(5),
+            sample_sum: Some(1.0),
+            schema: Some(0),
+            positive_span: vec![span(1, 1), span(0, 2), span(3, 1)],
+            positive_delta: vec![1, 0, 1, -1],
+            ..dto::Histogram::default()
+        };
+        let series = parse(&histogram_family(exposed), TS, options())?;
+        let histogram = series[0].histogram.as_deref().expect("native histogram");
+        let spans: Vec<_> = histogram
+            .positive_spans
+            .iter()
+            .map(|span| (span.offset, span.length))
+            .collect();
+        assert_eq!(spans, [(1, 3), (3, 1)]);
+        assert_eq!(histogram.positive_deltas, [1, 0, 1, -1]);
         Ok(())
     }
 

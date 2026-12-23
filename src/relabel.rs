@@ -3,6 +3,7 @@
 //! Semantics follow `model/relabel/relabel.go` from the Prometheus repository.
 
 use std::{
+    fmt::Write as _,
     iter::Peekable,
     str::Chars,
 };
@@ -325,12 +326,15 @@ const RELABEL_REGEX_SIZE_LIMIT: usize = 256 * 1024 * 1024;
 /// - Inside a bracket class, Go treats `[` (other than `[:name:]`), `&&`, `~~`
 ///   and `--` literally (`[+--]` is the range `+`..`-`); Rust reads them as
 ///   nested classes / set operations.
+/// - `\<` and `\>` are literals in Go and word boundaries in Rust, and Go reads
+///   `\0`, `\07` and `\101` as octal character codes.
 ///
 /// # Errors
 ///
-/// A repetition count Go rejects (`a{1001}`, `a{3,2}`).
+/// A repetition count (`a{1001}`, `a{3,2}`), escape (`\u0041`) or group flag
+/// (`(?x)`) that Go rejects and Rust accepts.
 pub fn go_regex_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, regex::Error> {
-    if !pattern.contains(['\\', '[', '{']) {
+    if !pattern.contains(['\\', '[', '{']) && !pattern.contains("(?") {
         return Ok(std::borrow::Cow::Borrowed(pattern));
     }
     let mut out = String::with_capacity(pattern.len() + 16);
@@ -357,10 +361,14 @@ pub fn go_regex_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, rege
                     }
                     out.push_str(&regex::escape(&literal));
                 }
-                Some(next) => copy_escape(next, &mut chars, &mut out),
+                Some(next) => copy_escape(next, &mut chars, &mut out)?,
                 None => out.push('\\'),
             },
             '[' => translate_class(&mut chars, &mut out)?,
+            '(' => {
+                check_group_flags(&chars)?;
+                out.push('(');
+            }
             '{' => match parse_go_repeat(chars.clone()) {
                 Some((min, max, len)) => {
                     out.push('{');
@@ -384,14 +392,48 @@ pub fn go_regex_to_rust(pattern: &str) -> Result<std::borrow::Cow<'_, str>, rege
 /// Copy the escape `\next` (the `\` and `next` already consumed) to `out`,
 /// including the `{...}` of `\p{Greek}` / `\x{1F600}` and the operands of
 /// `\pL` / `\x41`, so they are not mistaken for repetitions or class items.
-fn copy_escape(next: char, chars: &mut Peekable<Chars<'_>>, out: &mut String) {
-    out.push('\\');
-    out.push(next);
+///
+/// Fails for a letter that is no escape in Go but is one in Rust (`\u0041`).
+fn copy_escape(
+    next: char,
+    chars: &mut Peekable<Chars<'_>>,
+    out: &mut String,
+) -> Result<(), regex::Error> {
     let operand_len = match next {
+        // Literals in Go, word boundaries in Rust.
+        '<' | '>' => {
+            out.push(next);
+            return Ok(());
+        }
+        // Up to three octal digits. A single non-zero digit would be a
+        // backreference, which neither engine supports.
+        '0'..='7' if next == '0' || chars.peek().is_some_and(|c| c.is_digit(8)) => {
+            let mut code = next.to_digit(8).unwrap_or_default();
+            for _ in 0..2 {
+                let Some(digit) = chars.peek().and_then(|c| c.to_digit(8)) else {
+                    break;
+                };
+                code = code * 8 + digit;
+                chars.next();
+            }
+            let _ = write!(out, r"\x{{{code:x}}}");
+            return Ok(());
+        }
         'p' | 'P' => 1,
         'x' => 2,
-        _ => return,
+        'A' | 'a' | 'f' | 'n' | 'r' | 't' | 'v' | 'z' => 0,
+        _ if next.is_ascii_alphabetic() => {
+            return Err(regex::Error::Syntax(format!(
+                "invalid escape sequence: `\\{next}`"
+            )));
+        }
+        _ => 0,
     };
+    out.push('\\');
+    out.push(next);
+    if operand_len == 0 {
+        return Ok(());
+    }
     if chars.peek() == Some(&'{') {
         for c in chars.by_ref() {
             out.push(c);
@@ -401,6 +443,22 @@ fn copy_escape(next: char, chars: &mut Peekable<Chars<'_>>, out: &mut String) {
         }
     } else {
         out.extend(chars.by_ref().take(operand_len));
+    }
+    Ok(())
+}
+
+/// Reject the group flags Rust has and Go does not (`(?x)`, `(?u)`, `(?R)`):
+/// `rest` is the text after a `(`.
+fn check_group_flags(rest: &Peekable<Chars<'_>>) -> Result<(), regex::Error> {
+    let mut rest = rest.clone();
+    if rest.next() != Some('?') {
+        return Ok(());
+    }
+    match rest.find(|c| !matches!(c, 'i' | 'm' | 's' | 'U' | '-')) {
+        Some(flag @ ('x' | 'u' | 'R')) => Err(regex::Error::Syntax(format!(
+            "invalid or unsupported Perl syntax: `(?{flag}`"
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -432,7 +490,7 @@ fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) -> Result<
                 match chars.next() {
                     Some('\\') => {
                         if let Some(next) = chars.next() {
-                            copy_escape(next, chars, out);
+                            copy_escape(next, chars, out)?;
                         } else {
                             out.push('\\');
                         }
@@ -463,7 +521,7 @@ fn translate_class(chars: &mut Peekable<Chars<'_>>, out: &mut String) -> Result<
                     range_lo = false;
                 } else if let Some(next) = chars.next() {
                     range_lo = !matches!(next, 'p' | 'P');
-                    copy_escape(next, chars, out);
+                    copy_escape(next, chars, out)?;
                 } else {
                     out.push('\\');
                 }
@@ -3633,6 +3691,37 @@ mod tests {
         let boundary = AnchoredRegex::new(r".*\bfoo\b.*").unwrap();
         assert!(boundary.matches("a foo b"));
         assert!(boundary.matches("éfoo"), "é is not a word char in Go's \\b");
+    }
+
+    #[test]
+    fn regex_escapes_and_flags_follow_go() {
+        for (pattern, value, matches) in [
+            (r"\<a\>", "<a>", true),
+            (r"\<a\>", "a", false),
+            (r"[\<\>]+", "<>", true),
+            (r"\101\0602", "A02", true),
+            (r"[\101-\103]+", "ABC", true),
+            (r"a\0", "a\0", true),
+            (r"\_\-\/", "_-/", true),
+            (r"(?i-s:A)(?P<n>b)(?<m>c)", "abc", true),
+            (r"\(?x", "(x", true),
+            (r"[(?x]+", "(?x", true),
+        ] {
+            let regex = AnchoredRegex::new(pattern).expect(pattern);
+            assert_eq!(regex.matches(value), matches, "{pattern} on {value:?}");
+        }
+        for pattern in [
+            r"\1",
+            r"\8",
+            r"\u0041",
+            r"[\u0041]",
+            r"\X",
+            "(?x)a b",
+            "(?u)a",
+            "(?iR)a",
+        ] {
+            assert!(AnchoredRegex::new(pattern).is_err(), "{pattern}");
+        }
     }
 
     #[test]

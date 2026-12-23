@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
+flate2 = "1"
 libfuzzer-sys = "0.4"
 prometheus-scrape-rs = { path = ".." }
 prost = "0.14"
@@ -55,6 +56,13 @@ bench = false
 [[bin]]
 name = "fuzz_anchored_regex"
 path = "fuzz_targets/fuzz_anchored_regex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gunzip"
+path = "fuzz_targets/fuzz_gunzip.rs"
 test = false
 doc = false
 bench = false

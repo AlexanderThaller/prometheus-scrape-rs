@@ -1,0 +1,67 @@
+name: Tests
+
+# Checks that do not fit the Bazel build: fuzzing, known vulnerabilities, and
+# the comparison with a real Prometheus agent.
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  # Advisories appear without a push, and the fuzzers get more time.
+  schedule:
+    - cron: '12 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit@0.22.1
+      - name: Check Cargo.lock for known vulnerabilities
+        run: cargo audit
+
+  fuzz:
+    runs-on: ubuntu-latest
+    env:
+      SECONDS_PER_TARGET: ${{ github.event_name == 'schedule' && 600 || 45 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz
+      - name: Build fuzz targets
+        run: cargo +nightly fuzz build
+      - name: Fuzz
+        run: |
+          cargo +nightly fuzz list | xargs -P "$(nproc)" -I{} sh -c '
+            if cargo +nightly fuzz run {} -- -max_total_time="$SECONDS_PER_TARGET" >{}.log 2>&1; then
+              echo "{}: $(tail -n 1 {}.log)"
+            else
+              tail -n 60 {}.log; exit 1
+            fi'
+
+  differential:
+    runs-on: ubuntu-latest
+    env:
+      PROMETHEUS: prometheus-3.12.0.linux-amd64
+      SHA256: 20da47f8e5303f74aecb78edd7f7e39041dac08ac4939dba75efd7a900ae8867
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Download Prometheus
+        run: |
+          curl -sSfLo prometheus.tar.gz "https://github.com/prometheus/prometheus/releases/download/v3.12.0/$PROMETHEUS.tar.gz"
+          echo "$SHA256  prometheus.tar.gz" | sha256sum -c
+          tar xzf prometheus.tar.gz "$PROMETHEUS/prometheus"
+      - name: Build
+        run: cargo build --release
+      - name: Compare with Prometheus
+        run: python3 differential/agents.py target/release/prometheus-scrape-rs "$PROMETHEUS/prometheus"

@@ -105,6 +105,20 @@ impl Gunzip {
     }
 }
 
+/// Decode a whole gzip body handed over in pieces of `chunk` bytes, as the
+/// scraper does with a response. `None` if it is corrupt, truncated or reaches
+/// `limit`. For the fuzz target.
+#[must_use]
+pub fn gunzip_chunked(data: &[u8], chunk: usize, limit: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut gunzip = Gunzip::new(limit);
+    for part in data.chunks(chunk.max(1)) {
+        gunzip.push(part, &mut out).ok()?;
+    }
+    gunzip.finish().ok()?;
+    Some(out)
+}
+
 /// Compress `data` as an exporter would, for tests and PGO training.
 pub(crate) fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::Write as _;

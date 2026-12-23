@@ -1514,9 +1514,11 @@ fn reference_finalize(
     let parsed = parser::parse(body, 1_700_000_000_000, true).expect("parse");
     let mut out = Vec::new();
     for mut ts in parsed {
-        // Strip empty scraped labels before merging target labels, matching
-        // Prometheus's data model where empty labels are equivalent to absent.
-        ts.labels.retain(|l| !l.value.is_empty());
+        // An empty scraped label equals an absent one, except that under
+        // `honor_labels` it keeps the target label out.
+        if !honor_labels {
+            ts.labels.retain(|l| !l.value.is_empty());
+        }
         // Merge target labels matching Prometheus's `applyTargetLabels` +
         // `resolveConflictingExposedLabels`.
         let mut conflicts: Vec<(String, compact_str::CompactString)> = Vec::new();
@@ -1540,6 +1542,7 @@ fn reference_finalize(
                 }
             }
         }
+        ts.labels.retain(|l| !l.value.is_empty());
         // Relabel + empty strip.
         let Some(mut labels) = relabel::process(ts.labels, relabels) else {
             continue;

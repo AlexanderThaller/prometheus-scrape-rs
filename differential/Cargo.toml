@@ -1,0 +1,20 @@
+[package]
+name = "prometheus-scrape-rs-differential"
+version = "0.0.0"
+publish = false
+edition = "2024"
+description = "Compares parsing, relabeling and config loading with Prometheus' own code; see differential/README.md"
+
+# Its own workspace: it needs a Go toolchain, so the main crate's build (and
+# its Bazel dependency graph) leaves it out.
+[workspace]
+members = ["."]
+
+[dependencies]
+prometheus-scrape-rs = { path = ".." }
+prost = "0.14"
+serde_json = "1"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
